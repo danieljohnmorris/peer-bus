@@ -1,0 +1,25 @@
+{
+  "name": "peer-bus",
+  "version": "0.1.0",
+  "description": "Shared message bus and live roster for coding agents (omp, Claude Code, Codex, Antigravity, OpenCode, T3 Code) with SQLite, Markdown, and Postgres backends",
+  "type": "module",
+  "main": "src/index.ts",
+  "omp": { "extensions": ["./src/index.ts"] },
+  "bin": {
+    "peer-bus": "./bin/bus.ts",
+    "peer-bus-mcp": "./bin/mcp.ts"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/danieljohnmorris/peer-bus.git"
+  },
+  "keywords": ["omp", "mcp", "coding-agents", "claude-code", "codex", "antigravity", "opencode", "sqlite", "markdown", "postgres"],
+  "scripts": {
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "devDependencies": {
+    "vitest": "latest"
+  }
+}
