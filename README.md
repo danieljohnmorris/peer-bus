@@ -1,5 +1,12 @@
 # peer-bus
 
+[![Tests](https://github.com/danieljohnmorris/peer-bus/actions/workflows/ci.yml/badge.svg)](https://github.com/danieljohnmorris/peer-bus/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/danieljohnmorris/peer-bus)](https://github.com/danieljohnmorris/peer-bus/releases/latest)
+[![License: MIT](https://img.shields.io/github/license/danieljohnmorris/peer-bus)](LICENSE)
+![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)
+![Runtime: Bun | Node 22.5+](https://img.shields.io/badge/runtime-Bun%20%7C%20Node%2022.5%2B-14151a?logo=bun&logoColor=fbf0df)
+![Protocol: MCP](https://img.shields.io/badge/protocol-MCP-6366f1)
+
 ![peer-bus — one shared bus for all your coding agents](assets/banner.jpg)
 
 **One shared bus and live roster for all your coding agents.**
