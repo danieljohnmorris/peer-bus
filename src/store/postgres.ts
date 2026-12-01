@@ -40,9 +40,9 @@ function sqlConstructor(): SqlCtor | undefined {
 }
 
 function envFileCandidates(): string[] {
-	const explicit = process.env.OMP_BUS_ENV?.trim();
+	const explicit = process.env.PEER_BUS_ENV?.trim() || process.env.OMP_BUS_ENV?.trim();
 	if (explicit) return [explicit];
-	return [join(homedir(), ".config", "omp-peer-bus", "postgres.env")];
+	return [join(homedir(), ".config", "peer-bus", "postgres.env")];
 }
 
 function readEnvFileUrl(): string | undefined {
@@ -54,7 +54,9 @@ function readEnvFileUrl(): string | undefined {
 		} catch {
 			continue;
 		}
-		const match = /^\s*(?:export\s+)?(?:OMP_PEER_BUS_URL|NEON_URL)\s*=\s*(.+)$/m.exec(content);
+		const match = /^\s*(?:export\s+)?(?:PEER_BUS_URL|OMP_PEER_BUS_URL|DATABASE_URL|NEON_URL)\s*=\s*(.+)$/m.exec(
+			content,
+		);
 		const url = match?.[1]?.trim().replace(/^["']|["']$/g, "").trim();
 		if (url) return url;
 	}
@@ -66,12 +68,16 @@ export function hasEnvFileUrl(): boolean {
 }
 
 export function resolvePostgresUrl(explicitUrl?: string): string {
-	const direct = explicitUrl?.trim() || process.env.OMP_PEER_BUS_URL?.trim() || process.env.NEON_URL?.trim();
+	const direct =
+		explicitUrl?.trim() ||
+		process.env.PEER_BUS_URL?.trim() ||
+		process.env.OMP_PEER_BUS_URL?.trim() ||
+		process.env.NEON_URL?.trim();
 	if (direct) return direct;
 	const fromFile = readEnvFileUrl();
 	if (fromFile) return fromFile;
 	throw new Error(
-		`peer-bus: no Postgres URL. Set OMP_PEER_BUS_URL or NEON_URL, or use OMP_PEER_BUS_BACKEND=sqlite|md.`,
+		`peer-bus: no Postgres URL. Set PEER_BUS_URL (or ~/.config/peer-bus/postgres.env), or use PEER_BUS_BACKEND=sqlite|md.`,
 	);
 }
 

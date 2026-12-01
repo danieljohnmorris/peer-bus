@@ -142,11 +142,13 @@ const store = createStore({
 });
 
 const host = localHost();
-const cwd = flags.cwd || process.env.OMP_PEER_BUS_CWD || process.cwd();
-const agent = flags.agent || process.env.OMP_PEER_BUS_AGENT || "mcp";
-const model = flags.model || process.env.OMP_PEER_BUS_MODEL || null;
+const cwd = flags.cwd || process.env.PEER_BUS_CWD || process.env.OMP_PEER_BUS_CWD || process.cwd();
+const agent = flags.agent || process.env.PEER_BUS_AGENT || process.env.OMP_PEER_BUS_AGENT || "mcp";
+const model = flags.model || process.env.PEER_BUS_MODEL || process.env.OMP_PEER_BUS_MODEL || null;
 const tag = randomBytes(2).toString("hex");
-const sessionId = process.env.OMP_PEER_BUS_SESSION_ID?.trim() || `${agent}:${host}:${process.pid}:${tag}`;
+const sessionId =
+	(process.env.PEER_BUS_SESSION_ID ?? process.env.OMP_PEER_BUS_SESSION_ID)?.trim() ||
+	`${agent}:${host}:${process.pid}:${tag}`;
 const sessionName = flags.name?.trim() || `${basename(cwd) || agent}@${host}#${tag}`;
 
 const me: Identity = {

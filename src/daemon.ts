@@ -46,22 +46,32 @@ import {
 const bus = getStore();
 
 const READER = "daemon";
-/** How often the daemon asks Neon for new rows while sessions are attached. */
-const POLL_MS = clamp(Number(process.env.OMP_PEER_BUS_POLL_MS ?? 2000), 500, 30000);
+/** How often the daemon polls the store for new rows while sessions are attached. */
+const POLL_MS = clamp(Number(process.env.PEER_BUS_POLL_MS ?? process.env.OMP_PEER_BUS_POLL_MS ?? 2000), 500, 30000);
 /** How often the registry (status, label, activity) is written back. */
-const REGISTRY_MS = clamp(Number(process.env.OMP_PEER_BUS_REGISTRY_MS ?? 15000), 2000, 300000);
+const REGISTRY_MS = clamp(
+	Number(process.env.PEER_BUS_REGISTRY_MS ?? process.env.OMP_PEER_BUS_REGISTRY_MS ?? 15000),
+	2000,
+	300000,
+);
 /** Shut down after this long with nothing attached. */
-const IDLE_EXIT_MS = clamp(Number(process.env.OMP_PEER_BUS_IDLE_EXIT_MS ?? 900000), 30000, 86400000);
+const IDLE_EXIT_MS = clamp(
+	Number(process.env.PEER_BUS_IDLE_EXIT_MS ?? process.env.OMP_PEER_BUS_IDLE_EXIT_MS ?? 900000),
+	30000,
+	86400000,
+);
 /** How often registry rows for sessions that are gone are deleted. */
-const SWEEP_MS = clamp(Number(process.env.OMP_PEER_BUS_SWEEP_MS ?? 3600000), 60000, 86400000);
-/**
- * A cycle whose awaits never settle (a Neon black hole, a hung pool) wedges the
- * loop silently: no error is thrown, so nothing logs and delivery stalls while
- * `handleSend`'s synchronous local push keeps working — the failure presents as
- * "the peer sent it twice, nothing arrived". Past that deadline the process
- * exits; the next session beat or tool call re-spawns the daemon.
- */
-const CYCLE_WATCHDOG_MS = clamp(Number(process.env.OMP_PEER_BUS_WATCHDOG_MS ?? 60000), 5000, 600000);
+const SWEEP_MS = clamp(
+	Number(process.env.PEER_BUS_SWEEP_MS ?? process.env.OMP_PEER_BUS_SWEEP_MS ?? 3600000),
+	60000,
+	86400000,
+);
+/** Watchdog deadline before exiting a wedged poll cycle. */
+const CYCLE_WATCHDOG_MS = clamp(
+	Number(process.env.PEER_BUS_WATCHDOG_MS ?? process.env.OMP_PEER_BUS_WATCHDOG_MS ?? 60000),
+	5000,
+	600000,
+);
 /** Ids recently handed to a socket, remembered per session: one message can
  * land on several local sessions, and each must be told exactly once. */
 const PUSH_MEMORY = 500;
@@ -549,7 +559,7 @@ async function stopRunning(): Promise<boolean> {
 }
 
 const USAGE = [
-	"peer-bus daemon — one per machine; every omp session connects to it over a unix socket",
+	"peer-bus daemon — one per machine; native client sessions connect over a unix socket",
 	"",
 	"  bun src/daemon.ts start      start it in the background if it is not already up",
 	"  bun src/daemon.ts stop       stop the running daemon",

@@ -1,65 +1,45 @@
 /**
- * The wire between the peer-bus daemon and omp sessions.
+ * The wire between the peer-bus daemon and native client extensions.
  *
  * One JSON object per line over a unix socket. The daemon is the machine's
- * single bus process: it holds the only Neon connections, keeps the session
+ * single bus process: it holds the shared store connection, keeps the session
  * registry fresh, and hands each session the smallest thing it can use — one
- * clipped line per peer message. A session therefore holds one socket and never
- * speaks SQL, which is what keeps the per-session cost at zero.
+ * clipped line per peer message.
  */
 import { homedir } from "node:os";
 import { join } from "node:path";
 
+const env = (primary: string, fallback?: string): string | undefined =>
+	process.env[primary]?.trim() || (fallback ? process.env[fallback]?.trim() : undefined);
+
 /** Characters of a peer's message that reach a session's transcript. */
-export const EXCERPT_CHARS = Math.max(40, Number(process.env.OMP_PEER_BUS_EXCERPT ?? 180));
+export const EXCERPT_CHARS = Math.max(40, Number(env("PEER_BUS_EXCERPT", "OMP_PEER_BUS_EXCERPT") ?? 180));
 /**
  * Ceiling for a question or a steer, which travels whole: a clipped request is
  * one the peer cannot act on, so the cap exists only to stop a pathological body
  * being pasted into a transcript.
  */
-export const REQUEST_CHARS = Math.max(400, Number(process.env.OMP_PEER_BUS_REQUEST_CHARS ?? 2000));
+export const REQUEST_CHARS = Math.max(400, Number(env("PEER_BUS_REQUEST_CHARS", "OMP_PEER_BUS_REQUEST_CHARS") ?? 2000));
 
 /** Milliseconds the client waits before flushing a burst of pushes as one block. */
-export const COALESCE_MS = Math.max(0, Number(process.env.OMP_PEER_BUS_COALESCE_MS ?? 600));
+export const COALESCE_MS = Math.max(0, Number(env("PEER_BUS_COALESCE_MS", "OMP_PEER_BUS_COALESCE_MS") ?? 600));
 
-/**
- * How long a session waits for the daemon to acknowledge its `hello`.
- *
- * The daemon answers a hello only after it has written the registry row, so a
- * stalled Neon made this a *silent* wait: `session_start` and `agent_start`
- * then hung until the host killed them at its 30s extension budget, which
- * surfaced as `handler timed out after 30000ms` for a bus that was merely stuck.
- * The wait is bounded well under that budget instead, and the socket is dropped.
- */
+/** How long a session waits for the daemon to acknowledge its `hello`. */
 export const HANDSHAKE_MS = Math.min(
 	25_000,
-	Math.max(500, Number(process.env.OMP_PEER_BUS_HANDSHAKE_MS ?? 5000)),
+	Math.max(500, Number(env("PEER_BUS_HANDSHAKE_MS", "OMP_PEER_BUS_HANDSHAKE_MS") ?? 5000)),
 );
 
-/**
- * Deadline for one Postgres round trip in the daemon.
- *
- * Neon suspends its compute, so a connection can accept a statement and then
- * never answer. Without a deadline that await never settles, and because the
- * daemon answers socket messages *behind* those awaits, the whole bus goes
- * quiet while the process looks healthy. A round trip that misses this deadline
- * is treated as a lost connection: the pool is discarded so the next call
- * builds a fresh one.
- */
+/** Deadline for one Postgres round trip in the daemon. */
 export const DB_QUERY_MS = Math.min(
 	30_000,
-	Math.max(1000, Number(process.env.OMP_PEER_BUS_QUERY_MS ?? 8000)),
+	Math.max(1000, Number(env("PEER_BUS_QUERY_MS", "OMP_PEER_BUS_QUERY_MS") ?? 8000)),
 );
 
-/**
- * Where the machine's bus lives. The env override exists so a second bus can be
- * run in a sandbox — a stub daemon and a test session — without touching the
- * live registry: a session pointed at another socket cannot see, or disturb,
- * the real bus.
- */
-export const STATE_DIR = process.env.OMP_PEER_BUS_STATE_DIR?.trim() || join(homedir(), ".omp", "agent", "bus");
-export const SOCKET_PATH = process.env.OMP_PEER_BUS_SOCKET?.trim() || join(STATE_DIR, "daemon.sock");
-export const LOG_PATH = process.env.OMP_PEER_BUS_LOG?.trim() || join(STATE_DIR, "daemon.log");
+/** Where the machine's bus state lives (socket, log, default SQLite DB). */
+export const STATE_DIR = env("PEER_BUS_STATE_DIR", "OMP_PEER_BUS_STATE_DIR") || join(homedir(), ".peer-bus");
+export const SOCKET_PATH = env("PEER_BUS_SOCKET", "OMP_PEER_BUS_SOCKET") || join(STATE_DIR, "daemon.sock");
+export const LOG_PATH = env("PEER_BUS_LOG", "OMP_PEER_BUS_LOG") || join(STATE_DIR, "daemon.log");
 
 /** What a session tells the daemon about itself. */
 export interface SessionIdentity {

@@ -168,6 +168,12 @@ describe("markdown file readability & factory", () => {
 
 	test("createStore auto-detects postgres from env file and respects opt-out", async () => {
 		const envKeys = [
+			"PEER_BUS_ENV",
+			"PEER_BUS_BACKEND",
+			"PEER_BUS_PATH",
+			"PEER_BUS_URL",
+			"PEER_BUS_MD_DIR",
+			"PEER_BUS_SQLITE",
 			"OMP_BUS_ENV",
 			"OMP_PEER_BUS_BACKEND",
 			"OMP_PEER_BUS_PATH",
@@ -181,24 +187,24 @@ describe("markdown file readability & factory", () => {
 		try {
 			for (const k of envKeys) delete process.env[k];
 			const dir = makeTempDir();
-			const envFile = join(dir, "neon.env");
+			const envFile = join(dir, "postgres.env");
 
 			// Missing env file -> falls back to sqlite
-			process.env.OMP_BUS_ENV = envFile;
+			process.env.PEER_BUS_ENV = envFile;
 			expect(hasEnvFileUrl()).toBe(false);
 			const whenMissing = createStore();
 			expect(whenMissing.kind).toBe("sqlite");
 			await whenMissing.close();
 
-			// Env file without an active NEON_URL -> falls back to sqlite
-			writeFileSync(envFile, "# NEON_URL=postgresql://ignored\nOTHER=1\n");
+			// Env file without an active URL -> falls back to sqlite
+			writeFileSync(envFile, "# PEER_BUS_URL=postgresql://ignored\nOTHER=1\n");
 			expect(hasEnvFileUrl()).toBe(false);
 			const whenCommented = createStore();
 			expect(whenCommented.kind).toBe("sqlite");
 			await whenCommented.close();
 
-			// Env file with NEON_URL -> auto-selects postgres without opening a connection
-			writeFileSync(envFile, 'NEON_URL="postgresql://user:pass@localhost:5432/peer_bus"\n');
+			// Env file with PEER_BUS_URL -> auto-selects postgres without opening a connection
+			writeFileSync(envFile, 'PEER_BUS_URL="postgresql://user:pass@localhost:5432/peer_bus"\n');
 			expect(hasEnvFileUrl()).toBe(true);
 			expect(resolvePostgresUrl()).toBe("postgresql://user:pass@localhost:5432/peer_bus");
 			const whenPresent = createStore();
@@ -214,7 +220,7 @@ describe("markdown file readability & factory", () => {
 			expect(optOutMd.kind).toBe("md");
 			await optOutMd.close();
 
-			process.env.OMP_PEER_BUS_BACKEND = "sqlite";
+			process.env.PEER_BUS_BACKEND = "sqlite";
 			const optOutEnv = createStore();
 			expect(optOutEnv.kind).toBe("sqlite");
 			await optOutEnv.close();

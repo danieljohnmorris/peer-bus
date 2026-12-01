@@ -1,19 +1,14 @@
 #!/usr/bin/env bun
 /**
- * omp-bus — talk to other omp sessions across machines, through Neon.
+ * peer-bus — talk to coding agent sessions across harnesses and machines.
  *
- *   omp-bus roster                     who is running, what model, what they're doing
- *   omp-bus send <to> <text>           send a message (to = name, id, host:<h>, all, last)
- *   omp-bus ask  <to> <text>           send a question and wait for the answer
- *   omp-bus inbox                      recent traffic involving a session
- *   omp-bus tail                       follow traffic live
- *   omp-bus label <text> --as <me>     set what this session is working on
- *   omp-bus migrate | prune | stats
- *
- * `--as <session>` acts as an existing session (name, id, or prefix) — that is
- * how a human or a script speaks with a live session's identity and gets the
- * reply routed back to it. Without it, the sender is a transient `cli@<host>`
- * identity: it can send, and read with `tail`, but nothing is delivered to it.
+ *   peer-bus roster                     who is running, harness, model, what they're doing
+ *   peer-bus send <to> <text>           send a message (to = name, id, host:<h>, all, last)
+ *   peer-bus ask  <to> <text>           send a question and wait for the answer
+ *   peer-bus inbox                      recent traffic involving a session
+ *   peer-bus tail                       follow traffic live
+ *   peer-bus label <text> --as <me>     set what this session is working on
+ *   peer-bus migrate | prune | stats
  */
 import { cliIdentity, createStore, type BusStore, type Identity, type Kind } from "../src/store";
 import { formatMessage, formatRoster } from "../src/format";
@@ -57,7 +52,7 @@ async function resolveIdentity(bus: BusStore, args: Args): Promise<Identity> {
 	const reference = flagString(args, "as");
 	if (!reference) return cliIdentity(flagString(args, "name"));
 	const matches = await bus.findSessions(reference);
-	if (matches.length === 0) throw new Error(`no session matches '${reference}' — try \`omp-bus roster\``);
+	if (matches.length === 0) throw new Error(`no session matches '${reference}' — try \`peer-bus roster\``);
 	const exact = matches.filter(
 		(row) => row.id === reference || row.name.toLowerCase() === reference.toLowerCase(),
 	);
@@ -130,7 +125,7 @@ async function main(argv: string[]): Promise<number> {
 			const to = args.positional.shift();
 			if (!to) {
 				throw new Error(
-					`${args.command} needs a recipient: omp-bus ${args.command} <name|id|host:<host>|all|last> <text|->`,
+					`${args.command} needs a recipient: peer-bus ${args.command} <name|id|host:<host>|all|last> <text|->`,
 				);
 			}
 			const me = await resolveIdentity(bus, args);
@@ -156,7 +151,7 @@ async function main(argv: string[]): Promise<number> {
 		}
 		case "reply": {
 			const replyTo = Number(args.positional.shift() ?? flagString(args, "reply-to") ?? 0);
-			if (!replyTo) throw new Error("reply needs the message id: `omp-bus reply <id> <text>`");
+			if (!replyTo) throw new Error("reply needs the message id: `peer-bus reply <id> <text>`");
 			const question = await bus.getMessage(replyTo);
 			if (!question) throw new Error(`no message #${replyTo}`);
 			const me = await resolveIdentity(bus, args);

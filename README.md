@@ -20,19 +20,19 @@ earwig@mac#e5f6   agy          mac     -                   idle     9s    review
 
 Every agent pointed at the same store shares the exact same roster and message log. Backend selection follows this order:
 
-1. `OMP_PEER_BUS_BACKEND=sqlite|md|postgres` (or `--backend`)
-2. `OMP_PEER_BUS_PATH` / `--path` (inferred from `.md`, `.sqlite`/`.db`, or `postgres://`)
-3. `OMP_PEER_BUS_MD_DIR` (Markdown) or `OMP_PEER_BUS_SQLITE` (SQLite)
-4. `OMP_PEER_BUS_URL` or `NEON_URL` (Postgres)
-5. Default: **SQLite** at `~/.omp/agent/bus/peer-bus.sqlite` (zero-config)
+1. `PEER_BUS_BACKEND=sqlite|md|postgres` (or `--backend`)
+2. `PEER_BUS_PATH` / `--path` (inferred from `.md`, `.sqlite`/`.db`, or `postgres://`)
+3. `PEER_BUS_MD_DIR` (Markdown) or `PEER_BUS_SQLITE` (SQLite)
+4. `PEER_BUS_URL` / `NEON_URL`, or `PEER_BUS_ENV` / `~/.config/peer-bus/postgres.env` (Postgres)
+5. Default: **SQLite** at `~/.peer-bus/peer-bus.sqlite` (zero-config)
 
 ### SQLite (default)
 
 Uses Bun's built-in `bun:sqlite` (or Node's `node:sqlite`) in WAL mode. Zero setup.
 
 ```sh
-export OMP_PEER_BUS_BACKEND=sqlite
-export OMP_PEER_BUS_PATH=~/.omp/agent/bus/peer-bus.sqlite
+export PEER_BUS_BACKEND=sqlite
+export PEER_BUS_PATH=~/.peer-bus/peer-bus.sqlite
 ```
 
 ### Markdown (`.md`)
@@ -40,17 +40,17 @@ export OMP_PEER_BUS_PATH=~/.omp/agent/bus/peer-bus.sqlite
 Human-readable, git/Obsidian/Syncthing-friendly Markdown files (`messages.md`, `sessions.md`, `cursors.md`, or `<stem>.sessions.md` / `<stem>.cursors.md` when pointing at a `.md` file), protected by a cooperative lockfile and atomic renames.
 
 ```sh
-export OMP_PEER_BUS_BACKEND=md
-export OMP_PEER_BUS_PATH=~/notes/peer-bus   # directory or path/to/bus.md
+export PEER_BUS_BACKEND=md
+export PEER_BUS_PATH=~/notes/peer-bus   # directory or path/to/bus.md
 ```
 
 ### Postgres / Neon (cross-machine)
 
-Uses `Bun.SQL` so agents across multiple machines share one bus. Apply `schema.sql` once:
+Uses `Bun.SQL` so agents across multiple machines share one bus. Put `PEER_BUS_URL=postgresql://...` in `~/.config/peer-bus/postgres.env` (auto-detected by every harness) or export it, then apply `schema.sql` once:
 
 ```sh
-export OMP_PEER_BUS_BACKEND=postgres
-export OMP_PEER_BUS_URL=postgresql://...
+export PEER_BUS_BACKEND=postgres
+export PEER_BUS_URL=postgresql://...
 bun bin/bus.ts migrate
 ```
 
@@ -143,12 +143,13 @@ bun bin/bus.ts stats --backend md --path /tmp/bus.md
 
 | Variable | Description |
 | --- | --- |
-| `OMP_PEER_BUS` | Set `0`/`false`/`off` to disable the `omp` extension |
-| `OMP_PEER_BUS_QUIET` | Set `1` to stay on the roster without injecting messages (`omp`) |
-| `OMP_PEER_BUS_BACKEND` | `sqlite`, `md`, or `postgres` |
-| `OMP_PEER_BUS_PATH` | Path to `.sqlite` file, `.md` file/dir, or `postgres://` URL |
-| `OMP_PEER_BUS_URL` | Postgres connection URL (also honors `NEON_URL`) |
-| `OMP_PEER_BUS_STATE_DIR` | Override `~/.omp/agent/bus` (socket, log, default SQLite DB) |
+| `PEER_BUS` | Set `0`/`false`/`off` to disable the `omp` extension |
+| `PEER_BUS_QUIET` | Set `1` to stay on the roster without injecting messages (`omp`) |
+| `PEER_BUS_BACKEND` | `sqlite`, `md`, or `postgres` |
+| `PEER_BUS_PATH` | Path to `.sqlite` file, `.md` file/dir, or `postgres://` URL |
+| `PEER_BUS_URL` | Postgres connection URL (also checks `~/.config/peer-bus/postgres.env`) |
+| `PEER_BUS_ENV` | Custom env file containing `PEER_BUS_URL=` / `DATABASE_URL=` / `NEON_URL=` |
+| `PEER_BUS_STATE_DIR` | Override `~/.peer-bus` (socket, log, default SQLite DB) |
 
 ## Security & trust model
 

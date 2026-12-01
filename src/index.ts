@@ -56,20 +56,21 @@ import {
 } from "./protocol";
 
 const DAEMON_PATH = fileURLToPath(new URL("./daemon.ts", import.meta.url));
-const BEAT_MS = Math.min(300000, Math.max(5000, Number(process.env.OMP_PEER_BUS_BEAT_MS ?? 20000)));
+const BEAT_MS = Math.min(
+	300000,
+	Math.max(5000, Number(process.env.PEER_BUS_BEAT_MS ?? process.env.OMP_PEER_BUS_BEAT_MS ?? 20000)),
+);
 /** How long a tool waits for the daemon before giving up. */
 const REQUEST_MS = 20000;
 
-const disabled = /^(0|false|no|off)$/i.test(process.env.OMP_PEER_BUS ?? "");
-/** Register, stay on the roster, but never inject: `OMP_PEER_BUS_QUIET=1`. */
-const quiet = /^(1|true|yes)$/i.test(process.env.OMP_PEER_BUS_QUIET ?? "");
+const disabled = /^(0|false|no|off)$/i.test(process.env.PEER_BUS ?? process.env.OMP_PEER_BUS ?? "");
+/** Register, stay on the roster, but never inject: `PEER_BUS_QUIET=1`. */
+const quiet = /^(1|true|yes)$/i.test(process.env.PEER_BUS_QUIET ?? process.env.OMP_PEER_BUS_QUIET ?? "");
 /**
- * Wire trace: `OMP_PEER_BUS_DEBUG=<path>` appends one line per frame in and per
- * injection out. Off by default — the socket is cross-process, so when delivery
- * goes wrong on one machine this is the only half of the conversation that no
- * log holds.
+ * Wire trace: `PEER_BUS_DEBUG=<path>` appends one line per frame in and per
+ * injection out.
  */
-const DEBUG_PATH = process.env.OMP_PEER_BUS_DEBUG?.trim() ?? "";
+const DEBUG_PATH = (process.env.PEER_BUS_DEBUG ?? process.env.OMP_PEER_BUS_DEBUG)?.trim() ?? "";
 
 function debug(message: string): void {
 	if (!DEBUG_PATH) return;
