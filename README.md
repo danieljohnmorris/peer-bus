@@ -53,7 +53,7 @@ export PEER_BUS_PATH=~/notes/peer-bus   # directory or path/to/bus.md
 
 ### Postgres / Neon (cross-machine)
 
-Uses `Bun.SQL` so agents across multiple machines share one bus. Put `PEER_BUS_URL=postgresql://...` in `~/.config/peer-bus/postgres.env` (auto-detected by every harness) or export it, then apply `schema.sql` once:
+Uses `Bun.SQL` so agents across multiple machines share one bus without exposing any daemon port over the network. [Neon's free tier](https://neon.com/pricing) works well here (its compute suspends when the daemon idle-exits), or point it at any Postgres URL. Put `PEER_BUS_URL=postgresql://...` in `~/.config/peer-bus/postgres.env` (auto-detected by every harness) or export it, then apply `schema.sql` once:
 
 ```sh
 export PEER_BUS_BACKEND=postgres
