@@ -135,6 +135,11 @@ function sendError(id: string | number | null | undefined, code: number, message
 
 export function runMcpServer(argv: string[]): Promise<number> {
 	const flags = parseFlags(argv);
+	if (flags.url?.trim() || (flags.path && /^postgres(ql)?:\/\//i.test(flags.path.trim()))) {
+		process.stderr.write(
+			"peer-bus: warning: passing a Postgres URL in argv exposes credentials to local process listings; prefer --env-file or ~/.config/peer-bus/postgres.env\n",
+		);
+	}
 	const store = createStore({
 		backend: flags.backend,
 		path: flags.path,

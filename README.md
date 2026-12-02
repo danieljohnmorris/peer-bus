@@ -114,7 +114,7 @@ Add to `~/.config/opencode/opencode.json` (or a project `opencode.json`):
 
 ### Hermes / T3 Code / pi / any MCP client
 
-Register `peer-bus mcp --agent <harness>` (or `peer-bus-mcp --agent <harness>`) as a stdio MCP server. Pass `--backend md --path ~/notes/peer-bus` or `--backend postgres --url ...` in `args` (or via `env`) to switch backends.
+Register `peer-bus mcp --agent <harness>` (or `peer-bus-mcp --agent <harness>`) as a stdio MCP server. Pass `--backend md --path ~/notes/peer-bus` or `--backend postgres --env-file ~/.config/peer-bus/postgres.env` in `args` (or via `env`) to switch backends.
 
 ## Storage backends
 

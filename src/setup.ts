@@ -1187,8 +1187,15 @@ export function runSetup(options: SetupOptions = {}, envInput?: SetupEnv): Setup
 				break;
 		}
 		results.push(res);
-		// If explicit non-scoped store flags replaced a harness's previous per-harness env file, clean up the stale file.
-		if (!dryRun && storeSel.hasExplicit && !scopedUrlOnly && res.status !== "error" && res.status !== "warning") {
+		// Clean up obsolete per-harness env file when full setup resets to shared/default
+		// or explicit non-scoped store flags replace it.
+		if (
+			!dryRun &&
+			(!options.only || storeSel.hasExplicit) &&
+			!scopedUrlOnly &&
+			res.status !== "error" &&
+			res.status !== "warning"
+		) {
 			const stalePerHarness = join(env.homeDir, ".config", "peer-bus", `postgres.${harness}.env`);
 			if (existsSync(stalePerHarness)) rmSync(stalePerHarness, { force: true });
 		}

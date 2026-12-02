@@ -637,6 +637,15 @@ describe("runSetup, runUninstall, and runDoctor", () => {
 		expect(claudeRerun.mcpServers["peer-bus"]?.args).toContain("--env-file");
 		expect(claudeRerun.mcpServers["peer-bus"]?.args).toContain(claudeEnvFile);
 
+		// Plain full `setup` resets to shared/default and removes obsolete per-harness env file
+		runSetup({ all: true }, env);
+		expect(existsSync(claudeEnvFile)).toBe(false);
+		runSetup({ only: ["claude-code"] }, env);
+		const claudeAfterReset = JSON.parse(readFileSync(join(homeDir, ".claude.json"), "utf8")) as {
+			mcpServers: Record<string, { args: string[] }>;
+		};
+		expect(claudeAfterReset.mcpServers["peer-bus"]?.args).not.toContain(claudeEnvFile);
+
 		// Missing explicit --env-file selects postgres (so resolvePostgresUrl fails instead of falling back to SQLite)
 		expect(resolveStoreConfig({ envFile: "/nonexistent/env" }, homeDir)).toEqual({
 			backend: "postgres",
