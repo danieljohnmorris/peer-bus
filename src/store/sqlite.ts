@@ -50,7 +50,7 @@ function openSqlite(filePath: string): SqliteDbLike {
 		const code = (error as NodeJS.ErrnoException)?.code;
 		if (code === "ERR_UNKNOWN_BUILTIN_MODULE" || code === "MODULE_NOT_FOUND") {
 			throw new Error(
-				`peer-bus: SQLite backend requires Bun or Node 22.5+ (running Node ${process.version}). Upgrade Node, install Bun, or pass --backend md.`,
+				`peer-bus: SQLite backend requires Bun or Node 22.13+ (running Node ${process.version}; Node 22.5–22.12 requires --experimental-sqlite). Upgrade Node, install Bun, or pass --backend md.`,
 			);
 		}
 		throw error;

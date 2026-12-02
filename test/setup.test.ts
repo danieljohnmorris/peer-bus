@@ -1,5 +1,17 @@
 import { afterEach, describe, expect, test } from "vitest";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	lstatSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	readlinkSync,
+	rmSync,
+	statSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -13,6 +25,7 @@ import {
 	upsertCodexToml,
 	type SetupEnv,
 } from "../src/setup.ts";
+import { resolveStoreConfig } from "../src/store/index.ts";
 
 const tempDirs: string[] = [];
 
@@ -353,5 +366,189 @@ describe("runSetup, runUninstall, and runDoctor", () => {
 			"--backend",
 			"sqlite",
 		]);
+	});
+
+	test("preserves 0600 permissions, writes new configs as 0600, and updates symlinked dotfiles in place", () => {
+		const homeDir = makeTempDir("peer-bus-perm-home-");
+		const dotfilesDir = makeTempDir("peer-bus-dotfiles-");
+		const packageRoot = makeFakePackage(makeTempDir("peer-bus-pkg-"));
+
+		// Existing private 0600 ~/.claude.json
+		const claudeFile = join(homeDir, ".claude.json");
+		writeFileSync(claudeFile, JSON.stringify({ theme: "dark" }), { mode: 0o600 });
+		chmodSync(claudeFile, 0o600);
+
+		// Symlinked dotfiles config for agy
+		const dotfilesMcp = join(dotfilesDir, "mcp_config.json");
+		writeFileSync(dotfilesMcp, JSON.stringify({ mcpServers: { other: { command: "x", args: [] } } }), { mode: 0o600 });
+		chmodSync(dotfilesMcp, 0o600);
+		mkdirSync(join(homeDir, ".gemini", "config"), { recursive: true });
+		const agyLink = join(homeDir, ".gemini", "config", "mcp_config.json");
+		symlinkSync(dotfilesMcp, agyLink);
+
+		const env: SetupEnv = {
+			homeDir,
+			packageRoot,
+			execPath: "/mock/bin/node",
+			isBun: false,
+			which: () => null,
+		};
+
+		runSetup({ only: ["claude-code", "agy", "codex"] }, env);
+
+		// Existing 0600 file stayed 0600
+		expect(statSync(claudeFile).mode & 0o777).toBe(0o600);
+		// Newly created codex config is 0600 (not world-readable)
+		const codexFile = join(homeDir, ".codex", "config.toml");
+		expect(statSync(codexFile).mode & 0o777).toBe(0o600);
+		// Symlinked dotfiles config is still a symlink, target was updated and stayed 0600
+		expect(lstatSync(agyLink).isSymbolicLink()).toBe(true);
+		expect(readlinkSync(agyLink)).toBe(dotfilesMcp);
+		expect(statSync(dotfilesMcp).mode & 0o777).toBe(0o600);
+		const dotfilesParsed = JSON.parse(readFileSync(dotfilesMcp, "utf8")) as {
+			mcpServers: Record<string, unknown>;
+		};
+		expect(dotfilesParsed.mcpServers["peer-bus"]).toBeDefined();
+		expect(dotfilesParsed.mcpServers.other).toBeDefined();
+
+		// Uninstall also preserves permissions and symlink
+		runUninstall({ only: ["claude-code", "agy"] }, env);
+		expect(statSync(claudeFile).mode & 0o777).toBe(0o600);
+		expect(lstatSync(agyLink).isSymbolicLink()).toBe(true);
+		expect(statSync(dotfilesMcp).mode & 0o777).toBe(0o600);
+	});
+
+	test("resolves relative --path, persists custom store for omp, and keeps --url creds out of harness configs", () => {
+		const homeDir = makeTempDir("peer-bus-store-home-");
+		const workDir = makeTempDir("peer-bus-cwd-");
+		const packageRoot = makeFakePackage(makeTempDir("peer-bus-pkg-"));
+
+		const env: SetupEnv = {
+			homeDir,
+			cwd: workDir,
+			packageRoot,
+			execPath: "/mock/bin/node",
+			isBun: false,
+			which: (bin) => (bin === "bun" ? "/mock/bin/bun" : null),
+		};
+
+		// Relative path is resolved to absolute and persisted to config.json for omp
+		runSetup({ all: true, backend: "md", path: "./notes/bus.md" }, env);
+		const expectedAbs = join(workDir, "notes", "bus.md");
+		const claudeCfg = JSON.parse(readFileSync(join(homeDir, ".claude.json"), "utf8")) as {
+			mcpServers: Record<string, { args: string[] }>;
+		};
+		expect(claudeCfg.mcpServers["peer-bus"]?.args).toContain(expectedAbs);
+		expect(claudeCfg.mcpServers["peer-bus"]?.args).not.toContain("./notes/bus.md");
+
+		// omp daemon (which calls resolveStoreConfig with no args) gets the exact same Markdown store
+		const ompResolved = resolveStoreConfig({}, homeDir);
+		expect(ompResolved.backend).toBe("md");
+		expect(ompResolved.path).toBe(expectedAbs);
+		expect(statSync(join(homeDir, ".config", "peer-bus", "config.json")).mode & 0o777).toBe(0o600);
+
+		// --url stores credentials only in 0600 postgres.env, never in harness JSON/TOML files
+		const pgUrl = "postgresql://user:secretpass@localhost:5432/peer_bus";
+		runSetup({ all: true, backend: "postgres", url: pgUrl }, env);
+		const envFile = join(homeDir, ".config", "peer-bus", "postgres.env");
+		expect(statSync(envFile).mode & 0o777).toBe(0o600);
+		expect(readFileSync(envFile, "utf8")).toContain(pgUrl);
+		expect(readFileSync(join(homeDir, ".claude.json"), "utf8")).not.toContain("secretpass");
+		expect(readFileSync(join(homeDir, ".codex", "config.toml"), "utf8")).not.toContain("secretpass");
+		expect(resolveStoreConfig({}, homeDir).backend).toBe("postgres");
+
+		// Full uninstall clears config.json while preserving postgres.env
+		runUninstall({}, env);
+		expect(existsSync(join(homeDir, ".config", "peer-bus", "config.json"))).toBe(false);
+		expect(existsSync(envFile)).toBe(true);
+	});
+
+	test("preserves existing unmanaged fields (env, timeout, Codex keys) when re-running setup", () => {
+		const homeDir = makeTempDir("peer-bus-preserve-home-");
+		const packageRoot = makeFakePackage(makeTempDir("peer-bus-pkg-"));
+
+		writeFileSync(
+			join(homeDir, ".claude.json"),
+			JSON.stringify(
+				{
+					mcpServers: {
+						"peer-bus": {
+							command: "/old/bun",
+							args: ["/old/mcp.ts"],
+							env: { PEER_BUS_BACKEND: "md", PEER_BUS_PATH: "/custom/bus.md" },
+							timeout: 120,
+						},
+					},
+				},
+				null,
+				2,
+			),
+		);
+		mkdirSync(join(homeDir, ".gemini", "config"), { recursive: true });
+		writeFileSync(
+			join(homeDir, ".gemini", "config", "mcp_config.json"),
+			JSON.stringify(
+				{
+					mcpServers: {
+						"peer-bus": {
+							command: "/old/bun",
+							args: ["/old/mcp.ts"],
+							env: { PEER_BUS_URL: "postgresql://user:pass@localhost:5432/db" },
+						},
+					},
+				},
+				null,
+				2,
+			),
+		);
+		mkdirSync(join(homeDir, ".codex"), { recursive: true });
+		writeFileSync(
+			join(homeDir, ".codex", "config.toml"),
+			[
+				"[mcp_servers.peer-bus]",
+				'command = "/old/bun"',
+				'args = ["/old/mcp.ts"]',
+				"startup_timeout_sec = 30",
+				"",
+				"[mcp_servers.peer-bus.env]",
+				'PEER_BUS_BACKEND = "md"',
+				"",
+			].join("\n"),
+		);
+
+		const env: SetupEnv = {
+			homeDir,
+			packageRoot,
+			execPath: "/mock/bin/node",
+			isBun: false,
+			which: (bin) => (bin === "bun" ? "/mock/bin/bun" : null),
+		};
+
+		runSetup({ only: ["claude-code", "agy", "codex"] }, env);
+
+		const claudeAfter = JSON.parse(readFileSync(join(homeDir, ".claude.json"), "utf8")) as {
+			mcpServers: Record<string, { command: string; env?: Record<string, string>; timeout?: number }>;
+		};
+		expect(claudeAfter.mcpServers["peer-bus"]?.command).toBe("/mock/bin/node");
+		expect(claudeAfter.mcpServers["peer-bus"]?.env).toEqual({
+			PEER_BUS_BACKEND: "md",
+			PEER_BUS_PATH: "/custom/bus.md",
+		});
+		expect(claudeAfter.mcpServers["peer-bus"]?.timeout).toBe(120);
+
+		// Existing agy entry with PEER_BUS_URL in env keeps env AND selects Bun
+		const agyAfter = JSON.parse(readFileSync(join(homeDir, ".gemini", "config", "mcp_config.json"), "utf8")) as {
+			mcpServers: Record<string, { command: string; env?: Record<string, string> }>;
+		};
+		expect(agyAfter.mcpServers["peer-bus"]?.command).toBe("/mock/bin/bun");
+		expect(agyAfter.mcpServers["peer-bus"]?.env).toEqual({
+			PEER_BUS_URL: "postgresql://user:pass@localhost:5432/db",
+		});
+
+		// Codex preserves startup_timeout_sec and [mcp_servers.peer-bus.env]
+		const codexAfter = readFileSync(join(homeDir, ".codex", "config.toml"), "utf8");
+		expect(codexAfter).toContain("startup_timeout_sec = 30");
+		expect(codexAfter).toContain("[mcp_servers.peer-bus.env]");
+		expect(codexAfter).toContain('PEER_BUS_BACKEND = "md"');
 	});
 });

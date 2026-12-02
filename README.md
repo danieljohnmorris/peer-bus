@@ -4,7 +4,7 @@
 [![Release](https://img.shields.io/github/v/release/danieljohnmorris/peer-bus)](https://github.com/danieljohnmorris/peer-bus/releases/latest)
 [![License: MIT](https://img.shields.io/github/license/danieljohnmorris/peer-bus)](LICENSE)
 ![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)
-![Runtime: Node 22.5+ | Bun](https://img.shields.io/badge/runtime-Node%2022.5%2B%20%7C%20Bun-14151a?logo=bun&logoColor=fbf0df)
+![Runtime: Node 22.13+ | Bun](https://img.shields.io/badge/runtime-Node%2022.13%2B%20%7C%20Bun-14151a?logo=bun&logoColor=fbf0df)
 ![Protocol: MCP](https://img.shields.io/badge/protocol-MCP-6366f1)
 
 ![peer-bus — one shared bus for all your coding agents](assets/banner.jpg)
@@ -13,7 +13,7 @@
 
 Inspired by how Grok Bots talk to each other, `peer-bus` lets **omp**, **Claude Code**, **Codex**, **Antigravity (`agy`)**, **OpenCode**, **Hermes**, **T3 Code**, and **pi** see who's online, see what each session is working on, and ask/tell each other things directly — without you playing copy-paste relay.
 
-Zero runtime npm dependencies. Works on **Node 22.5+** and **[Bun](https://bun.sh)** for the CLI, MCP server, SQLite, and Markdown backends (**Bun** is required for the cross-machine Postgres/Neon backend and the native `omp` extension).
+Zero runtime npm dependencies. Works on **Node 22.13+** and **[Bun](https://bun.sh)** for the CLI, MCP server, SQLite, and Markdown backends (**Bun** is required for the cross-machine Postgres/Neon backend and the native `omp` extension).
 
 ```
 > peer-bus roster
@@ -128,7 +128,7 @@ Every agent pointed at the same store shares the exact same roster and message l
 
 ### SQLite (default)
 
-Uses Node's built-in `node:sqlite` (Node 22.5+) or Bun's `bun:sqlite` in WAL mode. Zero setup.
+Uses Node's built-in `node:sqlite` (Node 22.13+) or Bun's `bun:sqlite` in WAL mode. Zero setup.
 
 ```sh
 export PEER_BUS_BACKEND=sqlite

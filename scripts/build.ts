@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 /**
  * Build standalone ESM bundles in `dist/` that run cleanly under both
- * Node 22.5+ and Bun with zero runtime dependencies.
+ * Node 22.13+ and Bun with zero runtime dependencies.
  */
 import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";

@@ -6,8 +6,10 @@
  * invoked from an ephemeral cache) so GUI/non-login MCP launchers don't hit ENOENT.
  */
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import {
 	accessSync,
+	chmodSync,
 	constants as fsConstants,
 	existsSync,
 	lstatSync,
@@ -25,7 +27,13 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createStore, resolveBackendKind, type StoreConfig } from "./store/index.ts";
+import {
+	createStore,
+	hasEnvFileUrl,
+	resolveBackendKind,
+	storeConfigFilePath,
+	type StoreConfig,
+} from "./store/index.ts";
 import { STATE_DIR } from "./protocol.ts";
 
 export type HarnessId = "omp" | "claude-code" | "agy" | "codex" | "opencode";
@@ -35,6 +43,7 @@ export type InstallMode = "auto" | "local" | "npx" | "bunx";
 
 export interface SetupEnv {
 	homeDir?: string;
+	cwd?: string;
 	packageRoot?: string;
 	execPath?: string;
 	isBun?: boolean;
@@ -224,6 +233,7 @@ export function parseHarnessList(raw?: string): HarnessId[] | undefined {
 function resolvedEnv(env?: SetupEnv) {
 	return {
 		homeDir: env?.homeDir ?? homedir(),
+		cwd: env?.cwd ?? process.cwd(),
 		packageRoot: env?.packageRoot ?? defaultPackageRoot(),
 		execPath: env?.execPath ?? process.execPath,
 		isBun: env?.isBun ?? "Bun" in globalThis,
@@ -265,12 +275,57 @@ function detectHarness(harness: HarnessId, homeDir: string, which: (bin: string)
 	}
 }
 
-function buildBackendArgs(options: StoreConfig): string[] {
-	const args: string[] = [];
-	if (options.backend?.trim()) args.push("--backend", options.backend.trim());
-	if (options.path?.trim()) args.push("--path", options.path.trim());
-	if (options.url?.trim()) args.push("--url", options.url.trim());
-	return args;
+function expandAndResolvePath(rawPath: string, cwd: string, homeDir: string): string {
+	const trimmed = rawPath.trim();
+	if (!trimmed || trimmed === ":memory:" || /^postgres(ql)?:\/\//i.test(trimmed)) return trimmed;
+	if (trimmed === "~") return homeDir;
+	if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+		return resolve(homeDir, trimmed.slice(2));
+	}
+	return resolve(cwd, trimmed);
+}
+
+interface NormalizedStoreSelection {
+	hasExplicit: boolean;
+	backend?: string;
+	localPath?: string;
+	postgresUrl?: string;
+	mcpArgs: string[];
+}
+
+function normalizeStoreSelection(
+	options: StoreConfig,
+	env: ReturnType<typeof resolvedEnv>,
+): NormalizedStoreSelection {
+	const backend = options.backend?.trim() || undefined;
+	const rawPath = options.path?.trim() || undefined;
+	const rawUrl = options.url?.trim() || undefined;
+	const hasExplicit = Boolean(backend || rawPath || rawUrl);
+
+	let postgresUrl = rawUrl;
+	let localPath: string | undefined;
+	if (rawPath) {
+		if (/^postgres(ql)?:\/\//i.test(rawPath)) {
+			postgresUrl = postgresUrl ?? rawPath;
+		} else {
+			localPath = expandAndResolvePath(rawPath, env.cwd, env.homeDir);
+		}
+	}
+
+	const effectiveBackend = backend ?? (postgresUrl ? "postgres" : undefined);
+	const mcpArgs: string[] = [];
+	if (effectiveBackend) mcpArgs.push("--backend", effectiveBackend);
+	if (localPath) mcpArgs.push("--path", localPath);
+	// Never embed raw Postgres URLs/credentials into harness MCP config files;
+	// setup writes them to ~/.config/peer-bus/postgres.env (0600) instead.
+
+	return {
+		hasExplicit,
+		backend: effectiveBackend,
+		localPath,
+		postgresUrl,
+		mcpArgs,
+	};
 }
 
 interface McpCommandSpec {
@@ -278,21 +333,33 @@ interface McpCommandSpec {
 	ephemeral: boolean;
 	command: string;
 	baseArgs: string[];
+	wantsPostgres: boolean;
 	warnings: string[];
 }
 
 function resolveMcpCommand(
 	env: ReturnType<typeof resolvedEnv>,
 	options: SetupOptions,
+	storeSel: NormalizedStoreSelection,
 ): McpCommandSpec {
 	const warnings: string[] = [];
 	const ephemeral = isEphemeralRoot(env.packageRoot);
 	const requested = options.mode ?? "auto";
-	const wantsPostgres =
-		resolveBackendKind(
-			{ backend: options.backend, path: options.path, url: options.url },
-			env.homeDir,
-		) === "postgres";
+	// Full `peer-bus setup` with no explicit store flags clears any prior config.json,
+	// so resolve Postgres intent against explicit env / postgres.env rather than stale config.json.
+	const wantsPostgres = storeSel.hasExplicit
+		? resolveBackendKind(
+				{ backend: storeSel.backend, path: storeSel.localPath, url: storeSel.postgresUrl },
+				env.homeDir,
+			) === "postgres"
+		: options.only
+			? resolveBackendKind({}, env.homeDir) === "postgres"
+			: Boolean(
+					process.env.PEER_BUS_URL?.trim() ||
+						process.env.OMP_PEER_BUS_URL?.trim() ||
+						process.env.NEON_URL?.trim() ||
+						hasEnvFileUrl(env.homeDir),
+				);
 
 	let mode: "local" | "npx" | "bunx";
 	if (requested === "npx" || requested === "bunx" || requested === "local") {
@@ -316,6 +383,7 @@ function resolveMcpCommand(
 			ephemeral,
 			command: env.which("npx") ?? "npx",
 			baseArgs: ["-y", "peer-bus", "mcp"],
+			wantsPostgres,
 			warnings,
 		};
 	}
@@ -326,11 +394,12 @@ function resolveMcpCommand(
 			ephemeral,
 			command: env.which("bunx") ?? "bunx",
 			baseArgs: ["--bun", "peer-bus", "mcp"],
+			wantsPostgres,
 			warnings,
 		};
 	}
 
-	// Local mode: prefer compiled dist/mcp.js (works on Node 22.5+ and Bun), fallback to bin/mcp.ts
+	// Local mode: prefer compiled dist/mcp.js (works on Node 22.13+ and Bun), fallback to bin/mcp.ts
 	const distMcp = join(env.packageRoot, "dist", "mcp.js");
 	const srcMcp = join(env.packageRoot, "bin", "mcp.ts");
 	const entrypoint = existsSync(distMcp) ? distMcp : srcMcp;
@@ -350,15 +419,51 @@ function resolveMcpCommand(
 		ephemeral,
 		command: runtime,
 		baseArgs: [entrypoint],
+		wantsPostgres,
 		warnings,
 	};
 }
 
-function writeAtomic(filePath: string, content: string): void {
-	mkdirSync(dirname(filePath), { recursive: true });
-	const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-	writeFileSync(tmp, content, "utf8");
-	renameSync(tmp, filePath);
+/**
+ * Follow symlinks so atomic writes update dotfiles targets in place rather than
+ * replacing the user's symlink with a disconnected regular file.
+ */
+function resolveWriteTarget(filePath: string): string {
+	let current = filePath;
+	for (let depth = 0; depth < 10; depth++) {
+		try {
+			const st = lstatSync(current);
+			if (!st.isSymbolicLink()) return current;
+			current = resolve(dirname(current), readlinkSync(current));
+		} catch {
+			return current;
+		}
+	}
+	return current;
+}
+
+function writeAtomic(
+	filePath: string,
+	content: string,
+	options: { forceMode?: number; dirMode?: number } = {},
+): void {
+	const target = resolveWriteTarget(filePath);
+	let mode = options.forceMode ?? 0o600;
+	if (options.forceMode === undefined) {
+		try {
+			mode = statSync(target).mode & 0o777;
+		} catch {
+			mode = 0o600;
+		}
+	}
+	mkdirSync(dirname(target), {
+		recursive: true,
+		...(options.dirMode !== undefined ? { mode: options.dirMode } : {}),
+	});
+	const tmp = `${target}.${process.pid}.${Date.now()}.${randomBytes(4).toString("hex")}.tmp`;
+	writeFileSync(tmp, content, { encoding: "utf8", mode: 0o600 });
+	chmodSync(tmp, mode);
+	renameSync(tmp, target);
 }
 
 function readJsonObject(filePath: string): { ok: true; data: Record<string, unknown>; existed: boolean } | { ok: false; error: string } {
@@ -383,11 +488,25 @@ function deepEqual(a: unknown, b: unknown): boolean {
 	return JSON.stringify(a) === JSON.stringify(b);
 }
 
+function entryEnvWantsPostgres(entry: unknown): boolean {
+	if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
+	const obj = entry as Record<string, unknown>;
+	const envMap = (obj.env ?? obj.environment) as Record<string, unknown> | undefined;
+	if (!envMap || typeof envMap !== "object" || Array.isArray(envMap)) return false;
+	const backend = String(envMap.PEER_BUS_BACKEND ?? envMap.OMP_PEER_BUS_BACKEND ?? "").trim().toLowerCase();
+	if (backend === "postgres" || backend === "postgresql" || backend === "pg" || backend === "neon") return true;
+	if (backend === "sqlite" || backend === "md" || backend === "markdown") return false;
+	const url = String(envMap.PEER_BUS_URL ?? envMap.OMP_PEER_BUS_URL ?? envMap.NEON_URL ?? "").trim();
+	if (url) return true;
+	const pathVal = String(envMap.PEER_BUS_PATH ?? envMap.OMP_PEER_BUS_PATH ?? "").trim();
+	return /^postgres(ql)?:\/\//i.test(pathVal);
+}
+
 function upsertJsonMcp(
 	harness: HarnessId,
 	filePath: string,
 	containerKey: "mcpServers" | "mcp",
-	entry: Record<string, unknown>,
+	buildEntry: (previous: unknown) => Record<string, unknown>,
 	dryRun: boolean,
 ): HarnessResult {
 	const loaded = readJsonObject(filePath);
@@ -411,10 +530,16 @@ function upsertJsonMcp(
 		? { ...(existingContainer as Record<string, unknown>) }
 		: {};
 	const previous = servers["peer-bus"];
-	if (previous !== undefined && deepEqual(previous, entry)) {
+	const managed = buildEntry(previous);
+	// Preserve unmanaged user fields (such as custom `env` / `environment` / `timeout`).
+	const merged =
+		previous && typeof previous === "object" && !Array.isArray(previous)
+			? { ...(previous as Record<string, unknown>), ...managed }
+			: managed;
+	if (previous !== undefined && deepEqual(previous, merged)) {
 		return { harness, configPath: filePath, status: "unchanged", detail: "already up to date" };
 	}
-	servers["peer-bus"] = entry;
+	servers["peer-bus"] = merged;
 	const next = { ...root, [containerKey]: servers };
 	if (!dryRun) {
 		writeAtomic(filePath, `${JSON.stringify(next, null, 2)}\n`);
@@ -502,11 +627,36 @@ export function upsertCodexToml(content: string, command: string, args: string[]
 	while (endIdx - trailingBlank > startIdx + 1 && lines[endIdx - 1 - trailingBlank]!.trim() === "") {
 		trailingBlank++;
 	}
-	const existingSection = lines.slice(startIdx, endIdx - trailingBlank).join("\n");
-	if (existingSection === block) {
+	const existingBody = lines.slice(startIdx + 1, endIdx - trailingBlank);
+	const updatedBody: string[] = [];
+	let sawCommand = false;
+	let sawArgs = false;
+	for (const line of existingBody) {
+		if (/^\s*command\s*=/.test(line)) {
+			if (!sawCommand) {
+				updatedBody.push(`command = ${tomlString(command)}`);
+				sawCommand = true;
+			}
+			continue;
+		}
+		if (/^\s*args\s*=/.test(line)) {
+			if (!sawArgs) {
+				updatedBody.push(`args = [${args.map(tomlString).join(", ")}]`);
+				sawArgs = true;
+			}
+			continue;
+		}
+		updatedBody.push(line);
+	}
+	if (!sawCommand) updatedBody.unshift(`command = ${tomlString(command)}`);
+	if (!sawArgs) updatedBody.splice(1, 0, `args = [${args.map(tomlString).join(", ")}]`);
+
+	const existingSection = [lines[startIdx]!, ...existingBody].join("\n");
+	const nextSection = [lines[startIdx]!, ...updatedBody].join("\n");
+	if (existingSection === nextSection) {
 		return { next: content, action: "unchanged" };
 	}
-	const replacement = block.split("\n");
+	const replacement = nextSection.split("\n");
 	const separator = endIdx < lines.length ? [""] : [];
 	const rebuilt = [...lines.slice(0, startIdx), ...replacement, ...separator, ...lines.slice(endIdx)];
 	const next = `${rebuilt.join("\n").replace(/\n+$/, "")}\n`;
@@ -712,8 +862,8 @@ function removeOmp(linkPath: string, dryRun: boolean): HarnessResult {
 export function runSetup(options: SetupOptions = {}, envInput?: SetupEnv): SetupReport {
 	const env = resolvedEnv(envInput);
 	const dryRun = Boolean(options.dryRun);
-	const spec = resolveMcpCommand(env, options);
-	const backendArgs = buildBackendArgs(options);
+	const storeSel = normalizeStoreSelection(options, env);
+	const spec = resolveMcpCommand(env, options, storeSel);
 
 	const targets: HarnessId[] = options.only
 		? options.only
@@ -721,8 +871,46 @@ export function runSetup(options: SetupOptions = {}, envInput?: SetupEnv): Setup
 			? [...ALL_HARNESSES]
 			: ALL_HARNESSES.filter((h) => detectHarness(h, env.homeDir, env.which));
 
-	const results: HarnessResult[] = [];
 	const selected = new Set(targets);
+
+	// Persist explicit store selection so `omp` (which spawns `daemon.ts` without MCP args)
+	// and CLI invocations share the exact same store as MCP clients.
+	if (!dryRun) {
+		if (storeSel.postgresUrl) {
+			const envPath = join(env.homeDir, ".config", "peer-bus", "postgres.env");
+			writeAtomic(envPath, `PEER_BUS_URL=${JSON.stringify(storeSel.postgresUrl)}\n`, {
+				forceMode: 0o600,
+				dirMode: 0o700,
+			});
+		}
+		const cfgPath = storeConfigFilePath(env.homeDir);
+		if (storeSel.hasExplicit && (!options.only || selected.has("omp"))) {
+			const persisted: Record<string, string> = {};
+			if (storeSel.backend) persisted.backend = storeSel.backend;
+			if (storeSel.localPath) persisted.path = storeSel.localPath;
+			writeAtomic(cfgPath, `${JSON.stringify(persisted, null, 2)}\n`, {
+				forceMode: 0o600,
+				dirMode: 0o700,
+			});
+		} else if (!storeSel.hasExplicit && !options.only && existsSync(cfgPath)) {
+			rmSync(cfgPath, { force: true });
+		}
+	}
+
+	const commandForEntry = (previous: unknown): string => {
+		if (
+			spec.mode === "local" &&
+			!storeSel.hasExplicit &&
+			!spec.wantsPostgres &&
+			!env.isBun &&
+			entryEnvWantsPostgres(previous)
+		) {
+			return findBun(env.homeDir, env.which) ?? spec.command;
+		}
+		return spec.command;
+	};
+
+	const results: HarnessResult[] = [];
 
 	for (const harness of ALL_HARNESSES) {
 		const configPath = configPathFor(harness, env.homeDir);
@@ -730,7 +918,7 @@ export function runSetup(options: SetupOptions = {}, envInput?: SetupEnv): Setup
 			results.push({ harness, configPath, status: "skipped", detail: "not detected" });
 			continue;
 		}
-		const mcpArgs = [...spec.baseArgs, "--agent", harness, ...backendArgs];
+		const mcpArgs = [...spec.baseArgs, "--agent", harness, ...storeSel.mcpArgs];
 		switch (harness) {
 			case "omp":
 				results.push(setupOmp(configPath, env.packageRoot, spec.ephemeral && spec.mode !== "local", dryRun));
@@ -741,14 +929,20 @@ export function runSetup(options: SetupOptions = {}, envInput?: SetupEnv): Setup
 						harness,
 						configPath,
 						"mcpServers",
-						{ type: "stdio", command: spec.command, args: mcpArgs },
+						(prev) => ({ type: "stdio", command: commandForEntry(prev), args: mcpArgs }),
 						dryRun,
 					),
 				);
 				break;
 			case "agy":
 				results.push(
-					upsertJsonMcp(harness, configPath, "mcpServers", { command: spec.command, args: mcpArgs }, dryRun),
+					upsertJsonMcp(
+						harness,
+						configPath,
+						"mcpServers",
+						(prev) => ({ command: commandForEntry(prev), args: mcpArgs }),
+						dryRun,
+					),
 				);
 				break;
 			case "codex":
@@ -760,7 +954,7 @@ export function runSetup(options: SetupOptions = {}, envInput?: SetupEnv): Setup
 						harness,
 						configPath,
 						"mcp",
-						{ type: "local", command: [spec.command, ...mcpArgs], enabled: true },
+						(prev) => ({ type: "local", command: [commandForEntry(prev), ...mcpArgs], enabled: true }),
 						dryRun,
 					),
 				);
@@ -805,6 +999,11 @@ export function runUninstall(
 				results.push(removeJsonMcp(harness, configPath, "mcp", dryRun));
 				break;
 		}
+	}
+
+	if (!options.only && !dryRun) {
+		const cfgPath = storeConfigFilePath(env.homeDir);
+		if (existsSync(cfgPath)) rmSync(cfgPath, { force: true });
 	}
 
 	return results;
