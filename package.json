@@ -1,6 +1,6 @@
 {
   "name": "peer-bus",
-  "version": "0.2.0",
+  "version": "1.1.0",
   "description": "Shared message bus and live roster for coding agents (omp, Claude Code, Codex, Antigravity, OpenCode, T3 Code) with SQLite, Markdown, and Postgres backends",
   "type": "module",
   "main": "src/index.ts",
