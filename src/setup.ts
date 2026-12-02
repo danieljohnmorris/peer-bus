@@ -715,10 +715,38 @@ function renderCodexBlock(command: string, args: string[]): string {
 	].join("\n");
 }
 
+function scanMultilineTomlString(
+	lines: string[],
+	startIdx: number,
+	afterEq: string,
+	delim: '"""' | "'''",
+): number {
+	const trimmed = afterEq.trimStart();
+	const rest = trimmed.slice(3);
+	const findClose = (chunk: string): boolean => {
+		let escaped = false;
+		for (let i = 0; i <= chunk.length - 3; i++) {
+			if (delim === '"""' && chunk[i] === "\\" && !escaped) {
+				escaped = true;
+				continue;
+			}
+			if (!escaped && chunk.slice(i, i + 3) === delim) return true;
+			escaped = false;
+		}
+		return false;
+	};
+	if (findClose(rest)) return startIdx;
+	for (let idx = startIdx + 1; idx < lines.length; idx++) {
+		if (findClose(lines[idx]!)) return idx;
+	}
+	return lines.length - 1;
+}
+
 function stripStoreKeysFromCodexEnv(lines: string[]): string[] {
 	const out: string[] = [];
 	let inPeerBusEnv = false;
-	for (const line of lines) {
+	for (let i = 0; i < lines.length; i++) {
+		const line = lines[i]!;
 		if (CODEX_ENV_SUBTABLE_RE.test(line)) {
 			inPeerBusEnv = true;
 			out.push(line);
@@ -728,8 +756,18 @@ function stripStoreKeysFromCodexEnv(lines: string[]): string[] {
 			inPeerBusEnv = false;
 		}
 		if (inPeerBusEnv) {
-			const keyMatch = /^\s*([A-Za-z0-9_-]+)\s*=/.exec(line);
-			if (keyMatch && STORE_ENV_KEYS.has(keyMatch[1]!)) continue;
+			const keyMatch = /^\s*([A-Za-z0-9_-]+)\s*=(.*)$/.exec(line);
+			if (keyMatch && STORE_ENV_KEYS.has(keyMatch[1]!)) {
+				const rhs = keyMatch[2]!.trimStart();
+				if (rhs.startsWith('"""')) {
+					i = scanMultilineTomlString(lines, i, rhs, '"""');
+				} else if (rhs.startsWith("'''")) {
+					i = scanMultilineTomlString(lines, i, rhs, "'''");
+				} else if (rhs.startsWith("[")) {
+					i = scanTomlArray(lines, i, rhs).endIdx;
+				}
+				continue;
+			}
 		}
 		out.push(line);
 	}
@@ -1030,9 +1068,16 @@ export function runSetup(options: SetupOptions = {}, envInput?: SetupEnv): Setup
 	const sharedEnvFile = join(env.homeDir, ".config", "peer-bus", "postgres.env");
 
 	const envFileForHarness = (harness: HarnessId): string | undefined => {
-		if (!storeSel.postgresUrl) return undefined;
-		if (scopedUrlOnly) return join(env.homeDir, ".config", "peer-bus", `postgres.${harness}.env`);
-		return sharedEnvFile;
+		if (storeSel.postgresUrl) {
+			if (scopedUrlOnly) return join(env.homeDir, ".config", "peer-bus", `postgres.${harness}.env`);
+			return sharedEnvFile;
+		}
+		// Preserve an existing per-harness private env file when re-running setup without new store flags.
+		if (!storeSel.hasExplicit && options.only) {
+			const existingScoped = join(env.homeDir, ".config", "peer-bus", `postgres.${harness}.env`);
+			if (existsSync(existingScoped)) return existingScoped;
+		}
+		return undefined;
 	};
 
 	// Persist explicit store selection so `omp` (which spawns `daemon.ts` without MCP args)
@@ -1068,13 +1113,12 @@ export function runSetup(options: SetupOptions = {}, envInput?: SetupEnv): Setup
 		}
 	}
 
-	const commandForEntry = (previous: unknown): string => {
+	const commandForEntry = (previous: unknown, forcePostgres = false): string => {
 		if (
 			spec.mode === "local" &&
-			!storeSel.hasExplicit &&
 			!spec.wantsPostgres &&
 			!env.isBun &&
-			entryEnvWantsPostgres(previous)
+			(forcePostgres || (!storeSel.hasExplicit && entryEnvWantsPostgres(previous)))
 		) {
 			return findBun(env.homeDir, env.which) ?? spec.command;
 		}
@@ -1090,51 +1134,63 @@ export function runSetup(options: SetupOptions = {}, envInput?: SetupEnv): Setup
 			continue;
 		}
 		const envFile = envFileForHarness(harness);
-		const envArgs = envFile ? ["--env-file", envFile] : [];
+		const preservedScopedPg = Boolean(!storeSel.hasExplicit && envFile);
+		const envArgs = envFile ? [...(preservedScopedPg ? ["--backend", "postgres"] : []), "--env-file", envFile] : [];
 		const mcpArgs = [...spec.baseArgs, "--agent", harness, ...storeSel.mcpArgs, ...envArgs];
+		let res: HarnessResult;
 		switch (harness) {
 			case "omp":
-				results.push(setupOmp(configPath, env.packageRoot, spec.ephemeral && spec.mode !== "local", dryRun));
+				res = setupOmp(configPath, env.packageRoot, spec.ephemeral && spec.mode !== "local", dryRun);
 				break;
 			case "claude-code":
-				results.push(
-					upsertJsonMcp(
-						harness,
-						configPath,
-						"mcpServers",
-						(prev) => ({ type: "stdio", command: commandForEntry(prev), args: mcpArgs }),
-						dryRun,
-						storeSel.hasExplicit,
-					),
+				res = upsertJsonMcp(
+					harness,
+					configPath,
+					"mcpServers",
+					(prev) => ({ type: "stdio", command: commandForEntry(prev, preservedScopedPg), args: mcpArgs }),
+					dryRun,
+					storeSel.hasExplicit,
 				);
 				break;
 			case "agy":
-				results.push(
-					upsertJsonMcp(
-						harness,
-						configPath,
-						"mcpServers",
-						(prev) => ({ command: commandForEntry(prev), args: mcpArgs }),
-						dryRun,
-						storeSel.hasExplicit,
-					),
+				res = upsertJsonMcp(
+					harness,
+					configPath,
+					"mcpServers",
+					(prev) => ({ command: commandForEntry(prev, preservedScopedPg), args: mcpArgs }),
+					dryRun,
+					storeSel.hasExplicit,
 				);
 				break;
 			case "codex":
-				results.push(upsertCodex(configPath, spec.command, mcpArgs, dryRun, storeSel.hasExplicit));
-				break;
-			case "opencode":
-				results.push(
-					upsertJsonMcp(
-						harness,
-						configPath,
-						"mcp",
-						(prev) => ({ type: "local", command: [commandForEntry(prev), ...mcpArgs], enabled: true }),
-						dryRun,
-						storeSel.hasExplicit,
-					),
+				res = upsertCodex(
+					configPath,
+					commandForEntry(undefined, preservedScopedPg),
+					mcpArgs,
+					dryRun,
+					storeSel.hasExplicit,
 				);
 				break;
+			case "opencode":
+				res = upsertJsonMcp(
+					harness,
+					configPath,
+					"mcp",
+					(prev) => ({
+						type: "local",
+						command: [commandForEntry(prev, preservedScopedPg), ...mcpArgs],
+						enabled: true,
+					}),
+					dryRun,
+					storeSel.hasExplicit,
+				);
+				break;
+		}
+		results.push(res);
+		// If explicit non-scoped store flags replaced a harness's previous per-harness env file, clean up the stale file.
+		if (!dryRun && storeSel.hasExplicit && !scopedUrlOnly && res.status !== "error" && res.status !== "warning") {
+			const stalePerHarness = join(env.homeDir, ".config", "peer-bus", `postgres.${harness}.env`);
+			if (existsSync(stalePerHarness)) rmSync(stalePerHarness, { force: true });
 		}
 	}
 
@@ -1148,7 +1204,7 @@ export function runSetup(options: SetupOptions = {}, envInput?: SetupEnv): Setup
 }
 
 export function runUninstall(
-	options: { only?: HarnessId[]; dryRun?: boolean } = {},
+	options: { only?: HarnessId[]; dryRun?: boolean; purge?: boolean } = {},
 	envInput?: SetupEnv,
 ): HarnessResult[] {
 	const env = resolvedEnv(envInput);
@@ -1158,33 +1214,39 @@ export function runUninstall(
 
 	for (const harness of targets) {
 		const configPath = configPathFor(harness, env.homeDir);
+		let res: HarnessResult;
 		switch (harness) {
 			case "omp":
-				results.push(removeOmp(configPath, dryRun));
+				res = removeOmp(configPath, dryRun);
 				break;
 			case "claude-code":
-				results.push(removeJsonMcp(harness, configPath, "mcpServers", dryRun));
+				res = removeJsonMcp(harness, configPath, "mcpServers", dryRun);
 				break;
 			case "agy":
-				results.push(removeJsonMcp(harness, configPath, "mcpServers", dryRun));
+				res = removeJsonMcp(harness, configPath, "mcpServers", dryRun);
 				break;
 			case "codex":
-				results.push(removeCodex(configPath, dryRun));
+				res = removeCodex(configPath, dryRun);
 				break;
 			case "opencode":
-				results.push(removeJsonMcp(harness, configPath, "mcp", dryRun));
+				res = removeJsonMcp(harness, configPath, "mcp", dryRun);
 				break;
 		}
-	}
-
-	if (!dryRun) {
-		for (const harness of targets) {
+		results.push(res);
+		// Only remove a harness's private env file when removing its config succeeded.
+		if (!dryRun && (res.status === "removed" || res.status === "skipped")) {
 			const perHarnessEnv = join(env.homeDir, ".config", "peer-bus", `postgres.${harness}.env`);
 			if (existsSync(perHarnessEnv)) rmSync(perHarnessEnv, { force: true });
 		}
-		if (!options.only) {
-			const cfgPath = storeConfigFilePath(env.homeDir);
-			if (existsSync(cfgPath)) rmSync(cfgPath, { force: true });
+	}
+
+	const hadError = results.some((r) => r.status === "error");
+	if (!dryRun && !options.only && !hadError) {
+		const cfgPath = storeConfigFilePath(env.homeDir);
+		if (existsSync(cfgPath)) rmSync(cfgPath, { force: true });
+		if (options.purge) {
+			const sharedEnv = join(env.homeDir, ".config", "peer-bus", "postgres.env");
+			if (existsSync(sharedEnv)) rmSync(sharedEnv, { force: true });
 		}
 	}
 
@@ -1368,7 +1430,12 @@ export function formatSetupReport(report: SetupReport): string {
 	return lines.join("\n");
 }
 
-export function formatUninstallReport(results: HarnessResult[], dryRun: boolean): string {
+export function formatUninstallReport(
+	results: HarnessResult[],
+	dryRun: boolean,
+	envInput?: SetupEnv,
+): string {
+	const homeDir = envInput?.homeDir ?? homedir();
 	const lines: string[] = [dryRun ? "peer-bus uninstall (dry run)" : "peer-bus uninstall", ""];
 	for (const r of results) {
 		const tag = r.status === "removed" ? "[ok]" : r.status === "skipped" ? "[--]" : "[!!]";
@@ -1376,6 +1443,12 @@ export function formatUninstallReport(results: HarnessResult[], dryRun: boolean)
 	}
 	lines.push("");
 	lines.push(`Local bus data in ${STATE_DIR} was left untouched.`);
+	const sharedEnv = join(homeDir, ".config", "peer-bus", "postgres.env");
+	if (existsSync(sharedEnv)) {
+		lines.push(
+			`Postgres credentials in ${sharedEnv} were left untouched (re-run \`peer-bus uninstall --purge\` or delete it to remove them).`,
+		);
+	}
 	return lines.join("\n");
 }
 

@@ -91,7 +91,7 @@ export function resolveStoreConfig(config: StoreConfig = {}, homeDir?: string): 
 	if (rawUrl || (rawPath && /^postgres(ql)?:\/\//i.test(rawPath))) {
 		return { backend: "postgres", url: rawUrl || rawPath, envFile: explicitEnvFile };
 	}
-	if (explicitEnvFile && hasEnvFileUrl(homeDir, explicitEnvFile)) {
+	if (explicitEnvFile) {
 		return { backend: "postgres", envFile: explicitEnvFile };
 	}
 	if (mdDir || rawPath?.toLowerCase().endsWith(".md")) {

@@ -37,7 +37,7 @@ interface Args {
 	flags: Record<string, string | boolean>;
 }
 
-const BOOLEAN_FLAGS = new Set(["json", "dry-run", "all", "npx", "bunx", "local", "help"]);
+const BOOLEAN_FLAGS = new Set(["json", "dry-run", "all", "npx", "bunx", "local", "purge", "help"]);
 
 function parseArgs(argv: string[]): Args {
 	const positional: string[] = [];
@@ -104,8 +104,8 @@ const USAGE = [
 	"",
 	"  setup [--only <list>] [--all] [--dry-run] [--npx|--bunx|--local]",
 	"                           configure detected harnesses (omp, claude-code, agy, codex, opencode)",
-	"  uninstall [--only <list>] [--dry-run]",
-	"                           remove peer-bus entries from harness configs",
+	"  uninstall [--only <list>] [--dry-run] [--purge]",
+	"                           remove peer-bus entries from harness configs (--purge also deletes postgres.env)",
 	"  doctor [--json]          check runtime, store, and configured harnesses",
 	"  mcp [--agent <harness>]  run the stdio MCP server",
 	"",
@@ -166,6 +166,7 @@ async function main(argv: string[]): Promise<number> {
 		const results = runUninstall({
 			only: parseHarnessList(flagString(args, "only")),
 			dryRun,
+			purge: Boolean(args.flags.purge),
 		});
 		if (args.flags.json) console.log(JSON.stringify(results, null, 2));
 		else console.log(formatUninstallReport(results, dryRun));

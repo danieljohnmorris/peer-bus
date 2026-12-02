@@ -17,6 +17,7 @@ import { join } from "node:path";
 import {
 	formatDoctorReport,
 	formatSetupReport,
+	formatUninstallReport,
 	parseHarnessList,
 	removeCodexToml,
 	runDoctor,
@@ -627,6 +628,21 @@ describe("runSetup, runUninstall, and runDoctor", () => {
 		// Stale PEER_BUS_URL removed so --env-file takes effect, custom env kept
 		expect(claudeAfter.mcpServers["peer-bus"]?.env).toEqual({ CUSTOM_FLAG: "keep-me" });
 
+		// Re-running `setup --only claude-code` without store flags preserves the per-harness env file + Bun
+		runSetup({ only: ["claude-code"] }, env);
+		const claudeRerun = JSON.parse(readFileSync(join(homeDir, ".claude.json"), "utf8")) as {
+			mcpServers: Record<string, { command: string; args: string[] }>;
+		};
+		expect(claudeRerun.mcpServers["peer-bus"]?.command).toBe("/mock/bin/bun");
+		expect(claudeRerun.mcpServers["peer-bus"]?.args).toContain("--env-file");
+		expect(claudeRerun.mcpServers["peer-bus"]?.args).toContain(claudeEnvFile);
+
+		// Missing explicit --env-file selects postgres (so resolvePostgresUrl fails instead of falling back to SQLite)
+		expect(resolveStoreConfig({ envFile: "/nonexistent/env" }, homeDir)).toEqual({
+			backend: "postgres",
+			envFile: "/nonexistent/env",
+		});
+
 		// Explicit unmatched --path overrides persisted config.json
 		runSetup({ all: true, backend: "md", path: join(homeDir, "saved.md") }, env);
 		expect(resolveStoreConfig({}, homeDir).backend).toBe("md");
@@ -636,8 +652,43 @@ describe("runSetup, runUninstall, and runDoctor", () => {
 			path: "/tmp/custom-bus-no-ext",
 		});
 
-		// Uninstall removes per-harness env file too
-		runUninstall({ only: ["claude-code"] }, env);
+		// Failed uninstall (malformed JSON) does NOT delete the harness's private env file
+		runSetup({ only: ["claude-code"], url: "postgresql://new:pass@localhost:5432/claude_only" }, env);
+		writeFileSync(join(homeDir, ".claude.json"), "{ malformed");
+		const failedUninstall = runUninstall({ only: ["claude-code"] }, env);
+		expect(failedUninstall[0]?.status).toBe("error");
+		expect(existsSync(claudeEnvFile)).toBe(true);
+
+		// Uninstall report calls out remaining shared postgres.env, and --purge deletes it
+		writeFileSync(join(homeDir, ".claude.json"), JSON.stringify({ mcpServers: { "peer-bus": { command: "x", args: [] } } }));
+		const normalUninstall = runUninstall({}, env);
 		expect(existsSync(claudeEnvFile)).toBe(false);
+		expect(existsSync(sharedEnv)).toBe(true);
+		expect(formatUninstallReport(normalUninstall, false, env)).toContain(sharedEnv);
+
+		runUninstall({ purge: true }, env);
+		expect(existsSync(sharedEnv)).toBe(false);
+	});
+
+	test("strips multiline TOML string store env values cleanly from [mcp_servers.peer-bus.env]", () => {
+		const multilineEnv = [
+			"[mcp_servers.peer-bus]",
+			'command = "/old/bun"',
+			'args = ["/old/mcp.ts"]',
+			"",
+			"[mcp_servers.peer-bus.env]",
+			'PEER_BUS_URL = """',
+			"postgresql://old:pass@localhost:5432/old",
+			'"""',
+			'KEEP_VAR = "still-here"',
+			"",
+		].join("\n");
+
+		const updated = upsertCodexToml(multilineEnv, "/mock/bin/node", ["/pkg/dist/mcp.js", "--agent", "codex"], true);
+		expect(updated.action).toBe("updated");
+		expect(updated.next).not.toContain("PEER_BUS_URL");
+		expect(updated.next).not.toContain("localhost:5432/old");
+		expect(updated.next).not.toContain('"""');
+		expect(updated.next).toContain('KEEP_VAR = "still-here"');
 	});
 });
