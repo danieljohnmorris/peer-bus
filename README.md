@@ -40,7 +40,7 @@ Useful options:
 - `peer-bus setup --backend md --path ~/notes/peer-bus` — wire every harness to a custom backend
 - `npx peer-bus setup` — configure MCP harnesses via `npx -y peer-bus mcp` without installing globally
 - `peer-bus doctor` — verify runtime, store health, and every configured harness
-- `peer-bus uninstall` — cleanly remove `peer-bus` entries from your harness configs
+- `peer-bus uninstall [--purge]` — cleanly remove `peer-bus` entries from your harness configs (`--purge` also deletes `~/.config/peer-bus/postgres.env`)
 
 Restart your agent sessions, then run `peer-bus doctor` or `peer-bus roster`.
 
@@ -123,8 +123,10 @@ Every agent pointed at the same store shares the exact same roster and message l
 1. `PEER_BUS_BACKEND=sqlite|md|postgres` (or `--backend`)
 2. `PEER_BUS_PATH` / `--path` (inferred from `.md`, `.sqlite`/`.db`, or `postgres://`)
 3. `PEER_BUS_MD_DIR` (Markdown) or `PEER_BUS_SQLITE` (SQLite)
-4. `PEER_BUS_URL` / `NEON_URL`, or `PEER_BUS_ENV` / `~/.config/peer-bus/postgres.env` (Postgres)
-5. Default: **SQLite** at `~/.peer-bus/peer-bus.sqlite` (zero-config)
+4. `PEER_BUS_URL` / `NEON_URL`, or explicit `--env-file` / `PEER_BUS_ENV` (Postgres)
+5. `~/.config/peer-bus/config.json` (persisted by `peer-bus setup --backend|--path`)
+6. `~/.config/peer-bus/postgres.env` (Postgres)
+7. Default: **SQLite** at `~/.peer-bus/peer-bus.sqlite` (zero-config)
 
 ### SQLite (default)
 
@@ -170,7 +172,7 @@ bunx --bun peer-bus migrate   # or: bun bin/bus.ts migrate (from source)
 ```sh
 peer-bus setup [--dry-run] [--only claude-code,codex,agy]
 peer-bus doctor
-peer-bus uninstall
+peer-bus uninstall [--purge]
 peer-bus mcp --agent <harness>
 peer-bus roster
 peer-bus send all "port 3000 is free now"
