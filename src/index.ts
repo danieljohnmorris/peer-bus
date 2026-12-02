@@ -53,7 +53,7 @@ import {
 	type ToDaemon,
 	type WireMessage,
 	type WireSession,
-} from "./protocol";
+} from "./protocol.ts";
 
 const DAEMON_PATH = fileURLToPath(new URL("./daemon.ts", import.meta.url));
 const BEAT_MS = Math.min(

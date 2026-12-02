@@ -18,7 +18,7 @@ import {
 	type MessageRow,
 	type SendResult,
 	type SessionRow,
-} from "./types";
+} from "./types.ts";
 
 interface SqliteStatement<T = Record<string, unknown>> {
 	run(...params: unknown[]): { changes?: number | bigint; lastInsertRowid?: number | bigint };
@@ -41,10 +41,20 @@ function openSqlite(filePath: string): SqliteDbLike {
 		};
 		return new Database(filePath, { create: true });
 	}
-	const { DatabaseSync } = require("node:sqlite") as {
-		DatabaseSync: new (path: string) => SqliteDbLike;
-	};
-	return new DatabaseSync(filePath);
+	try {
+		const { DatabaseSync } = require("node:sqlite") as {
+			DatabaseSync: new (path: string) => SqliteDbLike;
+		};
+		return new DatabaseSync(filePath);
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException)?.code;
+		if (code === "ERR_UNKNOWN_BUILTIN_MODULE" || code === "MODULE_NOT_FOUND") {
+			throw new Error(
+				`peer-bus: SQLite backend requires Bun or Node 22.13+ (running Node ${process.version}; Node 22.5–22.12 requires --experimental-sqlite). Upgrade Node, install Bun, or pass --backend md.`,
+			);
+		}
+		throw error;
+	}
 }
 
 const SQLITE_SCHEMA = `
@@ -151,9 +161,11 @@ function toMessageRow(raw: RawMessageRow): MessageRow {
 
 export class SqliteBusStore implements BusStore {
 	readonly kind = "sqlite" as const;
+	readonly filePath: string;
 	private db: SqliteDbLike;
 
-	constructor(readonly filePath: string) {
+	constructor(filePath: string) {
+		this.filePath = filePath;
 		if (filePath !== ":memory:") {
 			mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
 		}
