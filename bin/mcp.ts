@@ -16,6 +16,7 @@ const reexec = await maybeReexecUnderBun({
 	backend: flags.backend,
 	path: flags.path,
 	url: flags.url,
+	envFile: flags["env-file"],
 });
 if (reexec !== null) process.exit(reexec);
 

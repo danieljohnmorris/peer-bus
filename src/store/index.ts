@@ -26,12 +26,14 @@ export interface StoreConfig {
 	backend?: BackendKind | string;
 	path?: string;
 	url?: string;
+	envFile?: string;
 }
 
 export interface ResolvedStoreConfig {
 	backend: BackendKind;
 	path?: string;
 	url?: string;
+	envFile?: string;
 }
 
 const env = (primary: string, fallback?: string): string | undefined =>
@@ -72,20 +74,25 @@ export function resolveStoreConfig(config: StoreConfig = {}, homeDir?: string): 
 	const explicitBackend = normalizeBackend(config.backend ?? env("PEER_BUS_BACKEND", "OMP_PEER_BUS_BACKEND"));
 	const rawPath = config.path?.trim() || env("PEER_BUS_PATH", "OMP_PEER_BUS_PATH");
 	const rawUrl = config.url?.trim() || env("PEER_BUS_URL", "OMP_PEER_BUS_URL");
+	const explicitEnvFile = config.envFile?.trim() || undefined;
 	const mdDir = env("PEER_BUS_MD_DIR", "OMP_PEER_BUS_MD_DIR");
 	const sqlitePath = env("PEER_BUS_SQLITE", "OMP_PEER_BUS_SQLITE");
 	const neonUrl = process.env.NEON_URL?.trim();
-	const explicitEnvFile = Boolean(env("PEER_BUS_ENV", "OMP_BUS_ENV"));
+	const envVarFile = Boolean(env("PEER_BUS_ENV", "OMP_BUS_ENV"));
 
 	if (explicitBackend) {
 		return {
 			backend: explicitBackend,
 			path: rawPath || (explicitBackend === "md" ? mdDir : explicitBackend === "sqlite" ? sqlitePath : undefined),
 			url: rawUrl || (rawPath && /^postgres(ql)?:\/\//i.test(rawPath) ? rawPath : undefined),
+			envFile: explicitEnvFile,
 		};
 	}
 	if (rawUrl || (rawPath && /^postgres(ql)?:\/\//i.test(rawPath))) {
-		return { backend: "postgres", url: rawUrl || rawPath };
+		return { backend: "postgres", url: rawUrl || rawPath, envFile: explicitEnvFile };
+	}
+	if (explicitEnvFile && hasEnvFileUrl(homeDir, explicitEnvFile)) {
+		return { backend: "postgres", envFile: explicitEnvFile };
 	}
 	if (mdDir || rawPath?.toLowerCase().endsWith(".md")) {
 		return { backend: "md", path: rawPath || mdDir };
@@ -93,10 +100,13 @@ export function resolveStoreConfig(config: StoreConfig = {}, homeDir?: string): 
 	if (sqlitePath || /\.(sqlite|sqlite3|db)$/i.test(rawPath ?? "")) {
 		return { backend: "sqlite", path: rawPath || sqlitePath };
 	}
+	if (rawPath) {
+		return { backend: "sqlite", path: rawPath };
+	}
 	if (neonUrl) {
 		return { backend: "postgres", url: neonUrl };
 	}
-	if (explicitEnvFile && hasEnvFileUrl(homeDir)) {
+	if (envVarFile && hasEnvFileUrl(homeDir)) {
 		return { backend: "postgres" };
 	}
 
@@ -108,9 +118,6 @@ export function resolveStoreConfig(config: StoreConfig = {}, homeDir?: string): 
 		if (persisted.path?.toLowerCase().endsWith(".md")) {
 			return { backend: "md", path: persisted.path };
 		}
-		if (persisted.path && /\.(sqlite|sqlite3|db)$/i.test(persisted.path)) {
-			return { backend: "sqlite", path: persisted.path };
-		}
 		if (persisted.path) {
 			return { backend: "sqlite", path: persisted.path };
 		}
@@ -119,7 +126,7 @@ export function resolveStoreConfig(config: StoreConfig = {}, homeDir?: string): 
 	if (hasEnvFileUrl(homeDir)) {
 		return { backend: "postgres" };
 	}
-	return { backend: "sqlite", path: rawPath };
+	return { backend: "sqlite" };
 }
 
 export function resolveBackendKind(config: StoreConfig = {}, homeDir?: string): BackendKind {
@@ -137,7 +144,7 @@ export function createStore(config: StoreConfig = {}): BusStore {
 		const target = resolved.path || join(STATE_DIR, "md");
 		return new MarkdownBusStore(target);
 	}
-	return new PostgresBusStore(resolved.url);
+	return new PostgresBusStore(resolved.url, resolved.envFile);
 }
 
 let singleton: BusStore | undefined;

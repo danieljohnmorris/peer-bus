@@ -337,6 +337,18 @@ interface McpCommandSpec {
 	warnings: string[];
 }
 
+function packageVersion(packageRoot: string): string {
+	try {
+		const pkg = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8")) as { version?: unknown };
+		if (typeof pkg.version === "string" && /^\d+\.\d+\.\d+/.test(pkg.version.trim())) {
+			return pkg.version.trim();
+		}
+	} catch {
+		// fall back to default
+	}
+	return "0.1.0";
+}
+
 function resolveMcpCommand(
 	env: ReturnType<typeof resolvedEnv>,
 	options: SetupOptions,
@@ -345,6 +357,7 @@ function resolveMcpCommand(
 	const warnings: string[] = [];
 	const ephemeral = isEphemeralRoot(env.packageRoot);
 	const requested = options.mode ?? "auto";
+	const pkgSpec = `peer-bus@${packageVersion(env.packageRoot)}`;
 	// Full `peer-bus setup` with no explicit store flags clears any prior config.json,
 	// so resolve Postgres intent against explicit env / postgres.env rather than stale config.json.
 	const wantsPostgres = storeSel.hasExplicit
@@ -367,7 +380,7 @@ function resolveMcpCommand(
 	} else if (ephemeral) {
 		mode = env.isBun || (wantsPostgres && Boolean(env.which("bunx"))) ? "bunx" : "npx";
 		warnings.push(
-			`Running from a temporary ${mode} cache; MCP configs will invoke '${mode === "npx" ? "npx -y peer-bus mcp" : "bunx --bun peer-bus mcp"}'. ` +
+			`Running from a temporary ${mode} cache; MCP configs will invoke '${mode === "npx" ? `npx -y ${pkgSpec} mcp` : `bunx --bun ${pkgSpec} mcp`}'. ` +
 				`For faster startup and omp support, install globally first: npm install -g peer-bus (or bun add -g peer-bus).`,
 		);
 	} else {
@@ -382,7 +395,7 @@ function resolveMcpCommand(
 			mode,
 			ephemeral,
 			command: env.which("npx") ?? "npx",
-			baseArgs: ["-y", "peer-bus", "mcp"],
+			baseArgs: ["-y", pkgSpec, "mcp"],
 			wantsPostgres,
 			warnings,
 		};
@@ -393,7 +406,7 @@ function resolveMcpCommand(
 			mode,
 			ephemeral,
 			command: env.which("bunx") ?? "bunx",
-			baseArgs: ["--bun", "peer-bus", "mcp"],
+			baseArgs: ["--bun", pkgSpec, "mcp"],
 			wantsPostgres,
 			warnings,
 		};
@@ -502,12 +515,44 @@ function entryEnvWantsPostgres(entry: unknown): boolean {
 	return /^postgres(ql)?:\/\//i.test(pathVal);
 }
 
+const STORE_ENV_KEYS = new Set([
+	"PEER_BUS_BACKEND",
+	"PEER_BUS_PATH",
+	"PEER_BUS_URL",
+	"PEER_BUS_ENV",
+	"PEER_BUS_MD_DIR",
+	"PEER_BUS_SQLITE",
+	"NEON_URL",
+	"OMP_BUS_ENV",
+	"OMP_PEER_BUS_BACKEND",
+	"OMP_PEER_BUS_PATH",
+	"OMP_PEER_BUS_URL",
+	"OMP_PEER_BUS_MD_DIR",
+	"OMP_PEER_BUS_SQLITE",
+]);
+
+function stripStoreEnvKeys(entry: Record<string, unknown>): Record<string, unknown> {
+	const copy: Record<string, unknown> = { ...entry };
+	for (const key of ["env", "environment"] as const) {
+		const raw = copy[key];
+		if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+		const filtered: Record<string, unknown> = {};
+		for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+			if (!STORE_ENV_KEYS.has(k)) filtered[k] = v;
+		}
+		if (Object.keys(filtered).length > 0) copy[key] = filtered;
+		else delete copy[key];
+	}
+	return copy;
+}
+
 function upsertJsonMcp(
 	harness: HarnessId,
 	filePath: string,
 	containerKey: "mcpServers" | "mcp",
 	buildEntry: (previous: unknown) => Record<string, unknown>,
 	dryRun: boolean,
+	clearStoreEnv = false,
 ): HarnessResult {
 	const loaded = readJsonObject(filePath);
 	if (!loaded.ok) {
@@ -532,10 +577,17 @@ function upsertJsonMcp(
 	const previous = servers["peer-bus"];
 	const managed = buildEntry(previous);
 	// Preserve unmanaged user fields (such as custom `env` / `environment` / `timeout`).
-	const merged =
-		previous && typeof previous === "object" && !Array.isArray(previous)
-			? { ...(previous as Record<string, unknown>), ...managed }
-			: managed;
+	// When explicit store flags were passed to setup, strip stale store-override env keys
+	// so the newly chosen backend/url takes precedence.
+	let merged: Record<string, unknown>;
+	if (previous && typeof previous === "object" && !Array.isArray(previous)) {
+		const base = clearStoreEnv
+			? stripStoreEnvKeys(previous as Record<string, unknown>)
+			: { ...(previous as Record<string, unknown>) };
+		merged = { ...base, ...managed };
+	} else {
+		merged = managed;
+	}
 	if (previous !== undefined && deepEqual(previous, merged)) {
 		return { harness, configPath: filePath, status: "unchanged", detail: "already up to date" };
 	}
@@ -592,11 +644,67 @@ function removeJsonMcp(
 // ── Codex TOML helpers ───────────────────────────────────────────────────────
 
 const CODEX_HEADER_RE = /^\s*\[mcp_servers\.(?:peer-bus|"peer-bus"|'peer-bus')\]\s*(?:#.*)?$/;
+const CODEX_ENV_SUBTABLE_RE = /^\s*\[mcp_servers\.(?:peer-bus|"peer-bus"|'peer-bus')\.env\]\s*(?:#.*)?$/;
 const CODEX_SUBTABLE_RE = /^\s*\[mcp_servers\.(?:peer-bus|"peer-bus"|'peer-bus')\..+\]\s*(?:#.*)?$/;
 const ANY_TABLE_RE = /^\s*\[/;
 
 function tomlString(value: string): string {
 	return JSON.stringify(value);
+}
+
+/**
+ * Scan a TOML value starting at `firstLineAfterEq` (which begins with `[` for arrays)
+ * across `lines` starting at `startIdx`, returning the index of the last line belonging
+ * to the array plus the collected raw text (with `#` comments outside strings stripped).
+ */
+function scanTomlArray(
+	lines: string[],
+	startIdx: number,
+	firstChunk: string,
+): { endIdx: number; text: string } {
+	let depth = 0;
+	let inQuote: '"' | "'" | null = null;
+	let escaped = false;
+	let collected = "";
+
+	const scanChunk = (chunk: string): boolean => {
+		for (let i = 0; i < chunk.length; i++) {
+			const ch = chunk[i]!;
+			if (inQuote) {
+				collected += ch;
+				if (escaped) {
+					escaped = false;
+				} else if (inQuote === '"' && ch === "\\") {
+					escaped = true;
+				} else if (ch === inQuote) {
+					inQuote = null;
+				}
+				continue;
+			}
+			if (ch === "#") break; // comment runs to end of line
+			if (ch === '"' || ch === "'") {
+				inQuote = ch;
+				collected += ch;
+				continue;
+			}
+			collected += ch;
+			if (ch === "[") depth++;
+			else if (ch === "]") {
+				depth--;
+				if (depth <= 0) return true;
+			}
+		}
+		return depth <= 0;
+	};
+
+	if (scanChunk(firstChunk)) return { endIdx: startIdx, text: collected };
+	let idx = startIdx;
+	while (idx + 1 < lines.length && depth > 0) {
+		idx++;
+		collected += "\n";
+		if (scanChunk(lines[idx]!)) break;
+	}
+	return { endIdx: idx, text: collected };
 }
 
 function renderCodexBlock(command: string, args: string[]): string {
@@ -607,19 +715,51 @@ function renderCodexBlock(command: string, args: string[]): string {
 	].join("\n");
 }
 
-export function upsertCodexToml(content: string, command: string, args: string[]): { next: string; action: "configured" | "updated" | "unchanged" } {
+function stripStoreKeysFromCodexEnv(lines: string[]): string[] {
+	const out: string[] = [];
+	let inPeerBusEnv = false;
+	for (const line of lines) {
+		if (CODEX_ENV_SUBTABLE_RE.test(line)) {
+			inPeerBusEnv = true;
+			out.push(line);
+			continue;
+		}
+		if (inPeerBusEnv && ANY_TABLE_RE.test(line)) {
+			inPeerBusEnv = false;
+		}
+		if (inPeerBusEnv) {
+			const keyMatch = /^\s*([A-Za-z0-9_-]+)\s*=/.exec(line);
+			if (keyMatch && STORE_ENV_KEYS.has(keyMatch[1]!)) continue;
+		}
+		out.push(line);
+	}
+	return out;
+}
+
+export function upsertCodexToml(
+	content: string,
+	command: string,
+	args: string[],
+	clearStoreEnv = false,
+): { next: string; action: "configured" | "updated" | "unchanged" } {
 	const block = renderCodexBlock(command, args);
 	if (!content.trim()) {
 		return { next: `${block}\n`, action: "configured" };
 	}
-	const lines = content.replace(/\r\n/g, "\n").split("\n");
+	const rawLines = content.replace(/\r\n/g, "\n").split("\n");
+	const lines = clearStoreEnv ? stripStoreKeysFromCodexEnv(rawLines) : rawLines;
 	const startIdx = lines.findIndex((line) => CODEX_HEADER_RE.test(line));
 	if (startIdx === -1) {
-		const trimmedEnd = content.replace(/\r\n/g, "\n").replace(/\n+$/, "");
+		const trimmedEnd = lines.join("\n").replace(/\n+$/, "");
 		return { next: `${trimmedEnd}\n\n${block}\n`, action: "configured" };
 	}
 	let endIdx = startIdx + 1;
 	while (endIdx < lines.length && !ANY_TABLE_RE.test(lines[endIdx]!)) {
+		const argsLine = /^\s*args\s*=\s*(.*)$/.exec(lines[endIdx]!);
+		if (argsLine && argsLine[1]!.trimStart().startsWith("[")) {
+			endIdx = scanTomlArray(lines, endIdx, argsLine[1]!).endIdx + 1;
+			continue;
+		}
 		endIdx++;
 	}
 	// Preserve any blank line separating this section from the next table
@@ -631,7 +771,8 @@ export function upsertCodexToml(content: string, command: string, args: string[]
 	const updatedBody: string[] = [];
 	let sawCommand = false;
 	let sawArgs = false;
-	for (const line of existingBody) {
+	for (let i = 0; i < existingBody.length; i++) {
+		const line = existingBody[i]!;
 		if (/^\s*command\s*=/.test(line)) {
 			if (!sawCommand) {
 				updatedBody.push(`command = ${tomlString(command)}`);
@@ -639,7 +780,11 @@ export function upsertCodexToml(content: string, command: string, args: string[]
 			}
 			continue;
 		}
-		if (/^\s*args\s*=/.test(line)) {
+		const argsMatch = /^\s*args\s*=\s*(.*)$/.exec(line);
+		if (argsMatch) {
+			if (argsMatch[1]!.trimStart().startsWith("[")) {
+				i = scanTomlArray(existingBody, i, argsMatch[1]!).endIdx;
+			}
 			if (!sawArgs) {
 				updatedBody.push(`args = [${args.map(tomlString).join(", ")}]`);
 				sawArgs = true;
@@ -651,15 +796,14 @@ export function upsertCodexToml(content: string, command: string, args: string[]
 	if (!sawCommand) updatedBody.unshift(`command = ${tomlString(command)}`);
 	if (!sawArgs) updatedBody.splice(1, 0, `args = [${args.map(tomlString).join(", ")}]`);
 
-	const existingSection = [lines[startIdx]!, ...existingBody].join("\n");
-	const nextSection = [lines[startIdx]!, ...updatedBody].join("\n");
-	if (existingSection === nextSection) {
+	const nextSection = [lines[startIdx]!, ...updatedBody];
+	const separator = endIdx < lines.length ? [""] : [];
+	const rebuilt = [...lines.slice(0, startIdx), ...nextSection, ...separator, ...lines.slice(endIdx)];
+	const next = `${rebuilt.join("\n").replace(/\n+$/, "")}\n`;
+	const normalizedOriginal = `${content.replace(/\r\n/g, "\n").replace(/\n+$/, "")}\n`;
+	if (next === normalizedOriginal) {
 		return { next: content, action: "unchanged" };
 	}
-	const replacement = nextSection.split("\n");
-	const separator = endIdx < lines.length ? [""] : [];
-	const rebuilt = [...lines.slice(0, startIdx), ...replacement, ...separator, ...lines.slice(endIdx)];
-	const next = `${rebuilt.join("\n").replace(/\n+$/, "")}\n`;
 	return { next, action: "updated" };
 }
 
@@ -711,10 +855,14 @@ function parseCodexPeerBus(content: string): ParsedCodexEntry | null {
 				// ignore malformed value
 			}
 		}
-		const argsMatch = /^args\s*=\s*(\[.*\])/.exec(line);
-		if (argsMatch) {
+		const argsMatch = /^args\s*=\s*(.*)$/.exec(line);
+		if (argsMatch && argsMatch[1]!.trimStart().startsWith("[")) {
+			const scanned = scanTomlArray(lines, i, argsMatch[1]!);
+			i = scanned.endIdx;
 			try {
-				const parsed = JSON.parse(argsMatch[1]!) as unknown;
+				// Strip trailing commas valid in TOML arrays before JSON.parse
+				const jsonish = scanned.text.replace(/,\s*\]/g, "]");
+				const parsed = JSON.parse(jsonish) as unknown;
 				if (Array.isArray(parsed) && parsed.every((x) => typeof x === "string")) {
 					entry.args = parsed;
 				}
@@ -726,9 +874,15 @@ function parseCodexPeerBus(content: string): ParsedCodexEntry | null {
 	return entry;
 }
 
-function upsertCodex(filePath: string, command: string, args: string[], dryRun: boolean): HarnessResult {
+function upsertCodex(
+	filePath: string,
+	command: string,
+	args: string[],
+	dryRun: boolean,
+	clearStoreEnv = false,
+): HarnessResult {
 	const existing = existsSync(filePath) ? readFileSync(filePath, "utf8") : "";
-	const { next, action } = upsertCodexToml(existing, command, args);
+	const { next, action } = upsertCodexToml(existing, command, args, clearStoreEnv);
 	if (action === "unchanged") {
 		return { harness: "codex", configPath: filePath, status: "unchanged", detail: "already up to date" };
 	}
@@ -872,16 +1026,33 @@ export function runSetup(options: SetupOptions = {}, envInput?: SetupEnv): Setup
 			: ALL_HARNESSES.filter((h) => detectHarness(h, env.homeDir, env.which));
 
 	const selected = new Set(targets);
+	const scopedUrlOnly = Boolean(storeSel.postgresUrl && options.only && !selected.has("omp"));
+	const sharedEnvFile = join(env.homeDir, ".config", "peer-bus", "postgres.env");
+
+	const envFileForHarness = (harness: HarnessId): string | undefined => {
+		if (!storeSel.postgresUrl) return undefined;
+		if (scopedUrlOnly) return join(env.homeDir, ".config", "peer-bus", `postgres.${harness}.env`);
+		return sharedEnvFile;
+	};
 
 	// Persist explicit store selection so `omp` (which spawns `daemon.ts` without MCP args)
 	// and CLI invocations share the exact same store as MCP clients.
 	if (!dryRun) {
 		if (storeSel.postgresUrl) {
-			const envPath = join(env.homeDir, ".config", "peer-bus", "postgres.env");
-			writeAtomic(envPath, `PEER_BUS_URL=${JSON.stringify(storeSel.postgresUrl)}\n`, {
-				forceMode: 0o600,
-				dirMode: 0o700,
-			});
+			if (scopedUrlOnly) {
+				for (const harness of targets) {
+					const perHarnessEnv = envFileForHarness(harness)!;
+					writeAtomic(perHarnessEnv, `PEER_BUS_URL=${JSON.stringify(storeSel.postgresUrl)}\n`, {
+						forceMode: 0o600,
+						dirMode: 0o700,
+					});
+				}
+			} else {
+				writeAtomic(sharedEnvFile, `PEER_BUS_URL=${JSON.stringify(storeSel.postgresUrl)}\n`, {
+					forceMode: 0o600,
+					dirMode: 0o700,
+				});
+			}
 		}
 		const cfgPath = storeConfigFilePath(env.homeDir);
 		if (storeSel.hasExplicit && (!options.only || selected.has("omp"))) {
@@ -918,7 +1089,9 @@ export function runSetup(options: SetupOptions = {}, envInput?: SetupEnv): Setup
 			results.push({ harness, configPath, status: "skipped", detail: "not detected" });
 			continue;
 		}
-		const mcpArgs = [...spec.baseArgs, "--agent", harness, ...storeSel.mcpArgs];
+		const envFile = envFileForHarness(harness);
+		const envArgs = envFile ? ["--env-file", envFile] : [];
+		const mcpArgs = [...spec.baseArgs, "--agent", harness, ...storeSel.mcpArgs, ...envArgs];
 		switch (harness) {
 			case "omp":
 				results.push(setupOmp(configPath, env.packageRoot, spec.ephemeral && spec.mode !== "local", dryRun));
@@ -931,6 +1104,7 @@ export function runSetup(options: SetupOptions = {}, envInput?: SetupEnv): Setup
 						"mcpServers",
 						(prev) => ({ type: "stdio", command: commandForEntry(prev), args: mcpArgs }),
 						dryRun,
+						storeSel.hasExplicit,
 					),
 				);
 				break;
@@ -942,11 +1116,12 @@ export function runSetup(options: SetupOptions = {}, envInput?: SetupEnv): Setup
 						"mcpServers",
 						(prev) => ({ command: commandForEntry(prev), args: mcpArgs }),
 						dryRun,
+						storeSel.hasExplicit,
 					),
 				);
 				break;
 			case "codex":
-				results.push(upsertCodex(configPath, spec.command, mcpArgs, dryRun));
+				results.push(upsertCodex(configPath, spec.command, mcpArgs, dryRun, storeSel.hasExplicit));
 				break;
 			case "opencode":
 				results.push(
@@ -956,6 +1131,7 @@ export function runSetup(options: SetupOptions = {}, envInput?: SetupEnv): Setup
 						"mcp",
 						(prev) => ({ type: "local", command: [commandForEntry(prev), ...mcpArgs], enabled: true }),
 						dryRun,
+						storeSel.hasExplicit,
 					),
 				);
 				break;
@@ -1001,9 +1177,15 @@ export function runUninstall(
 		}
 	}
 
-	if (!options.only && !dryRun) {
-		const cfgPath = storeConfigFilePath(env.homeDir);
-		if (existsSync(cfgPath)) rmSync(cfgPath, { force: true });
+	if (!dryRun) {
+		for (const harness of targets) {
+			const perHarnessEnv = join(env.homeDir, ".config", "peer-bus", `postgres.${harness}.env`);
+			if (existsSync(perHarnessEnv)) rmSync(perHarnessEnv, { force: true });
+		}
+		if (!options.only) {
+			const cfgPath = storeConfigFilePath(env.homeDir);
+			if (existsSync(cfgPath)) rmSync(cfgPath, { force: true });
+		}
 	}
 
 	return results;

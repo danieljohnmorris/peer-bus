@@ -149,5 +149,57 @@ for (const backend of ["sqlite", "md"] as const) {
 				);
 			},
 		);
+
+		test("peer_receive by id and reply_to cannot access direct messages between other peers", async () => {
+			const dir = makeTempDir();
+			const path = backend === "sqlite" ? join(dir, "bus.sqlite") : join(dir, "bus.md");
+			const alice = new McpClient(process.execPath, [BUS_TS_BIN, "mcp", "--backend", backend, "--path", path, "--agent", "agy", "--name", "alice"]);
+			const bob = new McpClient(process.execPath, [BUS_TS_BIN, "mcp", "--backend", backend, "--path", path, "--agent", "codex", "--name", "bob"]);
+			const charlie = new McpClient(process.execPath, [BUS_TS_BIN, "mcp", "--backend", backend, "--path", path, "--agent", "claude-code", "--name", "charlie"]);
+
+			try {
+				await alice.request("initialize", {});
+				await bob.request("initialize", {});
+				await charlie.request("initialize", {});
+
+				// Alice sends a directed message to Bob (#1)
+				const dm = await alice.request("tools/call", {
+					name: "peer_send",
+					arguments: { to: "bob", kind: "note", text: "private note for bob" },
+				});
+				const dmText = (dm.result as { content: { text: string }[] }).content[0]!.text;
+				const dmId = Number(/#(\d+)/.exec(dmText)![1]);
+
+				// Bob (recipient) can read #dmId
+				const bobRead = await bob.request("tools/call", { name: "peer_receive", arguments: { id: dmId } });
+				expect((bobRead.result as { isError?: boolean }).isError).toBeUndefined();
+				expect((bobRead.result as { content: { text: string }[] }).content[0]!.text).toContain("private note for bob");
+
+				// Charlie (bystander) cannot read #dmId or reply_to #dmId
+				const charlieRead = await charlie.request("tools/call", { name: "peer_receive", arguments: { id: dmId } });
+				expect((charlieRead.result as { isError?: boolean }).isError).toBe(true);
+				expect((charlieRead.result as { content: { text: string }[] }).content[0]!.text).not.toContain("private note");
+
+				const charlieReply = await charlie.request("tools/call", {
+					name: "peer_send",
+					arguments: { to: "alice", reply_to: dmId, text: "spoofed reply" },
+				});
+				expect((charlieReply.result as { isError?: boolean }).isError).toBe(true);
+
+				// Broadcasts remain readable by everyone
+				const bc = await alice.request("tools/call", {
+					name: "peer_send",
+					arguments: { to: "all", kind: "note", text: "public broadcast" },
+				});
+				const bcId = Number(/#(\d+)/.exec((bc.result as { content: { text: string }[] }).content[0]!.text)![1]);
+				const charlieBc = await charlie.request("tools/call", { name: "peer_receive", arguments: { id: bcId } });
+				expect((charlieBc.result as { isError?: boolean }).isError).toBeUndefined();
+				expect((charlieBc.result as { content: { text: string }[] }).content[0]!.text).toContain("public broadcast");
+			} finally {
+				await alice.close();
+				await bob.close();
+				await charlie.close();
+			}
+		});
 	});
 }

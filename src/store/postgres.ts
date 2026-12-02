@@ -39,14 +39,16 @@ function sqlConstructor(): SqlCtor | undefined {
 	return typeof candidate === "function" ? (candidate as SqlCtor) : undefined;
 }
 
-function envFileCandidates(homeDir?: string): string[] {
+function envFileCandidates(homeDir?: string, explicitEnvFile?: string): string[] {
+	const direct = explicitEnvFile?.trim();
+	if (direct) return [direct];
 	const explicit = process.env.PEER_BUS_ENV?.trim() || process.env.OMP_BUS_ENV?.trim();
 	if (explicit) return [explicit];
 	return [join(homeDir ?? homedir(), ".config", "peer-bus", "postgres.env")];
 }
 
-function readEnvFileUrl(homeDir?: string): string | undefined {
-	for (const file of envFileCandidates(homeDir)) {
+function readEnvFileUrl(homeDir?: string, explicitEnvFile?: string): string | undefined {
+	for (const file of envFileCandidates(homeDir, explicitEnvFile)) {
 		if (!existsSync(file)) continue;
 		let content: string;
 		try {
@@ -63,17 +65,23 @@ function readEnvFileUrl(homeDir?: string): string | undefined {
 	return undefined;
 }
 
-export function hasEnvFileUrl(homeDir?: string): boolean {
-	return Boolean(readEnvFileUrl(homeDir));
+export function hasEnvFileUrl(homeDir?: string, explicitEnvFile?: string): boolean {
+	return Boolean(readEnvFileUrl(homeDir, explicitEnvFile));
 }
 
-export function resolvePostgresUrl(explicitUrl?: string): string {
-	const direct =
-		explicitUrl?.trim() ||
+export function resolvePostgresUrl(explicitUrl?: string, explicitEnvFile?: string): string {
+	const direct = explicitUrl?.trim();
+	if (direct) return direct;
+	if (explicitEnvFile?.trim()) {
+		const fromExplicitFile = readEnvFileUrl(undefined, explicitEnvFile);
+		if (fromExplicitFile) return fromExplicitFile;
+		throw new Error(`peer-bus: no Postgres URL found in ${explicitEnvFile}`);
+	}
+	const fromEnv =
 		process.env.PEER_BUS_URL?.trim() ||
 		process.env.OMP_PEER_BUS_URL?.trim() ||
 		process.env.NEON_URL?.trim();
-	if (direct) return direct;
+	if (fromEnv) return fromEnv;
 	const fromFile = readEnvFileUrl();
 	if (fromFile) return fromFile;
 	throw new Error(
@@ -90,17 +98,19 @@ function numeric(row: MessageRow): MessageRow {
 export class PostgresBusStore implements BusStore {
 	readonly kind = "postgres" as const;
 	private readonly explicitUrl?: string;
+	private readonly explicitEnvFile?: string;
 	private client: DbClient | undefined;
 
-	constructor(explicitUrl?: string) {
+	constructor(explicitUrl?: string, explicitEnvFile?: string) {
 		this.explicitUrl = explicitUrl;
+		this.explicitEnvFile = explicitEnvFile;
 	}
 
 	private db(): DbClient {
 		if (this.client) return this.client;
 		const Ctor = sqlConstructor();
 		if (!Ctor) throw new Error("peer-bus: Bun.SQL is unavailable — Postgres backend needs the bun runtime");
-		this.client = new Ctor(resolvePostgresUrl(this.explicitUrl), { max: 2, idleTimeout: 30 });
+		this.client = new Ctor(resolvePostgresUrl(this.explicitUrl, this.explicitEnvFile), { max: 2, idleTimeout: 30 });
 		return this.client;
 	}
 

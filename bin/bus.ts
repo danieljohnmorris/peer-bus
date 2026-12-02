@@ -130,6 +130,7 @@ async function main(argv: string[]): Promise<number> {
 			backend: flagString(mcpArgs, "backend"),
 			path: flagString(mcpArgs, "path"),
 			url: flagString(mcpArgs, "url"),
+			envFile: flagString(mcpArgs, "env-file"),
 		});
 		if (reexec !== null) return reexec;
 		return await runMcpServer(argv.slice(1));
@@ -174,6 +175,7 @@ async function main(argv: string[]): Promise<number> {
 		backend: flagString(args, "backend"),
 		path: flagString(args, "path"),
 		url: flagString(args, "url"),
+		envFile: flagString(args, "env-file"),
 	};
 	const reexec = await maybeReexecUnderBun(storeConfig);
 	if (reexec !== null) return reexec;

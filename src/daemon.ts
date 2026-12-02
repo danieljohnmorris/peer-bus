@@ -219,7 +219,8 @@ async function handleSend(conn: Attached, message: ToDaemon & { t: "send" }): Pr
 async function handleInbox(conn: Attached, message: ToDaemon & { t: "inbox" }): Promise<DaemonReply> {
 	if (message.msgId !== undefined) {
 		const row = await bus.getMessage(message.msgId);
-		if (!row) {
+		const visible = row && (row.from_id === conn.session.id || row.to_id === conn.session.id || row.to_id === null);
+		if (!visible) {
 			return { t: "reply", n: message.n, ok: false, error: `no peer-bus message #${message.msgId}` };
 		}
 		return {

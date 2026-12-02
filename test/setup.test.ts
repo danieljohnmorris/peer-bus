@@ -284,7 +284,7 @@ describe("runSetup, runUninstall, and runDoctor", () => {
 			mcpServers: Record<string, { command: string; args: string[] }>;
 		};
 		expect(claudeJson.mcpServers["peer-bus"]?.command).toBe("/mock/bin/npx");
-		expect(claudeJson.mcpServers["peer-bus"]?.args).toEqual(["-y", "peer-bus", "mcp", "--agent", "claude-code"]);
+		expect(claudeJson.mcpServers["peer-bus"]?.args).toEqual(["-y", "peer-bus@0.1.0", "mcp", "--agent", "claude-code"]);
 	});
 
 	test("does not clobber malformed JSON files", () => {
@@ -550,5 +550,94 @@ describe("runSetup, runUninstall, and runDoctor", () => {
 		expect(codexAfter).toContain("startup_timeout_sec = 30");
 		expect(codexAfter).toContain("[mcp_servers.peer-bus.env]");
 		expect(codexAfter).toContain('PEER_BUS_BACKEND = "md"');
+	});
+
+	test("replaces multiline Codex args arrays cleanly without leaving trailing items", () => {
+		const multiline = [
+			'model = "o3"',
+			"",
+			"[mcp_servers.peer-bus]",
+			'command = "/old/bun"',
+			"args = [",
+			'  "/old/mcp.ts",',
+			'  "--agent",',
+			'  "codex", # trailing comment',
+			"]",
+			"startup_timeout_sec = 45",
+			"",
+			"[mcp_servers.other]",
+			'command = "other"',
+			"",
+		].join("\n");
+
+		const updated = upsertCodexToml(multiline, "/mock/bin/node", ["/pkg/dist/mcp.js", "--agent", "codex"]);
+		expect(updated.action).toBe("updated");
+		expect(updated.next).toContain('command = "/mock/bin/node"');
+		expect(updated.next).toContain('args = ["/pkg/dist/mcp.js", "--agent", "codex"]');
+		expect(updated.next).not.toContain("/old/mcp.ts");
+		expect(updated.next).not.toContain("trailing comment");
+		expect(updated.next).toContain("startup_timeout_sec = 45");
+		expect(updated.next).toContain("[mcp_servers.other]");
+	});
+
+	test("isolates --only --url into a per-harness env file, clears stale store env, and honors explicit unmatched --path", () => {
+		const homeDir = makeTempDir("peer-bus-iso-home-");
+		const packageRoot = makeFakePackage(makeTempDir("peer-bus-pkg-"));
+		mkdirSync(join(homeDir, ".config", "peer-bus"), { recursive: true });
+		const sharedEnv = join(homeDir, ".config", "peer-bus", "postgres.env");
+		writeFileSync(sharedEnv, 'PEER_BUS_URL="postgresql://old:pass@localhost:5432/shared"\n', { mode: 0o600 });
+
+		// Existing claude entry has stale PEER_BUS_URL plus a custom non-store env var
+		writeFileSync(
+			join(homeDir, ".claude.json"),
+			JSON.stringify({
+				mcpServers: {
+					"peer-bus": {
+						command: "/old/bun",
+						args: ["/old/mcp.ts"],
+						env: {
+							PEER_BUS_URL: "postgresql://stale:pass@localhost:5432/old",
+							CUSTOM_FLAG: "keep-me",
+						},
+					},
+				},
+			}),
+		);
+
+		const env: SetupEnv = {
+			homeDir,
+			packageRoot,
+			execPath: "/mock/bin/node",
+			isBun: false,
+			which: (bin) => (bin === "bun" ? "/mock/bin/bun" : null),
+		};
+
+		// --only claude-code --url NEW must NOT overwrite shared postgres.env
+		runSetup({ only: ["claude-code"], url: "postgresql://new:pass@localhost:5432/claude_only" }, env);
+		expect(readFileSync(sharedEnv, "utf8")).toContain("localhost:5432/shared");
+		const claudeEnvFile = join(homeDir, ".config", "peer-bus", "postgres.claude-code.env");
+		expect(statSync(claudeEnvFile).mode & 0o777).toBe(0o600);
+		expect(readFileSync(claudeEnvFile, "utf8")).toContain("localhost:5432/claude_only");
+
+		const claudeAfter = JSON.parse(readFileSync(join(homeDir, ".claude.json"), "utf8")) as {
+			mcpServers: Record<string, { command: string; args: string[]; env?: Record<string, string> }>;
+		};
+		expect(claudeAfter.mcpServers["peer-bus"]?.args).toContain("--env-file");
+		expect(claudeAfter.mcpServers["peer-bus"]?.args).toContain(claudeEnvFile);
+		// Stale PEER_BUS_URL removed so --env-file takes effect, custom env kept
+		expect(claudeAfter.mcpServers["peer-bus"]?.env).toEqual({ CUSTOM_FLAG: "keep-me" });
+
+		// Explicit unmatched --path overrides persisted config.json
+		runSetup({ all: true, backend: "md", path: join(homeDir, "saved.md") }, env);
+		expect(resolveStoreConfig({}, homeDir).backend).toBe("md");
+		expect(resolveStoreConfig({ path: ":memory:" }, homeDir)).toEqual({ backend: "sqlite", path: ":memory:" });
+		expect(resolveStoreConfig({ path: "/tmp/custom-bus-no-ext" }, homeDir)).toEqual({
+			backend: "sqlite",
+			path: "/tmp/custom-bus-no-ext",
+		});
+
+		// Uninstall removes per-harness env file too
+		runUninstall({ only: ["claude-code"] }, env);
+		expect(existsSync(claudeEnvFile)).toBe(false);
 	});
 });

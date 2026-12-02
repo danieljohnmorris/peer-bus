@@ -139,6 +139,7 @@ export function runMcpServer(argv: string[]): Promise<number> {
 		backend: flags.backend,
 		path: flags.path,
 		url: flags.url,
+		envFile: flags["env-file"],
 	});
 
 	const host = localHost();
@@ -205,6 +206,9 @@ export function runMcpServer(argv: string[]): Promise<number> {
 		return closing;
 	}
 
+	const canAccessMessage = (row: { from_id: string; to_id: string | null }): boolean =>
+		row.from_id === me.id || row.to_id === me.id || row.to_id === null;
+
 	async function callTool(
 		name: string,
 		args: Record<string, unknown>,
@@ -226,7 +230,7 @@ export function runMcpServer(argv: string[]): Promise<number> {
 					const replyTo = typeof args.reply_to === "number" ? args.reply_to : null;
 					if (replyTo !== null) {
 						const original = await store.getMessage(replyTo);
-						if (!original) throw new Error(`no peer-bus message #${replyTo}`);
+						if (!original || !canAccessMessage(original)) throw new Error(`no peer-bus message #${replyTo}`);
 						to = original.from_id;
 						kind = "reply";
 					}
@@ -256,7 +260,9 @@ export function runMcpServer(argv: string[]): Promise<number> {
 				case "peer_receive": {
 					if (typeof args.id === "number") {
 						const row = await store.getMessage(args.id);
-						if (!row) return { content: [{ type: "text", text: `no message #${args.id}` }], isError: true };
+						if (!row || !canAccessMessage(row)) {
+							return { content: [{ type: "text", text: `no message #${args.id}` }], isError: true };
+						}
 						return { content: [{ type: "text", text: formatMessage(row, me.id) }] };
 					}
 					const limit = typeof args.limit === "number" ? args.limit : 15;
