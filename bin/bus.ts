@@ -2,6 +2,10 @@
 /**
  * peer-bus — talk to coding agent sessions across harnesses and machines.
  *
+ *   peer-bus setup                      auto-configure installed coding agents
+ *   peer-bus doctor                     check runtime, store, and harness configs
+ *   peer-bus uninstall                  remove peer-bus from harness configs
+ *   peer-bus mcp [--agent <harness>]    run the stdio MCP server
  *   peer-bus roster                     who is running, harness, model, what they're doing
  *   peer-bus send <to> <text>           send a message (to = name, id, host:<h>, all, last)
  *   peer-bus ask  <to> <text>           send a question and wait for the answer
@@ -10,8 +14,20 @@
  *   peer-bus label <text> --as <me>     set what this session is working on
  *   peer-bus migrate | prune | stats
  */
-import { cliIdentity, createStore, type BusStore, type Identity, type Kind } from "../src/store";
-import { formatMessage, formatRoster } from "../src/format";
+import { formatMessage, formatRoster } from "../src/format.ts";
+import { runMcpServer } from "../src/mcp.ts";
+import {
+	formatDoctorReport,
+	formatSetupReport,
+	formatUninstallReport,
+	maybeReexecUnderBun,
+	parseHarnessList,
+	runDoctor,
+	runSetup,
+	runUninstall,
+	type InstallMode,
+} from "../src/setup.ts";
+import { cliIdentity, createStore, sleep, type BusStore, type Identity, type Kind } from "../src/store/index.ts";
 
 let store: BusStore | undefined;
 
@@ -20,6 +36,8 @@ interface Args {
 	positional: string[];
 	flags: Record<string, string | boolean>;
 }
+
+const BOOLEAN_FLAGS = new Set(["json", "dry-run", "all", "npx", "bunx", "local", "help"]);
 
 function parseArgs(argv: string[]): Args {
 	const positional: string[] = [];
@@ -33,8 +51,9 @@ function parseArgs(argv: string[]): Args {
 		if (token.startsWith("--")) {
 			const [name, inline] = token.slice(2).split("=", 2) as [string, string | undefined];
 			if (inline !== undefined) flags[name] = inline;
-			else if (argv[i + 1] !== undefined && !argv[i + 1]!.startsWith("--")) flags[name] = argv[++i]!;
-			else flags[name] = true;
+			else if (!BOOLEAN_FLAGS.has(name) && argv[i + 1] !== undefined && !argv[i + 1]!.startsWith("--")) {
+				flags[name] = argv[++i]!;
+			} else flags[name] = true;
 			continue;
 		}
 		positional.push(token);
@@ -83,6 +102,13 @@ async function messageText(args: Args): Promise<string> {
 const USAGE = [
 	"peer-bus — message other coding agent sessions (SQLite, Markdown, or Postgres)",
 	"",
+	"  setup [--only <list>] [--all] [--dry-run] [--npx|--bunx|--local]",
+	"                           configure detected harnesses (omp, claude-code, agy, codex, opencode)",
+	"  uninstall [--only <list>] [--dry-run]",
+	"                           remove peer-bus entries from harness configs",
+	"  doctor [--json]          check runtime, store, and configured harnesses",
+	"  mcp [--agent <harness>]  run the stdio MCP server",
+	"",
 	"  roster [--limit n] [--json]",
 	"  send <to|all|last> <text|-> [--kind note|ask|steer] [--reply-to n] [--as <session>]",
 	"  ask  <to> <text|-> [--wait seconds]",
@@ -98,16 +124,68 @@ const USAGE = [
 ].join("\n");
 
 async function main(argv: string[]): Promise<number> {
+	if (argv[0] === "mcp") {
+		const mcpArgs = parseArgs(argv.slice(1));
+		const reexec = await maybeReexecUnderBun({
+			backend: flagString(mcpArgs, "backend"),
+			path: flagString(mcpArgs, "path"),
+			url: flagString(mcpArgs, "url"),
+		});
+		if (reexec !== null) return reexec;
+		return await runMcpServer(argv.slice(1));
+	}
 	const args = parseArgs(argv);
-	if (args.command === "help" || args.command === "--help" || args.command === "-h") {
+	if (args.command === "help" || args.command === "--help" || args.command === "-h" || args.flags.help) {
 		console.log(USAGE);
 		return 0;
 	}
-	const bus = createStore({
+	if (args.command === "setup" || args.command === "init") {
+		const mode: InstallMode = args.flags.npx
+			? "npx"
+			: args.flags.bunx
+				? "bunx"
+				: args.flags.local
+					? "local"
+					: "auto";
+		const report = runSetup({
+			only: parseHarnessList(flagString(args, "only")),
+			all: Boolean(args.flags.all),
+			dryRun: Boolean(args.flags["dry-run"]),
+			mode,
+			backend: flagString(args, "backend"),
+			path: flagString(args, "path"),
+			url: flagString(args, "url"),
+		});
+		if (args.flags.json) console.log(JSON.stringify(report, null, 2));
+		else console.log(formatSetupReport(report));
+		return report.results.some((r) => r.status === "error") ? 1 : 0;
+	}
+	if (args.command === "uninstall") {
+		const dryRun = Boolean(args.flags["dry-run"]);
+		const results = runUninstall({
+			only: parseHarnessList(flagString(args, "only")),
+			dryRun,
+		});
+		if (args.flags.json) console.log(JSON.stringify(results, null, 2));
+		else console.log(formatUninstallReport(results, dryRun));
+		return results.some((r) => r.status === "error") ? 1 : 0;
+	}
+	const storeConfig = {
 		backend: flagString(args, "backend"),
 		path: flagString(args, "path"),
 		url: flagString(args, "url"),
-	});
+	};
+	const reexec = await maybeReexecUnderBun(storeConfig);
+	if (reexec !== null) return reexec;
+
+	if (args.command === "doctor") {
+		const report = await runDoctor(storeConfig);
+		if (args.flags.json) console.log(JSON.stringify(report, null, 2));
+		else console.log(formatDoctorReport(report));
+		return report.ok ? 0 : 1;
+	}
+
+	const bus = createStore(storeConfig);
 	store = bus;
 	switch (args.command) {
 		case "roster":
@@ -178,7 +256,7 @@ async function main(argv: string[]): Promise<number> {
 			for (;;) {
 				const rows = await bus.poll(reader, me?.id ?? "*", 50, { all: !me });
 				for (const row of rows) console.log(formatMessage(row, me?.id));
-				await Bun.sleep(interval);
+				await sleep(interval);
 			}
 		}
 		case "label": {

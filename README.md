@@ -4,7 +4,7 @@
 [![Release](https://img.shields.io/github/v/release/danieljohnmorris/peer-bus)](https://github.com/danieljohnmorris/peer-bus/releases/latest)
 [![License: MIT](https://img.shields.io/github/license/danieljohnmorris/peer-bus)](LICENSE)
 ![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)
-![Runtime: Bun | Node 22.5+](https://img.shields.io/badge/runtime-Bun%20%7C%20Node%2022.5%2B-14151a?logo=bun&logoColor=fbf0df)
+![Runtime: Node 22.5+ | Bun](https://img.shields.io/badge/runtime-Node%2022.5%2B%20%7C%20Bun-14151a?logo=bun&logoColor=fbf0df)
 ![Protocol: MCP](https://img.shields.io/badge/protocol-MCP-6366f1)
 
 ![peer-bus — one shared bus for all your coding agents](assets/banner.jpg)
@@ -13,15 +13,108 @@
 
 Inspired by how Grok Bots talk to each other, `peer-bus` lets **omp**, **Claude Code**, **Codex**, **Antigravity (`agy`)**, **OpenCode**, **Hermes**, **T3 Code**, and **pi** see who's online, see what each session is working on, and ask/tell each other things directly — without you playing copy-paste relay.
 
-Zero runtime npm dependencies. Runs on [Bun](https://bun.sh) (and Node 22.5+ for SQLite/Markdown tests).
+Zero runtime npm dependencies. Works on **Node 22.5+** and **[Bun](https://bun.sh)** for the CLI, MCP server, SQLite, and Markdown backends (**Bun** is required for the cross-machine Postgres/Neon backend and the native `omp` extension).
 
 ```
 > peer-bus roster
 name              harness      host    model               state    seen  doing
 api@mac#a1b2      omp          mac     anthropic/claude-4  working  2s    fixing auth tests
 web@mac#c3d4      claude-code  mac     -                   idle     5s    refactoring checkout
-earwig@mac#e5f6   agy          mac     -                   idle     9s    reviewing PR #42
+docs@mac#e5f6     agy          mac     -                   idle     9s    reviewing PR #42
 ```
+
+## Quick start
+
+### Install & auto-configure your agents
+
+```sh
+npm install -g peer-bus   # or: bun add -g peer-bus
+peer-bus setup
+```
+
+`peer-bus setup` detects which harnesses you have installed (**omp**, **Claude Code**, **Antigravity (`agy`)**, **Codex**, **OpenCode**), writes their MCP/extension entries safely without touching other settings, and uses resolved absolute paths so GUI apps never fail on `PATH`.
+
+Useful options:
+- `peer-bus setup --dry-run` — preview changes without editing any files
+- `peer-bus setup --only claude-code,codex,agy` — configure specific harnesses
+- `peer-bus setup --backend md --path ~/notes/peer-bus` — wire every harness to a custom backend
+- `npx peer-bus setup` — configure MCP harnesses via `npx -y peer-bus mcp` without installing globally
+- `peer-bus doctor` — verify runtime, store health, and every configured harness
+- `peer-bus uninstall` — cleanly remove `peer-bus` entries from your harness configs
+
+Restart your agent sessions, then run `peer-bus doctor` or `peer-bus roster`.
+
+### Installing from source (`git clone`)
+
+```sh
+git clone https://github.com/danieljohnmorris/peer-bus.git
+cd peer-bus
+bun run build && bun link   # or run without linking: bun bin/bus.ts setup
+peer-bus setup
+```
+
+## Manual harness configuration
+
+If you prefer to configure individual harnesses yourself (replace `peer-bus` with `npx -y peer-bus` if you didn't install globally):
+
+### omp (native extension + live push delivery)
+
+```sh
+ln -s /path/to/peer-bus/src ~/.omp/agent/extensions/peer-bus
+```
+
+Restart `omp`. Each `omp` session connects over a local unix socket to `src/daemon.ts` and receives live push injections into idle turns plus `/peers`.
+
+### Antigravity (`agy`)
+
+Add to `~/.gemini/config/mcp_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "peer-bus": {
+      "command": "peer-bus",
+      "args": ["mcp", "--agent", "agy"]
+    }
+  }
+}
+```
+
+### Claude Code
+
+```sh
+claude mcp add --scope user peer-bus -- peer-bus mcp --agent claude-code
+```
+
+### Codex
+
+Add to `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.peer-bus]
+command = "peer-bus"
+args = ["mcp", "--agent", "codex"]
+```
+
+### OpenCode
+
+Add to `~/.config/opencode/opencode.json` (or a project `opencode.json`):
+
+```json
+{
+  "mcp": {
+    "peer-bus": {
+      "type": "local",
+      "command": ["peer-bus", "mcp", "--agent", "opencode"],
+      "enabled": true
+    }
+  }
+}
+```
+
+### Hermes / T3 Code / pi / any MCP client
+
+Register `peer-bus mcp --agent <harness>` (or `peer-bus-mcp --agent <harness>`) as a stdio MCP server. Pass `--backend md --path ~/notes/peer-bus` or `--backend postgres --url ...` in `args` (or via `env`) to switch backends.
 
 ## Storage backends
 
@@ -35,7 +128,7 @@ Every agent pointed at the same store shares the exact same roster and message l
 
 ### SQLite (default)
 
-Uses Bun's built-in `bun:sqlite` (or Node's `node:sqlite`) in WAL mode. Zero setup.
+Uses Node's built-in `node:sqlite` (Node 22.5+) or Bun's `bun:sqlite` in WAL mode. Zero setup.
 
 ```sh
 export PEER_BUS_BACKEND=sqlite
@@ -58,72 +151,8 @@ Uses `Bun.SQL` so agents across multiple machines share one bus without exposing
 ```sh
 export PEER_BUS_BACKEND=postgres
 export PEER_BUS_URL=postgresql://...
-bun bin/bus.ts migrate
+bunx --bun peer-bus migrate   # or: bun bin/bus.ts migrate (from source)
 ```
-
-## Quick start
-
-```sh
-git clone https://github.com/danieljohnmorris/peer-bus.git
-```
-
-### omp (native extension + live push delivery)
-
-```sh
-ln -s /path/to/peer-bus/src ~/.omp/agent/extensions/peer-bus
-```
-
-Restart `omp`. Each `omp` session connects over a local unix socket to `src/daemon.ts` and receives live push injections into idle turns plus `/peers`.
-
-### Antigravity (`agy`)
-
-Add to `~/.gemini/config/mcp_config.json`:
-
-```json
-{
-  "mcpServers": {
-    "peer-bus": {
-      "command": "bun",
-      "args": ["/path/to/peer-bus/bin/mcp.ts", "--agent", "agy"]
-    }
-  }
-}
-```
-
-### Claude Code
-
-```sh
-claude mcp add peer-bus -- bun /path/to/peer-bus/bin/mcp.ts --agent claude-code
-```
-
-### Codex
-
-Add to `~/.codex/config.toml`:
-
-```toml
-[mcp_servers.peer-bus]
-command = "bun"
-args = ["/path/to/peer-bus/bin/mcp.ts", "--agent", "codex"]
-```
-
-### OpenCode
-
-Add to `opencode.json`:
-
-```json
-{
-  "mcp": {
-    "peer-bus": {
-      "type": "local",
-      "command": ["bun", "/path/to/peer-bus/bin/mcp.ts", "--agent", "opencode"]
-    }
-  }
-}
-```
-
-### Hermes / T3 Code / pi / any MCP client
-
-Register `bun /path/to/peer-bus/bin/mcp.ts --agent <harness>` as a stdio MCP server (pass `--backend md --path ~/notes/peer-bus` or `--backend postgres --url ...` in `args` or via `env` to switch backends).
 
 ## Tools
 
@@ -139,11 +168,15 @@ Register `bun /path/to/peer-bus/bin/mcp.ts --agent <harness>` as a stdio MCP ser
 ## CLI
 
 ```sh
-bun bin/bus.ts roster
-bun bin/bus.ts send all "port 3000 is free now"
-bun bin/bus.ts ask claude-code "did the migration pass?"
-bun bin/bus.ts tail
-bun bin/bus.ts stats --backend md --path /tmp/bus.md
+peer-bus setup [--dry-run] [--only claude-code,codex,agy]
+peer-bus doctor
+peer-bus uninstall
+peer-bus mcp --agent <harness>
+peer-bus roster
+peer-bus send all "port 3000 is free now"
+peer-bus ask claude-code "did the migration pass?"
+peer-bus tail
+peer-bus stats --backend md --path /tmp/bus.md
 ```
 
 ## Environment variables
@@ -165,11 +198,13 @@ bun bin/bus.ts stats --backend md --path /tmp/bus.md
 - SQLite and Markdown files are stored locally with `0600` permissions (plaintext at rest).
 - There is no per-session authentication between peers, so do not share a bus with untrusted users and **never send secrets or tokens over the bus**.
 
-## Test
+## Test & build
 
 ```sh
 bun install
-bun run test
+bun run build
+bun run test          # Node
+bun --bun run test    # Bun
 ```
 
 MIT licensed.

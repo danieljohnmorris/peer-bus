@@ -11,16 +11,16 @@
  *   7. Default: `sqlite` at `~/.peer-bus/peer-bus.sqlite`
  */
 import { join } from "node:path";
-import { STATE_DIR } from "../protocol";
-import { MarkdownBusStore } from "./md";
-import { PostgresBusStore, hasEnvFileUrl } from "./postgres";
-import { SqliteBusStore } from "./sqlite";
-import type { BackendKind, BusStore } from "./types";
+import { STATE_DIR } from "../protocol.ts";
+import { MarkdownBusStore } from "./md.ts";
+import { PostgresBusStore, hasEnvFileUrl } from "./postgres.ts";
+import { SqliteBusStore } from "./sqlite.ts";
+import type { BackendKind, BusStore } from "./types.ts";
 
-export * from "./types";
-export { MarkdownBusStore } from "./md";
-export { PostgresBusStore, hasEnvFileUrl, resolvePostgresUrl } from "./postgres";
-export { SqliteBusStore } from "./sqlite";
+export * from "./types.ts";
+export { MarkdownBusStore } from "./md.ts";
+export { PostgresBusStore, hasEnvFileUrl, resolvePostgresUrl } from "./postgres.ts";
+export { SqliteBusStore } from "./sqlite.ts";
 
 export interface StoreConfig {
 	backend?: BackendKind | string;
@@ -40,27 +40,27 @@ function normalizeBackend(value?: string): BackendKind | undefined {
 	throw new Error(`peer-bus: unknown backend '${value}' (use sqlite, md, or postgres)`);
 }
 
-export function createStore(config: StoreConfig = {}): BusStore {
+export function resolveBackendKind(config: StoreConfig = {}, homeDir?: string): BackendKind {
 	const explicitBackend = normalizeBackend(config.backend ?? env("PEER_BUS_BACKEND", "OMP_PEER_BUS_BACKEND"));
 	const rawPath = config.path?.trim() || env("PEER_BUS_PATH", "OMP_PEER_BUS_PATH");
 	const rawUrl = config.url?.trim() || env("PEER_BUS_URL", "OMP_PEER_BUS_URL");
 	const mdDir = env("PEER_BUS_MD_DIR", "OMP_PEER_BUS_MD_DIR");
 	const sqlitePath = env("PEER_BUS_SQLITE", "OMP_PEER_BUS_SQLITE");
 
-	let backend: BackendKind;
-	if (explicitBackend) {
-		backend = explicitBackend;
-	} else if (rawUrl || (rawPath && /^postgres(ql)?:\/\//i.test(rawPath))) {
-		backend = "postgres";
-	} else if (mdDir || rawPath?.toLowerCase().endsWith(".md")) {
-		backend = "md";
-	} else if (sqlitePath || /\.(sqlite|sqlite3|db)$/i.test(rawPath ?? "")) {
-		backend = "sqlite";
-	} else if (process.env.NEON_URL?.trim() || hasEnvFileUrl()) {
-		backend = "postgres";
-	} else {
-		backend = "sqlite";
-	}
+	if (explicitBackend) return explicitBackend;
+	if (rawUrl || (rawPath && /^postgres(ql)?:\/\//i.test(rawPath))) return "postgres";
+	if (mdDir || rawPath?.toLowerCase().endsWith(".md")) return "md";
+	if (sqlitePath || /\.(sqlite|sqlite3|db)$/i.test(rawPath ?? "")) return "sqlite";
+	if (process.env.NEON_URL?.trim() || hasEnvFileUrl(homeDir)) return "postgres";
+	return "sqlite";
+}
+
+export function createStore(config: StoreConfig = {}): BusStore {
+	const rawPath = config.path?.trim() || env("PEER_BUS_PATH", "OMP_PEER_BUS_PATH");
+	const rawUrl = config.url?.trim() || env("PEER_BUS_URL", "OMP_PEER_BUS_URL");
+	const mdDir = env("PEER_BUS_MD_DIR", "OMP_PEER_BUS_MD_DIR");
+	const sqlitePath = env("PEER_BUS_SQLITE", "OMP_PEER_BUS_SQLITE");
+	const backend = resolveBackendKind(config);
 
 	if (backend === "sqlite") {
 		const filePath = rawPath || sqlitePath || join(STATE_DIR, "peer-bus.sqlite");

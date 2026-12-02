@@ -6,8 +6,18 @@
   "main": "src/index.ts",
   "omp": { "extensions": ["./src/index.ts"] },
   "bin": {
-    "peer-bus": "./bin/bus.ts",
-    "peer-bus-mcp": "./bin/mcp.ts"
+    "peer-bus": "./dist/bus.js",
+    "peer-bus-mcp": "./dist/mcp.js"
+  },
+  "files": [
+    "dist",
+    "src",
+    "schema.sql",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.5.0"
   },
   "license": "MIT",
   "repository": {
@@ -16,6 +26,8 @@
   },
   "keywords": ["omp", "mcp", "coding-agents", "claude-code", "codex", "antigravity", "opencode", "sqlite", "markdown", "postgres"],
   "scripts": {
+    "build": "bun scripts/build.ts",
+    "prepack": "bun run build",
     "test": "vitest run",
     "test:watch": "vitest"
   },

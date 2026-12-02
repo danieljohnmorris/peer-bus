@@ -22,8 +22,8 @@ import { spawn } from "node:child_process";
 import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { connect, createServer, type Server, type Socket } from "node:net";
 import { fileURLToPath } from "node:url";
-import { closeDb, getStore, type Identity, type MessageRow } from "./store";
-import { formatMessage, formatRoster } from "./format";
+import { closeDb, getStore, sleep, type Identity, type MessageRow } from "./store/index.ts";
+import { formatMessage, formatRoster } from "./format.ts";
 import {
 	LOG_PATH,
 	REQUEST_CHARS,
@@ -41,7 +41,7 @@ import {
 	type SessionIdentity,
 	type ToDaemon,
 	type WireMessage,
-} from "./protocol";
+} from "./protocol.ts";
 
 const bus = getStore();
 
@@ -372,7 +372,7 @@ async function cycles(): Promise<void> {
 		process.exit(1);
 	}, 5000);
 	for (;;) {
-		await Bun.sleep(POLL_MS);
+		await sleep(POLL_MS);
 		if (stopping) {
 			clearInterval(watchdog);
 			return;
@@ -536,7 +536,7 @@ async function startDetached(): Promise<number> {
 	const child = spawn(process.execPath, [DAEMON_PATH, "serve"], { detached: true, stdio: "ignore" });
 	child.unref();
 	for (let attempt = 0; attempt < 50; attempt++) {
-		await Bun.sleep(100);
+		await sleep(100);
 		if (await probeDaemon()) return child.pid ?? lockOwner();
 	}
 	throw new Error(`daemon did not come up — see ${LOG_PATH}`);
@@ -552,7 +552,7 @@ async function stopRunning(): Promise<boolean> {
 	if (!(pid > 0)) throw new Error("daemon is answering but its lock holds no pid — kill it by hand");
 	process.kill(pid, "SIGTERM");
 	for (let attempt = 0; attempt < 50; attempt++) {
-		await Bun.sleep(100);
+		await sleep(100);
 		if (!(await probeDaemon())) return true;
 	}
 	throw new Error(`daemon pid ${pid} did not stop within 5s`);

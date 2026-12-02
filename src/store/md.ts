@@ -25,7 +25,7 @@ import {
 	type MessageRow,
 	type SendResult,
 	type SessionRow,
-} from "./types";
+} from "./types.ts";
 
 interface StoredSession {
 	id: string;

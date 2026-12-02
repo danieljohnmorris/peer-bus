@@ -6,7 +6,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { DB_QUERY_MS } from "../protocol";
+import { DB_QUERY_MS } from "../protocol.ts";
 import {
 	KINDS,
 	alive,
@@ -20,7 +20,7 @@ import {
 	type MessageRow,
 	type SendResult,
 	type SessionRow,
-} from "./types";
+} from "./types.ts";
 
 export interface DbClient {
 	unsafe<T = Record<string, unknown>>(query: string, params?: unknown[]): Promise<T[]>;
@@ -39,14 +39,14 @@ function sqlConstructor(): SqlCtor | undefined {
 	return typeof candidate === "function" ? (candidate as SqlCtor) : undefined;
 }
 
-function envFileCandidates(): string[] {
+function envFileCandidates(homeDir?: string): string[] {
 	const explicit = process.env.PEER_BUS_ENV?.trim() || process.env.OMP_BUS_ENV?.trim();
 	if (explicit) return [explicit];
-	return [join(homedir(), ".config", "peer-bus", "postgres.env")];
+	return [join(homeDir ?? homedir(), ".config", "peer-bus", "postgres.env")];
 }
 
-function readEnvFileUrl(): string | undefined {
-	for (const file of envFileCandidates()) {
+function readEnvFileUrl(homeDir?: string): string | undefined {
+	for (const file of envFileCandidates(homeDir)) {
 		if (!existsSync(file)) continue;
 		let content: string;
 		try {
@@ -63,8 +63,8 @@ function readEnvFileUrl(): string | undefined {
 	return undefined;
 }
 
-export function hasEnvFileUrl(): boolean {
-	return Boolean(readEnvFileUrl());
+export function hasEnvFileUrl(homeDir?: string): boolean {
+	return Boolean(readEnvFileUrl(homeDir));
 }
 
 export function resolvePostgresUrl(explicitUrl?: string): string {
@@ -89,9 +89,12 @@ function numeric(row: MessageRow): MessageRow {
 
 export class PostgresBusStore implements BusStore {
 	readonly kind = "postgres" as const;
+	private readonly explicitUrl?: string;
 	private client: DbClient | undefined;
 
-	constructor(private readonly explicitUrl?: string) {}
+	constructor(explicitUrl?: string) {
+		this.explicitUrl = explicitUrl;
+	}
 
 	private db(): DbClient {
 		if (this.client) return this.client;
@@ -129,7 +132,12 @@ export class PostgresBusStore implements BusStore {
 	}
 
 	async migrate(): Promise<void> {
-		const file = fileURLToPath(new URL("../../schema.sql", import.meta.url));
+		const candidates = [
+			fileURLToPath(new URL("../../schema.sql", import.meta.url)),
+			fileURLToPath(new URL("../schema.sql", import.meta.url)),
+		];
+		const file = candidates.find((candidate) => existsSync(candidate));
+		if (!file) throw new Error(`peer-bus: could not locate schema.sql (checked ${candidates.join(", ")})`);
 		const ddl = readFileSync(file, "utf8");
 		await this.db().unsafe(ddl);
 	}

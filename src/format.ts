@@ -2,7 +2,7 @@
  * Roster and message rendering, shared by the CLI and the extension so the
  * human sees the same thing in both.
  */
-import type { MessageRow, SessionRow } from "./store/types";
+import type { MessageRow, SessionRow } from "./store/types.ts";
 
 export function formatAge(seconds: number): string {
 	if (!Number.isFinite(seconds)) return "?";

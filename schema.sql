@@ -1,7 +1,7 @@
 -- peer-bus: cross-machine session registry + message log (Postgres / Neon backend).
 -- Apply with:
---   psql "$OMP_PEER_BUS_URL" -f schema.sql
---   (or)  omp-bus migrate
+--   psql "$PEER_BUS_URL" -f schema.sql
+--   (or)  peer-bus migrate
 
 create schema if not exists bus;
 
