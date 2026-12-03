@@ -57,7 +57,14 @@ afterEach(() => {
 
 describe("parseHarnessList", () => {
 	test("parses aliases and deduplicates", () => {
-		expect(parseHarnessList("claude, antigravity, codex, claude-code")).toEqual(["claude-code", "agy", "codex"]);
+		expect(parseHarnessList("claude, antigravity, codex, claude-code, cursor, vs-code, code, desktop, claudedesktop")).toEqual([
+			"claude-code",
+			"agy",
+			"codex",
+			"cursor",
+			"vscode",
+			"claude-desktop",
+		]);
 		expect(parseHarnessList(undefined)).toBeUndefined();
 	});
 
@@ -699,5 +706,123 @@ describe("runSetup, runUninstall, and runDoctor", () => {
 		expect(updated.next).not.toContain("localhost:5432/old");
 		expect(updated.next).not.toContain('"""');
 		expect(updated.next).toContain('KEEP_VAR = "still-here"');
+	});
+
+	test("configures, diagnoses, and uninstalls cursor, vscode, and claude-desktop across platforms", async () => {
+		const homeDir = makeTempDir("peer-bus-ide-home-");
+		const packageRoot = makeFakePackage(makeTempDir("peer-bus-pkg-"));
+		const dbPath = join(homeDir, "bus.sqlite");
+
+		// Simulate macOS installs of Cursor, VS Code, and Claude Desktop
+		mkdirSync(join(homeDir, ".cursor"), { recursive: true });
+		mkdirSync(join(homeDir, "Library", "Application Support", "Code", "User"), { recursive: true });
+		mkdirSync(join(homeDir, "Library", "Application Support", "Claude"), { recursive: true });
+
+		writeFileSync(
+			join(homeDir, ".cursor", "mcp.json"),
+			JSON.stringify({ mcpServers: { existing: { command: "foo", args: [] } } }, null, 2),
+		);
+		writeFileSync(
+			join(homeDir, "Library", "Application Support", "Code", "User", "mcp.json"),
+			JSON.stringify({ servers: { existing: { type: "stdio", command: "bar", args: [] } } }, null, 2),
+		);
+		writeFileSync(
+			join(homeDir, "Library", "Application Support", "Claude", "claude_desktop_config.json"),
+			JSON.stringify({ globalShortcut: "Ctrl+Space", mcpServers: {} }, null, 2),
+		);
+
+		const macEnv: SetupEnv = {
+			homeDir,
+			packageRoot,
+			execPath: process.execPath,
+			isBun: "Bun" in globalThis,
+			platform: "darwin",
+			which: () => null,
+		};
+
+		const setupReport = runSetup({}, macEnv);
+		const byHarness = new Map(setupReport.results.map((r) => [r.harness, r]));
+		expect(byHarness.get("cursor")?.status).toBe("configured");
+		expect(byHarness.get("vscode")?.status).toBe("configured");
+		expect(byHarness.get("claude-desktop")?.status).toBe("configured");
+		expect(byHarness.get("claude-code")?.status).toBe("skipped");
+
+		const cursorCfg = JSON.parse(readFileSync(join(homeDir, ".cursor", "mcp.json"), "utf8")) as {
+			mcpServers: Record<string, { command: string; args: string[] }>;
+		};
+		expect(cursorCfg.mcpServers.existing).toBeDefined();
+		expect(cursorCfg.mcpServers["peer-bus"]?.args).toEqual([join(packageRoot, "dist", "mcp.js"), "--agent", "cursor"]);
+
+		const vscodeCfg = JSON.parse(
+			readFileSync(join(homeDir, "Library", "Application Support", "Code", "User", "mcp.json"), "utf8"),
+		) as { servers: Record<string, { type: string; command: string; args: string[] }> };
+		expect(vscodeCfg.servers.existing).toBeDefined();
+		expect(vscodeCfg.servers["peer-bus"]?.type).toBe("stdio");
+		expect(vscodeCfg.servers["peer-bus"]?.args).toEqual([join(packageRoot, "dist", "mcp.js"), "--agent", "vscode"]);
+
+		const desktopCfg = JSON.parse(
+			readFileSync(
+				join(homeDir, "Library", "Application Support", "Claude", "claude_desktop_config.json"),
+				"utf8",
+			),
+		) as { globalShortcut: string; mcpServers: Record<string, { command: string; args: string[] }> };
+		expect(desktopCfg.globalShortcut).toBe("Ctrl+Space");
+		expect(desktopCfg.mcpServers["peer-bus"]?.args).toEqual([
+			join(packageRoot, "dist", "mcp.js"),
+			"--agent",
+			"claude-desktop",
+		]);
+
+		// Doctor validates all 3
+		const doctor = await runDoctor({ backend: "sqlite", path: dbPath }, macEnv);
+		expect(doctor.ok).toBe(true);
+		for (const id of ["cursor", "vscode", "claude-desktop"] as const) {
+			const h = doctor.harnesses.find((x) => x.harness === id);
+			expect(h?.configured).toBe(true);
+			expect(h?.healthy).toBe(true);
+		}
+
+		// Uninstall cleanly removes only peer-bus
+		const uninstalled = runUninstall({ only: ["cursor", "vscode", "claude-desktop"] }, macEnv);
+		expect(uninstalled.every((r) => r.status === "removed")).toBe(true);
+		const vscodeAfter = JSON.parse(
+			readFileSync(join(homeDir, "Library", "Application Support", "Code", "User", "mcp.json"), "utf8"),
+		) as { servers: Record<string, unknown> };
+		expect(vscodeAfter.servers.existing).toBeDefined();
+		expect(vscodeAfter.servers["peer-bus"]).toBeUndefined();
+
+		// Linux and Windows path resolution
+		const linuxHome = makeTempDir("peer-bus-linux-home-");
+		const linuxSetup = runSetup(
+			{ only: ["vscode", "claude-desktop"] },
+			{ homeDir: linuxHome, packageRoot, execPath: process.execPath, isBun: false, platform: "linux", which: () => null },
+		);
+		expect(linuxSetup.results.find((r) => r.harness === "vscode")?.configPath).toBe(
+			join(linuxHome, ".config", "Code", "User", "mcp.json"),
+		);
+		expect(linuxSetup.results.find((r) => r.harness === "claude-desktop")?.configPath).toBe(
+			join(linuxHome, ".config", "Claude", "claude_desktop_config.json"),
+		);
+
+		const winHome = makeTempDir("peer-bus-win-home-");
+		const winAppData = join(winHome, "AppData", "Roaming");
+		const winSetup = runSetup(
+			{ only: ["vscode", "claude-desktop"] },
+			{
+				homeDir: winHome,
+				appDataDir: winAppData,
+				packageRoot,
+				execPath: process.execPath,
+				isBun: false,
+				platform: "win32",
+				which: () => null,
+			},
+		);
+		expect(winSetup.results.find((r) => r.harness === "vscode")?.configPath).toBe(
+			join(winAppData, "Code", "User", "mcp.json"),
+		);
+		expect(winSetup.results.find((r) => r.harness === "claude-desktop")?.configPath).toBe(
+			join(winAppData, "Claude", "claude_desktop_config.json"),
+		);
 	});
 });

@@ -1,7 +1,8 @@
 {
   "name": "peer-bus",
-  "version": "1.1.0",
-  "description": "Shared message bus and live roster for coding agents (omp, Claude Code, Codex, Antigravity, OpenCode, T3 Code) with SQLite, Markdown, and Postgres backends",
+  "mcpName": "io.github.danieljohnmorris/peer-bus",
+  "version": "1.2.0",
+  "description": "Shared message bus and live roster for coding agents (Claude Code, Codex, Cursor, OpenCode, Antigravity, VS Code, Claude Desktop, omp) with SQLite, Markdown, and Postgres backends",
   "type": "module",
   "main": "src/index.ts",
   "omp": { "extensions": ["./src/index.ts"] },
@@ -13,18 +14,37 @@
     "dist",
     "src",
     "schema.sql",
+    "server.json",
     "README.md",
     "LICENSE"
   ],
   "engines": {
     "node": ">=22.13.0"
   },
+  "author": "Daniel John Morris <danieljohnmorris@gmail.com>",
   "license": "MIT",
+  "homepage": "https://github.com/danieljohnmorris/peer-bus#readme",
   "repository": {
     "type": "git",
     "url": "https://github.com/danieljohnmorris/peer-bus.git"
   },
-  "keywords": ["omp", "mcp", "coding-agents", "claude-code", "codex", "antigravity", "opencode", "sqlite", "markdown", "postgres"],
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "coding-agents",
+    "multi-agent",
+    "claude-code",
+    "claude-desktop",
+    "codex",
+    "cursor",
+    "vscode",
+    "opencode",
+    "antigravity",
+    "omp",
+    "sqlite",
+    "markdown",
+    "postgres"
+  ],
   "scripts": {
     "build": "bun scripts/build.ts",
     "prepack": "bun run build",

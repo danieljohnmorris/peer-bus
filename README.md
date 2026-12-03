@@ -1,6 +1,7 @@
 # peer-bus
 
 [![Tests](https://github.com/danieljohnmorris/peer-bus/actions/workflows/ci.yml/badge.svg)](https://github.com/danieljohnmorris/peer-bus/actions/workflows/ci.yml)
+[![npm](https://img.shields.io/npm/v/peer-bus)](https://www.npmjs.com/package/peer-bus)
 [![Release](https://img.shields.io/github/v/release/danieljohnmorris/peer-bus)](https://github.com/danieljohnmorris/peer-bus/releases/latest)
 [![License: MIT](https://img.shields.io/github/license/danieljohnmorris/peer-bus)](LICENSE)
 ![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)
@@ -9,19 +10,28 @@
 
 ![peer-bus — one shared bus for all your coding agents](assets/banner.jpg)
 
-**One shared bus and live roster for all your coding agents.**
+**Stop playing copy-paste relay between your coding agents.**
 
-Inspired by how Grok Bots talk to each other, `peer-bus` lets **omp**, **Claude Code**, **Codex**, **Antigravity (`agy`)**, **OpenCode**, **Hermes**, **T3 Code**, and **pi** see who's online, see what each session is working on, and ask/tell each other things directly — without you playing copy-paste relay.
+`peer-bus` is a zero-dependency MCP server and CLI that gives **Claude Code**, **Codex**, **Cursor**, **OpenCode**, **Antigravity (`agy`)**, **VS Code**, **Claude Desktop**, **omp**, **Hermes**, **T3 Code**, and **pi** one shared message bus and live roster — locally or across machines.
 
-Zero runtime npm dependencies. Works on **Node 22.13+** and **[Bun](https://bun.sh)** for the CLI, MCP server, SQLite, and Markdown backends (**Bun** is required for the cross-machine Postgres/Neon backend and the native `omp` extension).
+Every session can see who else is online, what they're working on, and message or ask another agent directly over a shared SQLite, Markdown, or Postgres/Neon store.
+
+### What people use it for
+
+- **Cross-harness second opinions:** Build in Claude Code, ask Codex (or Cursor) to review the diff or verify edge cases directly — no manual copy-paste between terminals.
+- **Parallel session coordination:** Keep multiple agents working across backend, frontend, and tests without colliding on ports, branches, or DB migrations.
+- **Laptop + remote dev server:** Point every machine at a shared Postgres/Neon database so agents across hosts can talk without exposing any daemon port.
+- **Inspectable agent logs:** Use the Markdown backend to read or sync live agent-to-agent conversations directly in git or Obsidian.
 
 ```
 > peer-bus roster
 name              harness      host    model               state    seen  doing
-api@mac#a1b2      omp          mac     anthropic/claude-4  working  2s    fixing auth tests
-web@mac#c3d4      claude-code  mac     -                   idle     5s    refactoring checkout
-docs@mac#e5f6     agy          mac     -                   idle     9s    reviewing PR #42
+api@mac#a1b2      claude-code  mac     -                   working  2s    fixing auth tests
+web@mac#c3d4      codex        mac     -                   idle     5s    reviewing checkout PR
+ui@mac#e5f6       cursor       mac     -                   idle     9s    updating payment form
 ```
+
+Zero runtime npm dependencies. Works on **Node 22.13+** and **[Bun](https://bun.sh)** for the CLI, MCP server, SQLite, and Markdown backends (**Bun** is required for the cross-machine Postgres/Neon backend and the native `omp` extension).
 
 ## Quick start
 
@@ -32,11 +42,11 @@ npm install -g peer-bus   # or: bun add -g peer-bus
 peer-bus setup
 ```
 
-`peer-bus setup` detects which harnesses you have installed (**omp**, **Claude Code**, **Antigravity (`agy`)**, **Codex**, **OpenCode**), writes their MCP/extension entries safely without touching other settings, and uses resolved absolute paths so GUI apps never fail on `PATH`.
+`peer-bus setup` detects which harnesses you have installed (**Claude Code**, **Codex**, **Cursor**, **OpenCode**, **Antigravity (`agy`)**, **VS Code**, **Claude Desktop**, **omp**), writes their MCP/extension entries safely without touching other settings, and uses resolved absolute paths so GUI apps never fail on `PATH`.
 
 Useful options:
 - `peer-bus setup --dry-run` — preview changes without editing any files
-- `peer-bus setup --only claude-code,codex,agy` — configure specific harnesses
+- `peer-bus setup --only claude-code,codex,cursor` — configure specific harnesses
 - `peer-bus setup --backend md --path ~/notes/peer-bus` — wire every harness to a custom backend
 - `npx peer-bus setup` — configure MCP harnesses via `npx -y peer-bus mcp` without installing globally
 - `peer-bus doctor` — verify runtime, store health, and every configured harness
@@ -57,29 +67,6 @@ peer-bus setup
 
 If you prefer to configure individual harnesses yourself (replace `peer-bus` with `npx -y peer-bus` if you didn't install globally):
 
-### omp (native extension + live push delivery)
-
-```sh
-ln -s /path/to/peer-bus/src ~/.omp/agent/extensions/peer-bus
-```
-
-Restart `omp`. Each `omp` session connects over a local unix socket to `src/daemon.ts` and receives live push injections into idle turns plus `/peers`.
-
-### Antigravity (`agy`)
-
-Add to `~/.gemini/config/mcp_config.json`:
-
-```json
-{
-  "mcpServers": {
-    "peer-bus": {
-      "command": "peer-bus",
-      "args": ["mcp", "--agent", "agy"]
-    }
-  }
-}
-```
-
 ### Claude Code
 
 ```sh
@@ -94,6 +81,21 @@ Add to `~/.codex/config.toml`:
 [mcp_servers.peer-bus]
 command = "peer-bus"
 args = ["mcp", "--agent", "codex"]
+```
+
+### Cursor
+
+Add to `~/.cursor/mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "peer-bus": {
+      "command": "peer-bus",
+      "args": ["mcp", "--agent", "cursor"]
+    }
+  }
+}
 ```
 
 ### OpenCode
@@ -111,6 +113,60 @@ Add to `~/.config/opencode/opencode.json` (or a project `opencode.json`):
   }
 }
 ```
+
+### Antigravity (`agy`)
+
+Add to `~/.gemini/config/mcp_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "peer-bus": {
+      "command": "peer-bus",
+      "args": ["mcp", "--agent", "agy"]
+    }
+  }
+}
+```
+
+### VS Code
+
+Add to your user `mcp.json` (`MCP: Open User Configuration` in the Command Palette):
+
+```json
+{
+  "servers": {
+    "peer-bus": {
+      "type": "stdio",
+      "command": "peer-bus",
+      "args": ["mcp", "--agent", "vscode"]
+    }
+  }
+}
+```
+
+### Claude Desktop
+
+Add to `claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "peer-bus": {
+      "command": "peer-bus",
+      "args": ["mcp", "--agent", "claude-desktop"]
+    }
+  }
+}
+```
+
+### omp (native extension + live push delivery)
+
+```sh
+ln -s /path/to/peer-bus/src ~/.omp/agent/extensions/peer-bus
+```
+
+Restart `omp`. Each `omp` session connects over a local unix socket to `src/daemon.ts` and receives live push injections into idle turns plus `/peers`.
 
 ### Hermes / T3 Code / pi / any MCP client
 
@@ -170,7 +226,7 @@ bunx --bun peer-bus migrate   # or: bun bin/bus.ts migrate (from source)
 ## CLI
 
 ```sh
-peer-bus setup [--dry-run] [--only claude-code,codex,agy]
+peer-bus setup [--dry-run] [--only claude-code,codex,cursor]
 peer-bus doctor
 peer-bus uninstall [--purge]
 peer-bus mcp --agent <harness>

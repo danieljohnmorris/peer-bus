@@ -36,8 +36,25 @@ import {
 } from "./store/index.ts";
 import { STATE_DIR } from "./protocol.ts";
 
-export type HarnessId = "omp" | "claude-code" | "agy" | "codex" | "opencode";
-export const ALL_HARNESSES: readonly HarnessId[] = ["omp", "claude-code", "agy", "codex", "opencode"];
+export type HarnessId =
+	| "claude-code"
+	| "codex"
+	| "cursor"
+	| "opencode"
+	| "agy"
+	| "vscode"
+	| "claude-desktop"
+	| "omp";
+export const ALL_HARNESSES: readonly HarnessId[] = [
+	"claude-code",
+	"codex",
+	"cursor",
+	"opencode",
+	"agy",
+	"vscode",
+	"claude-desktop",
+	"omp",
+];
 
 export type InstallMode = "auto" | "local" | "npx" | "bunx";
 
@@ -47,6 +64,8 @@ export interface SetupEnv {
 	packageRoot?: string;
 	execPath?: string;
 	isBun?: boolean;
+	platform?: NodeJS.Platform;
+	appDataDir?: string;
 	which?: (bin: string) => string | null;
 }
 
@@ -214,6 +233,13 @@ export function parseHarnessList(raw?: string): HarnessId[] | undefined {
 		claude: "claude-code",
 		"claude-code": "claude-code",
 		claudecode: "claude-code",
+		"claude-desktop": "claude-desktop",
+		claudedesktop: "claude-desktop",
+		desktop: "claude-desktop",
+		cursor: "cursor",
+		vscode: "vscode",
+		"vs-code": "vscode",
+		code: "vscode",
 		agy: "agy",
 		antigravity: "agy",
 		codex: "codex",
@@ -231,32 +257,64 @@ export function parseHarnessList(raw?: string): HarnessId[] | undefined {
 }
 
 function resolvedEnv(env?: SetupEnv) {
+	const homeDir = env?.homeDir ?? homedir();
+	const platform = env?.platform ?? process.platform;
 	return {
-		homeDir: env?.homeDir ?? homedir(),
+		homeDir,
 		cwd: env?.cwd ?? process.cwd(),
 		packageRoot: env?.packageRoot ?? defaultPackageRoot(),
 		execPath: env?.execPath ?? process.execPath,
 		isBun: env?.isBun ?? "Bun" in globalThis,
+		platform,
+		appDataDir: env?.appDataDir ?? process.env.APPDATA ?? join(homeDir, "AppData", "Roaming"),
 		which: env?.which ?? defaultWhich,
 	};
 }
 
-function configPathFor(harness: HarnessId, homeDir: string): string {
+function platformAppConfigDir(
+	appName: string,
+	homeDir: string,
+	platform: NodeJS.Platform,
+	appDataDir: string,
+): string {
+	if (platform === "darwin") return join(homeDir, "Library", "Application Support", appName);
+	if (platform === "win32") return join(appDataDir, appName);
+	return join(homeDir, ".config", appName);
+}
+
+function configPathFor(
+	harness: HarnessId,
+	homeDir: string,
+	platform: NodeJS.Platform = process.platform,
+	appDataDir = process.env.APPDATA ?? join(homeDir, "AppData", "Roaming"),
+): string {
 	switch (harness) {
 		case "omp":
 			return join(homeDir, ".omp", "agent", "extensions", "peer-bus");
 		case "claude-code":
 			return join(homeDir, ".claude.json");
+		case "cursor":
+			return join(homeDir, ".cursor", "mcp.json");
 		case "agy":
 			return join(homeDir, ".gemini", "config", "mcp_config.json");
 		case "codex":
 			return join(homeDir, ".codex", "config.toml");
 		case "opencode":
 			return join(homeDir, ".config", "opencode", "opencode.json");
+		case "vscode":
+			return join(platformAppConfigDir("Code", homeDir, platform, appDataDir), "User", "mcp.json");
+		case "claude-desktop":
+			return join(platformAppConfigDir("Claude", homeDir, platform, appDataDir), "claude_desktop_config.json");
 	}
 }
 
-function detectHarness(harness: HarnessId, homeDir: string, which: (bin: string) => string | null): boolean {
+function detectHarness(
+	harness: HarnessId,
+	homeDir: string,
+	which: (bin: string) => string | null,
+	platform: NodeJS.Platform = process.platform,
+	appDataDir = process.env.APPDATA ?? join(homeDir, "AppData", "Roaming"),
+): boolean {
 	switch (harness) {
 		case "omp":
 			return existsSync(join(homeDir, ".omp")) || Boolean(which("omp"));
@@ -266,12 +324,21 @@ function detectHarness(harness: HarnessId, homeDir: string, which: (bin: string)
 				existsSync(join(homeDir, ".claude.json")) ||
 				Boolean(which("claude"))
 			);
+		case "cursor":
+			return existsSync(join(homeDir, ".cursor")) || Boolean(which("cursor"));
 		case "agy":
 			return existsSync(join(homeDir, ".gemini")) || Boolean(which("agy"));
 		case "codex":
 			return existsSync(join(homeDir, ".codex")) || Boolean(which("codex"));
 		case "opencode":
 			return existsSync(join(homeDir, ".config", "opencode")) || Boolean(which("opencode"));
+		case "vscode":
+			return (
+				existsSync(join(platformAppConfigDir("Code", homeDir, platform, appDataDir), "User")) ||
+				Boolean(which("code"))
+			);
+		case "claude-desktop":
+			return existsSync(platformAppConfigDir("Claude", homeDir, platform, appDataDir));
 	}
 }
 
@@ -346,7 +413,7 @@ function packageVersion(packageRoot: string): string {
 	} catch {
 		// fall back to default
 	}
-	return "1.1.0";
+	return "1.2.0";
 }
 
 function resolveMcpCommand(
@@ -549,7 +616,7 @@ function stripStoreEnvKeys(entry: Record<string, unknown>): Record<string, unkno
 function upsertJsonMcp(
 	harness: HarnessId,
 	filePath: string,
-	containerKey: "mcpServers" | "mcp",
+	containerKey: "mcpServers" | "mcp" | "servers",
 	buildEntry: (previous: unknown) => Record<string, unknown>,
 	dryRun: boolean,
 	clearStoreEnv = false,
@@ -609,7 +676,7 @@ function upsertJsonMcp(
 function removeJsonMcp(
 	harness: HarnessId,
 	filePath: string,
-	containerKey: "mcpServers" | "mcp",
+	containerKey: "mcpServers" | "mcp" | "servers",
 	dryRun: boolean,
 ): HarnessResult {
 	if (!existsSync(filePath)) {
@@ -1061,7 +1128,7 @@ export function runSetup(options: SetupOptions = {}, envInput?: SetupEnv): Setup
 		? options.only
 		: options.all
 			? [...ALL_HARNESSES]
-			: ALL_HARNESSES.filter((h) => detectHarness(h, env.homeDir, env.which));
+			: ALL_HARNESSES.filter((h) => detectHarness(h, env.homeDir, env.which, env.platform, env.appDataDir));
 
 	const selected = new Set(targets);
 	const scopedUrlOnly = Boolean(storeSel.postgresUrl && options.only && !selected.has("omp"));
@@ -1128,7 +1195,7 @@ export function runSetup(options: SetupOptions = {}, envInput?: SetupEnv): Setup
 	const results: HarnessResult[] = [];
 
 	for (const harness of ALL_HARNESSES) {
-		const configPath = configPathFor(harness, env.homeDir);
+		const configPath = configPathFor(harness, env.homeDir, env.platform, env.appDataDir);
 		if (!selected.has(harness)) {
 			results.push({ harness, configPath, status: "skipped", detail: "not detected" });
 			continue;
@@ -1152,12 +1219,24 @@ export function runSetup(options: SetupOptions = {}, envInput?: SetupEnv): Setup
 					storeSel.hasExplicit,
 				);
 				break;
+			case "cursor":
+			case "claude-desktop":
 			case "agy":
 				res = upsertJsonMcp(
 					harness,
 					configPath,
 					"mcpServers",
 					(prev) => ({ command: commandForEntry(prev, preservedScopedPg), args: mcpArgs }),
+					dryRun,
+					storeSel.hasExplicit,
+				);
+				break;
+			case "vscode":
+				res = upsertJsonMcp(
+					harness,
+					configPath,
+					"servers",
+					(prev) => ({ type: "stdio", command: commandForEntry(prev, preservedScopedPg), args: mcpArgs }),
 					dryRun,
 					storeSel.hasExplicit,
 				);
@@ -1220,17 +1299,20 @@ export function runUninstall(
 	const results: HarnessResult[] = [];
 
 	for (const harness of targets) {
-		const configPath = configPathFor(harness, env.homeDir);
+		const configPath = configPathFor(harness, env.homeDir, env.platform, env.appDataDir);
 		let res: HarnessResult;
 		switch (harness) {
 			case "omp":
 				res = removeOmp(configPath, dryRun);
 				break;
 			case "claude-code":
-				res = removeJsonMcp(harness, configPath, "mcpServers", dryRun);
-				break;
+			case "cursor":
+			case "claude-desktop":
 			case "agy":
 				res = removeJsonMcp(harness, configPath, "mcpServers", dryRun);
+				break;
+			case "vscode":
+				res = removeJsonMcp(harness, configPath, "servers", dryRun);
 				break;
 			case "codex":
 				res = removeCodex(configPath, dryRun);
@@ -1281,9 +1363,11 @@ function inspectHarnessHealth(
 	harness: HarnessId,
 	homeDir: string,
 	which: (bin: string) => string | null,
+	platform: NodeJS.Platform = process.platform,
+	appDataDir = process.env.APPDATA ?? join(homeDir, "AppData", "Roaming"),
 ): DoctorHarnessStatus {
-	const configPath = configPathFor(harness, homeDir);
-	const detected = detectHarness(harness, homeDir, which);
+	const configPath = configPathFor(harness, homeDir, platform, appDataDir);
+	const detected = detectHarness(harness, homeDir, which, platform, appDataDir);
 
 	if (harness === "omp") {
 		const info = inspectPath(configPath);
@@ -1316,7 +1400,7 @@ function inspectHarnessHealth(
 		return { harness, configPath, detected: true, configured: true, ...check };
 	}
 
-	const containerKey = harness === "opencode" ? "mcp" : "mcpServers";
+	const containerKey = harness === "opencode" ? "mcp" : harness === "vscode" ? "servers" : "mcpServers";
 	if (!existsSync(configPath)) {
 		return { harness, configPath, detected, configured: false, healthy: true, detail: detected ? "not configured" : "not detected" };
 	}
@@ -1378,7 +1462,9 @@ export async function runDoctor(storeConfig: StoreConfig = {}, envInput?: SetupE
 		storeDetail = error instanceof Error ? error.message : String(error);
 	}
 
-	const harnesses = ALL_HARNESSES.map((h) => inspectHarnessHealth(h, env.homeDir, env.which));
+	const harnesses = ALL_HARNESSES.map((h) =>
+		inspectHarnessHealth(h, env.homeDir, env.which, env.platform, env.appDataDir),
+	);
 	const anyBroken = harnesses.some((h) => !h.healthy);
 
 	return {
@@ -1418,7 +1504,7 @@ export function formatSetupReport(report: SetupReport): string {
 				: r.status === "skipped"
 					? "[--]"
 					: "[!!]";
-		lines.push(`  ${tag} ${r.harness.padEnd(12)} ${r.status.padEnd(11)} ${r.detail} (${r.configPath})`);
+		lines.push(`  ${tag} ${r.harness.padEnd(15)} ${r.status.padEnd(11)} ${r.detail} (${r.configPath})`);
 	}
 
 	for (const warning of report.warnings) {
@@ -1429,7 +1515,7 @@ export function formatSetupReport(report: SetupReport): string {
 	if (configured.length === 0 && issues.length === 0 && skipped.length > 0) {
 		lines.push("");
 		lines.push("No supported harnesses were auto-detected.");
-		lines.push("Run `peer-bus setup --only claude-code,codex,agy` (or `--all`) to write configs anyway.");
+		lines.push("Run `peer-bus setup --only claude-code,codex,cursor` (or `--all`) to write configs anyway.");
 	} else if (!report.dryRun && configured.length > 0) {
 		lines.push("");
 		lines.push("Next: restart your agent sessions, then verify with `peer-bus doctor` or `peer-bus roster`.");
@@ -1446,7 +1532,7 @@ export function formatUninstallReport(
 	const lines: string[] = [dryRun ? "peer-bus uninstall (dry run)" : "peer-bus uninstall", ""];
 	for (const r of results) {
 		const tag = r.status === "removed" ? "[ok]" : r.status === "skipped" ? "[--]" : "[!!]";
-		lines.push(`  ${tag} ${r.harness.padEnd(12)} ${r.status.padEnd(10)} ${r.detail} (${r.configPath})`);
+		lines.push(`  ${tag} ${r.harness.padEnd(15)} ${r.status.padEnd(10)} ${r.detail} (${r.configPath})`);
 	}
 	lines.push("");
 	lines.push(`Local bus data in ${STATE_DIR} was left untouched.`);
@@ -1471,7 +1557,7 @@ export function formatDoctorReport(report: DoctorReport): string {
 	for (const h of report.harnesses) {
 		const tag = !h.healthy ? "[!!]" : h.configured ? "[ok]" : "[--]";
 		const state = !h.healthy ? "broken" : h.configured ? "configured" : h.detected ? "detected" : "not found";
-		lines.push(`    ${tag} ${h.harness.padEnd(12)} ${state.padEnd(11)} ${h.detail}`);
+		lines.push(`    ${tag} ${h.harness.padEnd(15)} ${state.padEnd(11)} ${h.detail}`);
 	}
 	if (!report.harnesses.some((h) => h.configured)) {
 		lines.push("");

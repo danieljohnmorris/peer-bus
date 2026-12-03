@@ -29,9 +29,9 @@ interface JsonRpcRequest {
 
 const SUPPORTED_VERSIONS = new Set(["2024-11-05", "2025-03-26", "2025-06-18"]);
 const DEFAULT_PROTOCOL_VERSION = "2024-11-05";
-const SERVER_INFO = { name: "peer-bus", version: "1.1.0" };
+const SERVER_INFO = { name: "peer-bus", version: "1.2.0" };
 const SERVER_INSTRUCTIONS =
-	"You are connected to peer-bus, a shared message bus and live roster for coding agent sessions (omp, Claude Code, Codex, Antigravity/agy, OpenCode, Hermes, T3 Code). " +
+	"You are connected to peer-bus, a shared message bus and live roster for coding agent sessions (Claude Code, Codex, Cursor, OpenCode, Antigravity/agy, VS Code, Claude Desktop, omp, Hermes, T3 Code). " +
 	"Use peer_sessions to see who is online and what they are working on, peer_label to advertise your current task, peer_send/peer_ask to coordinate or ask another agent, and peer_receive to check replies or unread messages. " +
 	"Never send secrets or credentials over the bus.";
 
