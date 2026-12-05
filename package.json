@@ -5,10 +5,14 @@
   "description": "Shared message bus and live roster for coding agents (Claude Code, Codex, Cursor, OpenCode, Antigravity, VS Code, Claude Desktop, omp) with SQLite, Markdown, and Postgres backends",
   "type": "module",
   "main": "src/index.ts",
-  "omp": { "extensions": ["./src/index.ts"] },
+  "omp": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
   "bin": {
-    "peer-bus": "./dist/bus.js",
-    "peer-bus-mcp": "./dist/mcp.js"
+    "peer-bus": "dist/bus.js",
+    "peer-bus-mcp": "dist/mcp.js"
   },
   "files": [
     "dist",
@@ -26,7 +30,7 @@
   "homepage": "https://github.com/danieljohnmorris/peer-bus#readme",
   "repository": {
     "type": "git",
-    "url": "https://github.com/danieljohnmorris/peer-bus.git"
+    "url": "git+https://github.com/danieljohnmorris/peer-bus.git"
   },
   "keywords": [
     "mcp",
