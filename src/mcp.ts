@@ -16,6 +16,12 @@
  */
 import { randomBytes } from "node:crypto";
 import { basename } from "node:path";
+import {
+	agySessionIdentity,
+	resolveActiveAgySession,
+	resolveLocalAgySessionById,
+	updateAgySessionLabel,
+} from "./agy.ts";
 import { formatMessage, formatRoster } from "./format.ts";
 import { lineSplitter } from "./protocol.ts";
 import { createStore, localHost, type Identity, type Kind } from "./store/index.ts";
@@ -29,7 +35,7 @@ interface JsonRpcRequest {
 
 const SUPPORTED_VERSIONS = new Set(["2024-11-05", "2025-03-26", "2025-06-18"]);
 const DEFAULT_PROTOCOL_VERSION = "2024-11-05";
-const SERVER_INFO = { name: "peer-bus", version: "1.2.0" };
+const SERVER_INFO = { name: "peer-bus", version: "1.3.0" };
 const SERVER_INSTRUCTIONS =
 	"You are connected to peer-bus, a shared message bus and live roster for coding agent sessions (Claude Code, Codex, Cursor, OpenCode, Antigravity/agy, VS Code, Claude Desktop, omp, Hermes, T3 Code). " +
 	"Use peer_sessions to see who is online and what they are working on, peer_label to advertise your current task, peer_send/peer_ask to coordinate or ask another agent, and peer_receive to check replies or unread messages. " +
@@ -107,6 +113,8 @@ const TOOLS = [
 	},
 ];
 
+const MCP_BOOLEAN_FLAGS = new Set(["hook-managed"]);
+
 function parseFlags(argv: string[]): Record<string, string> {
 	const flags: Record<string, string> = {};
 	for (let i = 0; i < argv.length; i++) {
@@ -114,7 +122,9 @@ function parseFlags(argv: string[]): Record<string, string> {
 		if (!token.startsWith("--")) continue;
 		const [name, inline] = token.slice(2).split("=", 2) as [string, string | undefined];
 		if (inline !== undefined) flags[name] = inline;
+		else if (MCP_BOOLEAN_FLAGS.has(name)) flags[name] = "1";
 		else if (argv[i + 1] !== undefined && !argv[i + 1]!.startsWith("--")) flags[name] = argv[++i]!;
+		else flags[name] = "1";
 	}
 	return flags;
 }
@@ -151,38 +161,46 @@ export function runMcpServer(argv: string[]): Promise<number> {
 	const cwd = flags.cwd || process.env.PEER_BUS_CWD || process.env.OMP_PEER_BUS_CWD || process.cwd();
 	const agent = flags.agent || process.env.PEER_BUS_AGENT || process.env.OMP_PEER_BUS_AGENT || "mcp";
 	const model = flags.model || process.env.PEER_BUS_MODEL || process.env.OMP_PEER_BUS_MODEL || null;
+	const hookManaged = flags["hook-managed"] === "1" || process.env.PEER_BUS_HOOK_MANAGED === "1";
+	const envAgyConvId = agent === "agy" ? process.env.ANTIGRAVITY_CONVERSATION_ID?.trim() : undefined;
 	const tag = randomBytes(2).toString("hex");
-	const sessionId =
-		(process.env.PEER_BUS_SESSION_ID ?? process.env.OMP_PEER_BUS_SESSION_ID)?.trim() ||
-		`${agent}:${host}:${process.pid}:${tag}`;
-	const sessionName = flags.name?.trim() || `${basename(cwd) || agent}@${host}#${tag}`;
-
-	const me: Identity = {
-		id: sessionId,
-		name: sessionName,
-		host,
-		agent,
-		cwd,
-		model,
-		pid: process.pid,
-	};
+	const defaultIdentity: Identity = envAgyConvId
+		? agySessionIdentity(envAgyConvId, cwd, model, host)
+		: {
+				id:
+					(process.env.PEER_BUS_SESSION_ID ?? process.env.OMP_PEER_BUS_SESSION_ID)?.trim() ||
+					`${agent}:${host}:${process.pid}:${tag}`,
+				name: flags.name?.trim() || `${basename(cwd) || agent}@${host}#${tag}`,
+				host,
+				agent,
+				cwd,
+				model,
+				pid: process.pid,
+			};
 
 	let currentLabel: string | null = null;
+	let migrated = false;
 	let registerPromise: Promise<void> | null = null;
 	let registered = false;
 	let beatTimer: ReturnType<typeof setInterval> | null = null;
 	let closing: Promise<void> | null = null;
 
+	async function ensureMigrated(): Promise<void> {
+		if (migrated) return;
+		await store.migrate();
+		migrated = true;
+	}
+
 	function ensureRegistered(): Promise<void> {
 		if (registered) return Promise.resolve();
 		if (registerPromise) return registerPromise;
 		registerPromise = (async () => {
-			await store.migrate();
-			await store.heartbeat(me, { status: "idle", label: currentLabel });
-			await store.initCursor("mcp", me.id);
+			await ensureMigrated();
+			await store.heartbeat(defaultIdentity, { status: "idle", label: currentLabel });
+			await store.initCursor("mcp", defaultIdentity.id);
 			registered = true;
 			beatTimer = setInterval(() => {
-				void store.heartbeat(me, { label: currentLabel }).catch(() => {});
+				void store.heartbeat(defaultIdentity, { label: currentLabel }).catch(() => {});
 			}, 20_000);
 			beatTimer.unref?.();
 		})().catch((error) => {
@@ -190,6 +208,18 @@ export function runMcpServer(argv: string[]): Promise<number> {
 			throw error;
 		});
 		return registerPromise;
+	}
+
+	async function resolveCallerIdentity(): Promise<{ identity: Identity; reader: string }> {
+		if (hookManaged && agent === "agy") {
+			const bound = resolveActiveAgySession(cwd);
+			if (bound) {
+				await ensureMigrated();
+				return { identity: bound, reader: "agy" };
+			}
+		}
+		await ensureRegistered();
+		return { identity: defaultIdentity, reader: envAgyConvId ? "agy" : "mcp" };
 	}
 
 	function shutdown(): Promise<void> {
@@ -201,7 +231,7 @@ export function runMcpServer(argv: string[]): Promise<number> {
 			}
 			if (registered) {
 				try {
-					await store.setStatus(me.id, "offline");
+					await store.setStatus(defaultIdentity.id, "offline");
 				} catch {
 					// best effort
 				}
@@ -211,14 +241,13 @@ export function runMcpServer(argv: string[]): Promise<number> {
 		return closing;
 	}
 
-	const canAccessMessage = (row: { from_id: string; to_id: string | null }): boolean =>
-		row.from_id === me.id || row.to_id === me.id || row.to_id === null;
-
 	async function callTool(
 		name: string,
 		args: Record<string, unknown>,
 	): Promise<{ content: { type: "text"; text: string }[]; isError?: boolean }> {
-		await ensureRegistered();
+		const { identity: me, reader } = await resolveCallerIdentity();
+		const canAccessMessage = (row: { from_id: string; to_id: string | null }): boolean =>
+			row.from_id === me.id || row.to_id === me.id || row.to_id === null;
 		try {
 			switch (name) {
 				case "peer_sessions": {
@@ -229,17 +258,26 @@ export function runMcpServer(argv: string[]): Promise<number> {
 					return { content: [{ type: "text", text: formatRoster(visible, me.id) }] };
 				}
 				case "peer_send": {
+					let sender = me;
 					let to = String(args.to ?? "").trim();
 					const text = String(args.text ?? "");
 					let kind = (typeof args.kind === "string" ? args.kind : "note") as Kind;
 					const replyTo = typeof args.reply_to === "number" ? args.reply_to : null;
 					if (replyTo !== null) {
 						const original = await store.getMessage(replyTo);
-						if (!original || !canAccessMessage(original)) throw new Error(`no peer-bus message #${replyTo}`);
+						let allowed = Boolean(original && canAccessMessage(original));
+						if (!allowed && original && agent === "agy" && original.to_id) {
+							const localTarget = resolveLocalAgySessionById(original.to_id);
+							if (localTarget) {
+								sender = localTarget;
+								allowed = true;
+							}
+						}
+						if (!original || !allowed) throw new Error(`no peer-bus message #${replyTo}`);
 						to = original.from_id;
 						kind = "reply";
 					}
-					const res = await store.send(me, to, kind, text, { replyTo });
+					const res = await store.send(sender, to, kind, text, { replyTo });
 					const names = res.recipients.map((r) => r.name).join(", ") || "(broadcast)";
 					return { content: [{ type: "text", text: `#${res.id} ${kind} -> ${names}` }] };
 				}
@@ -254,7 +292,7 @@ export function runMcpServer(argv: string[]): Promise<number> {
 								: 60;
 					const waitSec = Math.min(300, Math.max(1, rawWait));
 					const res = await store.send(me, to, "ask", text);
-					const reply = await store.awaitReply("mcp", me.id, res.id, waitSec * 1000, 1000);
+					const reply = await store.awaitReply(reader, me.id, res.id, waitSec * 1000, 1000);
 					if (!reply) {
 						return {
 							content: [{ type: "text", text: `no reply within ${waitSec}s (question #${res.id} is still open)` }],
@@ -265,14 +303,17 @@ export function runMcpServer(argv: string[]): Promise<number> {
 				case "peer_receive": {
 					if (typeof args.id === "number") {
 						const row = await store.getMessage(args.id);
-						if (!row || !canAccessMessage(row)) {
+						const localRecipient =
+							row && agent === "agy" && row.to_id ? resolveLocalAgySessionById(row.to_id) : null;
+						if (!row || (!canAccessMessage(row) && !localRecipient)) {
 							return { content: [{ type: "text", text: `no message #${args.id}` }], isError: true };
 						}
-						return { content: [{ type: "text", text: formatMessage(row, me.id) }] };
+						return { content: [{ type: "text", text: formatMessage(row, localRecipient?.id ?? me.id) }] };
 					}
 					const limit = typeof args.limit === "number" ? args.limit : 15;
 					if (args.unread_only) {
-						const rows = await store.poll("mcp", me.id, limit);
+						await store.initCursor(reader, me.id);
+						const rows = await store.poll(reader, me.id, limit);
 						const text = rows.length ? rows.map((r) => formatMessage(r, me.id)).join("\n\n") : "(no unread messages)";
 						return { content: [{ type: "text", text }] };
 					}
@@ -285,6 +326,7 @@ export function runMcpServer(argv: string[]): Promise<number> {
 				case "peer_label": {
 					currentLabel = String(args.label ?? "").trim() || null;
 					await store.heartbeat(me, { label: currentLabel });
+					updateAgySessionLabel(me.id, currentLabel);
 					return { content: [{ type: "text", text: `${me.name}: label = ${currentLabel ?? "(cleared)"}` }] };
 				}
 				default:
@@ -313,7 +355,7 @@ export function runMcpServer(argv: string[]): Promise<number> {
 
 		switch (req.method) {
 			case "initialize": {
-				await ensureRegistered();
+				if (!hookManaged) await ensureRegistered();
 				const requested = typeof req.params?.protocolVersion === "string" ? req.params.protocolVersion : "";
 				const protocolVersion = SUPPORTED_VERSIONS.has(requested) ? requested : DEFAULT_PROTOCOL_VERSION;
 				sendResult(req.id, {

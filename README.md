@@ -114,9 +114,15 @@ Add to `~/.config/opencode/opencode.json` (or a project `opencode.json`):
 }
 ```
 
-### Antigravity (`agy`)
+### Antigravity (`agy` — live push delivery + hooks)
 
-Add to `~/.gemini/config/mcp_config.json`:
+`peer-bus setup --only agy` configures four pieces automatically:
+1. `~/.gemini/config/mcp_config.json` — stdio MCP tools (`--agent agy --hook-managed`)
+2. `~/.gemini/config/hooks.json` — `SessionStart`, `PreInvocation`, and `Stop` hooks that bind each conversation's real `conversationId`, `model`, `working`/`idle` state, and task label, and wake idle conversations automatically via `agentapi send-message` when a peer messages them
+3. `~/.gemini/config/rules/peer-bus.md` — `always_on` rule so `agy` knows how to use `peer-bus` even with lazy-loaded MCP tools
+4. `~/.gemini/config/sidecars/peer-bus/sidecar.json` — optional Antigravity App sidecar manifest
+
+For MCP-only manual configuration, add to `~/.gemini/config/mcp_config.json`:
 
 ```json
 {

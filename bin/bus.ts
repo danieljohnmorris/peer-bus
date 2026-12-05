@@ -14,6 +14,7 @@
  *   peer-bus label <text> --as <me>     set what this session is working on
  *   peer-bus migrate | prune | stats
  */
+import { runAgyHook, runAgySidecar, runAgyWatch } from "../src/agy.ts";
 import { formatMessage, formatRoster } from "../src/format.ts";
 import { runMcpServer } from "../src/mcp.ts";
 import {
@@ -108,6 +109,8 @@ const USAGE = [
 	"                           remove peer-bus entries from harness configs (--purge also deletes postgres.env)",
 	"  doctor [--json]          check runtime, store, and configured harnesses",
 	"  mcp [--agent <harness>]  run the stdio MCP server",
+	"  hook agy                 handle Antigravity lifecycle hooks (SessionStart/PreInvocation/Stop)",
+	"  agy-watch | agy-sidecar  push incoming peer messages into Antigravity via agentapi",
 	"",
 	"  roster [--limit n] [--json]",
 	"  send <to|all|last> <text|-> [--kind note|ask|steer] [--reply-to n] [--as <session>]",
@@ -186,6 +189,25 @@ async function main(argv: string[]): Promise<number> {
 		if (args.flags.json) console.log(JSON.stringify(report, null, 2));
 		else console.log(formatDoctorReport(report));
 		return report.ok ? 0 : 1;
+	}
+	if (args.command === "hook") {
+		const target = (args.positional[0] ?? "").toLowerCase();
+		if (target === "agy" || target === "antigravity") {
+			return await runAgyHook(storeConfig);
+		}
+		throw new Error(`unknown hook target '${target}' (supported: agy)`);
+	}
+	if (args.command === "agy-watch") {
+		const conversationId = flagString(args, "conversation") ?? process.env.ANTIGRAVITY_CONVERSATION_ID ?? "";
+		return await runAgyWatch({
+			conversationId,
+			cwd: flagString(args, "cwd") ?? process.cwd(),
+			model: flagString(args, "model") ?? null,
+			storeConfig,
+		});
+	}
+	if (args.command === "agy-sidecar") {
+		return await runAgySidecar(storeConfig);
 	}
 
 	const bus = createStore(storeConfig);

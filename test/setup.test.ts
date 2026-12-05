@@ -182,7 +182,19 @@ describe("runSetup, runUninstall, and runDoctor", () => {
 			mcpServers: Record<string, { command: string; args: string[] }>;
 		};
 		expect(agyJson.mcpServers.keepme).toBeDefined();
-		expect(agyJson.mcpServers["peer-bus"]?.args).toEqual([join(packageRoot, "dist", "mcp.js"), "--agent", "agy"]);
+		expect(agyJson.mcpServers["peer-bus"]?.args).toEqual([
+			join(packageRoot, "dist", "mcp.js"),
+			"--agent",
+			"agy",
+			"--hook-managed",
+		]);
+		const agyHooks = JSON.parse(readFileSync(join(homeDir, ".gemini", "config", "hooks.json"), "utf8")) as Record<
+			string,
+			unknown
+		>;
+		expect(agyHooks["peer-bus"]).toBeDefined();
+		expect(existsSync(join(homeDir, ".gemini", "config", "rules", "peer-bus.md"))).toBe(true);
+		expect(existsSync(join(homeDir, ".gemini", "config", "sidecars", "peer-bus", "sidecar.json"))).toBe(true);
 
 		// Second run is a clean no-op
 		const second = runSetup({}, env);
@@ -359,7 +371,12 @@ describe("runSetup, runUninstall, and runDoctor", () => {
 			readFileSync(join(homeDir, ".gemini", "config", "mcp_config.json"), "utf8"),
 		) as { mcpServers: Record<string, { command: string; args: string[] }> };
 		expect(neonCfg.mcpServers["peer-bus"]?.command).toBe("/mock/bin/bun");
-		expect(neonCfg.mcpServers["peer-bus"]?.args).toEqual([join(packageRoot, "dist", "mcp.js"), "--agent", "agy"]);
+		expect(neonCfg.mcpServers["peer-bus"]?.args).toEqual([
+			join(packageRoot, "dist", "mcp.js"),
+			"--agent",
+			"agy",
+			"--hook-managed",
+		]);
 
 		// Explicit --backend sqlite overrides postgres.env and uses Node + passes --backend sqlite
 		runSetup({ only: ["agy"], backend: "sqlite" }, env);
@@ -371,6 +388,7 @@ describe("runSetup, runUninstall, and runDoctor", () => {
 			join(packageRoot, "dist", "mcp.js"),
 			"--agent",
 			"agy",
+			"--hook-managed",
 			"--backend",
 			"sqlite",
 		]);

@@ -1,7 +1,7 @@
 {
   "name": "peer-bus",
   "mcpName": "io.github.danieljohnmorris/peer-bus",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Shared message bus and live roster for coding agents (Claude Code, Codex, Cursor, OpenCode, Antigravity, VS Code, Claude Desktop, omp) with SQLite, Markdown, and Postgres backends",
   "type": "module",
   "main": "src/index.ts",

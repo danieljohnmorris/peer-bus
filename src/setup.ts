@@ -400,6 +400,7 @@ interface McpCommandSpec {
 	ephemeral: boolean;
 	command: string;
 	baseArgs: string[];
+	cliBaseArgs: string[];
 	wantsPostgres: boolean;
 	warnings: string[];
 }
@@ -413,7 +414,7 @@ function packageVersion(packageRoot: string): string {
 	} catch {
 		// fall back to default
 	}
-	return "1.2.0";
+	return "1.3.0";
 }
 
 function resolveMcpCommand(
@@ -463,6 +464,7 @@ function resolveMcpCommand(
 			ephemeral,
 			command: env.which("npx") ?? "npx",
 			baseArgs: ["-y", pkgSpec, "mcp"],
+			cliBaseArgs: ["-y", pkgSpec],
 			wantsPostgres,
 			warnings,
 		};
@@ -474,6 +476,7 @@ function resolveMcpCommand(
 			ephemeral,
 			command: env.which("bunx") ?? "bunx",
 			baseArgs: ["--bun", pkgSpec, "mcp"],
+			cliBaseArgs: ["--bun", pkgSpec],
 			wantsPostgres,
 			warnings,
 		};
@@ -483,6 +486,9 @@ function resolveMcpCommand(
 	const distMcp = join(env.packageRoot, "dist", "mcp.js");
 	const srcMcp = join(env.packageRoot, "bin", "mcp.ts");
 	const entrypoint = existsSync(distMcp) ? distMcp : srcMcp;
+	const distBus = join(env.packageRoot, "dist", "bus.js");
+	const srcBus = join(env.packageRoot, "bin", "bus.ts");
+	const cliEntrypoint = existsSync(distBus) ? distBus : srcBus;
 
 	let runtime = stableRuntimePath(env.execPath, env.isBun, env.which);
 	if (wantsPostgres && !env.isBun) {
@@ -499,6 +505,7 @@ function resolveMcpCommand(
 		ephemeral,
 		command: runtime,
 		baseArgs: [entrypoint],
+		cliBaseArgs: [cliEntrypoint],
 		wantsPostgres,
 		warnings,
 	};
@@ -548,7 +555,15 @@ function writeAtomic(
 
 function readJsonObject(filePath: string): { ok: true; data: Record<string, unknown>; existed: boolean } | { ok: false; error: string } {
 	if (!existsSync(filePath)) return { ok: true, data: {}, existed: false };
-	const raw = readFileSync(filePath, "utf8");
+	let raw: string;
+	try {
+		raw = readFileSync(filePath, "utf8");
+	} catch (error) {
+		return {
+			ok: false,
+			error: `could not read ${filePath} (${error instanceof Error ? error.message : String(error)})`,
+		};
+	}
 	if (!raw.trim()) return { ok: true, data: {}, existed: true };
 	try {
 		const parsed = JSON.parse(raw) as unknown;
@@ -1020,6 +1035,131 @@ function removeCodex(filePath: string, dryRun: boolean): HarnessResult {
 	};
 }
 
+// ── Antigravity (`agy`) hooks, rule, and sidecar helpers ─────────────────────
+
+const AGY_RULE_CONTENT = [
+	"---",
+	"trigger: always_on",
+	'description: "Coordinate with other coding agent sessions over peer-bus MCP tools."',
+	"---",
+	"",
+	"# peer-bus",
+	"",
+	"You are connected to **peer-bus**, a shared message bus and live roster for coding agents (Claude Code, Codex, Cursor, OpenCode, Antigravity, omp, etc.).",
+	"",
+	"- Incoming direct peer messages (`[peer-bus #id ...]`) are pushed automatically; reply using the `peer-bus` MCP tool `peer_send` with `reply_to: <id>` when asked a question or given a steer.",
+	"- Use `peer_sessions` to see live peer sessions and what they are working on, `peer_label` to advertise your current task, `peer_send` / `peer_ask` to message or ask a peer, and `peer_receive` to read full messages or recent traffic.",
+	"- Never send secrets, tokens, or credentials over `peer-bus`.",
+	"",
+].join("\n");
+
+function shellQuote(arg: string): string {
+	if (/^[A-Za-z0-9_./:@%+=,-]+$/.test(arg)) return arg;
+	return `'${arg.replace(/'/g, `'\\''`)}'`;
+}
+
+function agyHooksPath(homeDir: string): string {
+	return join(homeDir, ".gemini", "config", "hooks.json");
+}
+
+function agyRulePath(homeDir: string): string {
+	return join(homeDir, ".gemini", "config", "rules", "peer-bus.md");
+}
+
+function agySidecarPath(homeDir: string): string {
+	return join(homeDir, ".gemini", "config", "sidecars", "peer-bus", "sidecar.json");
+}
+
+function setupAgyExtras(
+	homeDir: string,
+	command: string,
+	cliBaseArgs: string[],
+	storeArgs: string[],
+	dryRun: boolean,
+): { ok: boolean; changed: boolean; error?: string } {
+	let changed = false;
+
+	// 1. Lifecycle hooks (`~/.gemini/config/hooks.json`)
+	const hooksPath = agyHooksPath(homeDir);
+	const loadedHooks = readJsonObject(hooksPath);
+	if (!loadedHooks.ok) return { ok: false, changed: false, error: loadedHooks.error };
+	const hookCmd = [command, ...cliBaseArgs, "hook", "agy", ...storeArgs].map(shellQuote).join(" ");
+	const hookHandler = [{ type: "command", command: hookCmd, timeout: 10 }];
+	const desiredHook = {
+		SessionStart: hookHandler,
+		PreInvocation: hookHandler,
+		Stop: hookHandler,
+	};
+	if (!deepEqual(loadedHooks.data["peer-bus"], desiredHook)) {
+		changed = true;
+		if (!dryRun) {
+			const nextHooks = { ...loadedHooks.data, "peer-bus": desiredHook };
+			writeAtomic(hooksPath, `${JSON.stringify(nextHooks, null, 2)}\n`);
+		}
+	}
+
+	// 2. Always-on global rule (`~/.gemini/config/rules/peer-bus.md`)
+	const rulePath = agyRulePath(homeDir);
+	const existingRule = existsSync(rulePath) ? readFileSync(rulePath, "utf8") : null;
+	if (existingRule !== AGY_RULE_CONTENT) {
+		changed = true;
+		if (!dryRun) {
+			writeAtomic(rulePath, AGY_RULE_CONTENT);
+		}
+	}
+
+	// 3. Antigravity App sidecar manifest (`~/.gemini/config/sidecars/peer-bus/sidecar.json`)
+	const sidecarPath = agySidecarPath(homeDir);
+	const desiredSidecar = {
+		display_name: "peer-bus",
+		description: "Push incoming peer-bus messages directly into idle Antigravity conversations via agentapi.",
+		command,
+		args: [...cliBaseArgs, "agy-sidecar", ...storeArgs],
+		restart_policy: "on-failure",
+	};
+	const loadedSidecar = readJsonObject(sidecarPath);
+	if (!loadedSidecar.ok || !loadedSidecar.existed || !deepEqual(loadedSidecar.data, desiredSidecar)) {
+		changed = true;
+		if (!dryRun) {
+			writeAtomic(sidecarPath, `${JSON.stringify(desiredSidecar, null, 2)}\n`);
+		}
+	}
+
+	return { ok: true, changed };
+}
+
+function removeAgyExtras(homeDir: string, dryRun: boolean): { ok: boolean; removedAny: boolean; error?: string } {
+	let removedAny = false;
+
+	const hooksPath = agyHooksPath(homeDir);
+	if (existsSync(hooksPath)) {
+		const loaded = readJsonObject(hooksPath);
+		if (!loaded.ok) return { ok: false, removedAny: false, error: loaded.error };
+		if ("peer-bus" in loaded.data) {
+			removedAny = true;
+			if (!dryRun) {
+				const next = { ...loaded.data };
+				delete next["peer-bus"];
+				writeAtomic(hooksPath, `${JSON.stringify(next, null, 2)}\n`);
+			}
+		}
+	}
+
+	const rulePath = agyRulePath(homeDir);
+	if (existsSync(rulePath)) {
+		removedAny = true;
+		if (!dryRun) rmSync(rulePath, { force: true });
+	}
+
+	const sidecarPath = agySidecarPath(homeDir);
+	if (existsSync(sidecarPath)) {
+		removedAny = true;
+		if (!dryRun) rmSync(sidecarPath, { force: true });
+	}
+
+	return { ok: true, removedAny };
+}
+
 // ── omp symlink helpers ──────────────────────────────────────────────────────
 
 function inspectPath(filePath: string): { exists: boolean; isSymlink: boolean; target?: string } {
@@ -1221,7 +1361,6 @@ export function runSetup(options: SetupOptions = {}, envInput?: SetupEnv): Setup
 				break;
 			case "cursor":
 			case "claude-desktop":
-			case "agy":
 				res = upsertJsonMcp(
 					harness,
 					configPath,
@@ -1231,6 +1370,40 @@ export function runSetup(options: SetupOptions = {}, envInput?: SetupEnv): Setup
 					storeSel.hasExplicit,
 				);
 				break;
+			case "agy": {
+				let resolvedCmd = spec.command;
+				const agyMcpArgs = [...spec.baseArgs, "--agent", harness, "--hook-managed", ...storeSel.mcpArgs, ...envArgs];
+				res = upsertJsonMcp(
+					harness,
+					configPath,
+					"mcpServers",
+					(prev) => {
+						resolvedCmd = commandForEntry(prev, preservedScopedPg);
+						return { command: resolvedCmd, args: agyMcpArgs };
+					},
+					dryRun,
+					storeSel.hasExplicit,
+				);
+				if (res.status !== "error") {
+					const extras = setupAgyExtras(
+						env.homeDir,
+						resolvedCmd,
+						spec.cliBaseArgs,
+						[...storeSel.mcpArgs, ...envArgs],
+						dryRun,
+					);
+					if (!extras.ok) {
+						res = { harness, configPath: agyHooksPath(env.homeDir), status: "error", detail: extras.error! };
+					} else {
+						if (res.status === "unchanged" && extras.changed) {
+							res = { ...res, status: "updated", detail: dryRun ? "would update agy hooks/rule/sidecar" : "updated agy hooks, rule & sidecar" };
+						} else if (res.status === "configured" || res.status === "updated") {
+							res = { ...res, detail: `${res.detail} + hooks, rule & sidecar` };
+						}
+					}
+				}
+				break;
+			}
 			case "vscode":
 				res = upsertJsonMcp(
 					harness,
@@ -1308,9 +1481,27 @@ export function runUninstall(
 			case "claude-code":
 			case "cursor":
 			case "claude-desktop":
-			case "agy":
 				res = removeJsonMcp(harness, configPath, "mcpServers", dryRun);
 				break;
+			case "agy": {
+				res = removeJsonMcp(harness, configPath, "mcpServers", dryRun);
+				if (res.status !== "error") {
+					const extras = removeAgyExtras(env.homeDir, dryRun);
+					if (!extras.ok) {
+						res = { harness, configPath: agyHooksPath(env.homeDir), status: "error", detail: extras.error! };
+					} else if (extras.removedAny && res.status === "skipped") {
+						res = {
+							harness,
+							configPath,
+							status: "removed",
+							detail: dryRun ? "would remove agy hooks/rule/sidecar" : "removed agy hooks, rule & sidecar",
+						};
+					} else if (extras.removedAny && res.status === "removed") {
+						res = { ...res, detail: `${res.detail} + hooks, rule & sidecar` };
+					}
+				}
+				break;
+			}
 			case "vscode":
 				res = removeJsonMcp(harness, configPath, "servers", dryRun);
 				break;
@@ -1392,7 +1583,20 @@ function inspectHarnessHealth(
 		if (!existsSync(configPath)) {
 			return { harness, configPath, detected, configured: false, healthy: true, detail: detected ? "not configured" : "not detected" };
 		}
-		const parsed = parseCodexPeerBus(readFileSync(configPath, "utf8"));
+		let codexRaw: string;
+		try {
+			codexRaw = readFileSync(configPath, "utf8");
+		} catch (error) {
+			return {
+				harness,
+				configPath,
+				detected: true,
+				configured: false,
+				healthy: false,
+				detail: `could not read ${configPath} (${error instanceof Error ? error.message : String(error)})`,
+			};
+		}
+		const parsed = parseCodexPeerBus(codexRaw);
 		if (!parsed) {
 			return { harness, configPath, detected: true, configured: false, healthy: true, detail: "not configured" };
 		}
@@ -1424,6 +1628,14 @@ function inspectHarnessHealth(
 	const command = typeof entry.command === "string" ? entry.command : undefined;
 	const args = Array.isArray(entry.args) ? (entry.args as string[]) : undefined;
 	const check = checkCommandHealth(command, args, which);
+	if (harness === "agy" && check.healthy) {
+		const loadedHooks = readJsonObject(agyHooksPath(homeDir));
+		const hasHooks = loadedHooks.ok && Boolean(loadedHooks.data["peer-bus"]);
+		const hasRule = existsSync(agyRulePath(homeDir));
+		const extras = [hasHooks ? "hooks" : null, hasRule ? "rule" : null].filter(Boolean);
+		const suffix = extras.length > 0 ? ` (+ ${extras.join(", ")})` : " (no push hooks — re-run peer-bus setup)";
+		return { harness, configPath, detected: true, configured: true, healthy: true, detail: `${check.detail}${suffix}` };
+	}
 	return { harness, configPath, detected: true, configured: true, ...check };
 }
 
