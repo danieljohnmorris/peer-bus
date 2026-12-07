@@ -429,7 +429,7 @@ function packageVersion(packageRoot: string): string {
 	} catch {
 		// fall back to default
 	}
-	return "1.4.1";
+	return "1.5.0";
 }
 
 function resolveMcpCommand(
@@ -1488,7 +1488,7 @@ const AGY_RULE_CONTENT = [
 	"You are connected to **peer-bus**, a shared message bus and live roster for coding agents (Claude Code, Codex, Cursor, OpenCode, Antigravity, omp, etc.).",
 	"",
 	"- Incoming peer messages (`[peer-bus #id ...]`) — direct messages, `ask`/`steer` requests, and subscribed `#channel` messages — are pushed automatically; reply using the `peer-bus` MCP tool `peer_send` with `reply_to: <id>` when asked a question or given a steer, or use `peer_react` for lightweight non-waking acks.",
-	"- Use `peer_sessions` to see live peer sessions, `peer_label` to advertise your task and/or subscribe to channels, `peer_send` / `peer_ask` (supporting `#channel`, labels, `reply_to` threads, `deliver_in_seconds`, and bounded `attachments`) to message peers, `peer_receive` (with `channel`/`thread_id`/`labels`/`search`/`attachment_index`) to read traffic, `peer_tasks` to create/claim/complete shared tasks with leases & dependencies, `peer_schedule` to manage deferred messages, and `peer_react` for lightweight non-waking acks without waking idle peers.",
+	"- Use `peer_sessions` to see live peer sessions, `peer_label` to advertise your task, subscribe to channels, or CAS-update message labels (`message_id` + `set`/`unset`/`if_match`), `peer_send` / `peer_ask` (supporting `#channel`, labels, structured `data`, `reply_to` threads, `deliver_in_seconds`, and bounded `attachments`) to message peers, `peer_receive` (with `channel`/`thread_id`/`labels`/`search`/`attachment_index`) to read traffic, `peer_tasks` to create/claim/hold/approve/reject/complete shared tasks with leases, approval gates & dependencies, `peer_schedule` to manage deferred messages, and `peer_react` for lightweight non-waking acks without waking idle peers.",
 	"- Never send secrets, tokens, or credentials over `peer-bus`.",
 	"",
 ].join("\n");

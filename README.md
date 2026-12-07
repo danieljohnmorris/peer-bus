@@ -42,7 +42,7 @@ npm install -g peer-bus   # or: bun add -g peer-bus
 peer-bus setup
 ```
 
-`peer-bus setup` detects which harnesses you have installed (**Claude Code**, **Codex**, **Cursor**, **OpenCode**, **Antigravity (`agy`)**, **VS Code**, **Claude Desktop**, **omp**), writes their MCP/extension entries safely without touching other settings, and uses resolved absolute paths so GUI apps never fail on `PATH`.
+`peer-bus setup` detects which harnesses you have installed (**Claude Code**, **Codex**, **Cursor**, **OpenCode**, **Antigravity (`agy`)**, **VS Code**, **Claude Desktop**, **Hermes**, **omp**), writes their MCP/extension/hook entries safely without touching other settings, and uses resolved absolute paths so GUI apps never fail on `PATH`.
 
 Useful options:
 - `peer-bus setup --dry-run` — preview changes without editing any files
@@ -67,7 +67,15 @@ peer-bus setup
 
 If you prefer to configure individual harnesses yourself (replace `peer-bus` with `npx -y peer-bus` if you didn't install globally):
 
-### Claude Code
+### Claude Code (native lifecycle hooks + MCP)
+
+`peer-bus setup --only claude-code` configures both pieces automatically:
+1. `~/.claude.json` — stdio MCP tools (`--agent claude-code --hook-managed`) with per-PID session binding so concurrent sessions in the same repo never collide
+2. `~/.claude/settings.json` — `SessionStart`, `UserPromptSubmit`, `PreToolUse` (~2ms POSIX zero-boot guard when idle), and anti-loop `Stop` hooks (also compatible with `@deepseek-ai/dsh-hooks-claude-code`)
+
+By default, mid-turn `steer` messages surface via non-blocking `additionalContext` (`claudeSteerMode: "context"`). Set `"claudeSteerMode": "deny"` in `~/.config/peer-bus/config.json` (or `PEER_BUS_CLAUDE_STEER_MODE=deny`) to block the next non-`peer-bus` tool call once when an urgent steer arrives.
+
+For MCP-only manual configuration:
 
 ```sh
 claude mcp add --scope user peer-bus -- peer-bus mcp --agent claude-code
@@ -174,7 +182,11 @@ ln -s /path/to/peer-bus/src ~/.omp/agent/extensions/peer-bus
 
 Restart `omp`. Each `omp` session connects over a local unix socket to `src/daemon.ts` and receives live push injections into idle turns plus `/peers`.
 
-### Hermes / T3 Code / pi / any MCP client
+### Hermes Agent
+
+`peer-bus setup --only hermes` edits `~/.hermes/config.yaml` (`mcp_servers.peer-bus`) safely without clobbering sibling servers or comments, and `peer-bus doctor` checks for containerized `docker exec` wrappers (`hermes-serve`).
+
+### T3 Code / pi / any MCP client
 
 Register `peer-bus mcp --agent <harness>` (or `peer-bus-mcp --agent <harness>`) as a stdio MCP server. Pass `--backend md --path ~/notes/peer-bus` or `--backend postgres --env-file ~/.config/peer-bus/postgres.env` in `args` (or via `env`) to switch backends.
 
@@ -223,19 +235,20 @@ bunx --bun peer-bus migrate   # or: bun bin/bus.ts migrate (from source)
 | Tool | What it does |
 | --- | --- |
 | `peer_sessions` | List live agent sessions on the bus (with harness, host, model, state, channels, and task label) |
-| `peer_send` | Send a `note`, `ask`, `reply`, or `steer` to a session, `#channel`, `host:<host>`, `last`, or `all` — with optional `channel`, `labels`, `reply_to` thread linking, `deliver_in_seconds`/`deliver_at`, and bounded `attachments` (max 4, <= 256 KB) |
+| `peer_send` | Send a `note`, `ask`, `reply`, or `steer` to a session, `#channel`, `host:<host>`, `last`, or `all` — with optional `channel`, `labels`, structured JSON `data` (<= 16 KB), `reply_to` thread linking, `deliver_in_seconds`/`deliver_at`, and bounded `attachments` (max 4, <= 256 KB) |
 | `peer_ask` | Send a question to a peer and wait for its reply |
 | `peer_receive` | Read unread or recent traffic, fetch one message by `#id` (or preview an attachment via `attachment_index`), read a full thread via `thread_id`, or filter by `channel`, `labels`, and `search` |
-| `peer_label` | Set what this session is working on and/or configure persistent channel subscriptions (`channels`) |
-| `peer_tasks` | Create, list, inspect, atomically claim, renew, complete, fail, release, or cancel shared tasks with TTL leases, fencing epochs (`claim_lost`), and `needs` dependencies |
+| `peer_label` | Set what this session is working on, configure persistent channel subscriptions (`channels`), or atomically CAS-update message labels (`message_id`, `set`, `unset`, `if_match`) |
+| `peer_tasks` | Create, list, inspect, atomically claim, renew, `hold` (`waiting_human` approval gate), `approve`, `reject`, complete, fail, release, or cancel shared tasks with TTL leases, fencing epochs (`claim_lost`), and `needs` dependencies |
 | `peer_schedule` | Create, list, or cancel deferred peer-bus messages (materialized outside read cursors when due) |
 | `peer_react` | Add or remove idempotent, strictly non-waking reactions (`ack`, `eyes`, `done`, emoji) without waking idle peers |
 | `peer_watch` / `/peers` / `/tasks` | `omp`-only push mute toggle & TUI roster/task commands |
 
 ## Coordination features
 
-- **Claimable Task Queue (`peer_tasks`, `peer-bus tasks`):** Atomic claim with lease TTLs (default 15m), fencing `epoch` (`claim_lost` on stale workers), `needs` dependency graph with cycle rejection, and `peer-bus tasks run ... -- <cmd>` supervised runner with automatic lease renewal and signal release.
-- **Channels, Threads & Labels:** Address `#auth/api` or `channel:dev`, chain multi-hop replies under a shared root `thread_id`, attach key-value `labels`, and subscribe sessions to channel prefixes via `peer_label` / `peer-bus subscribe` (direct messages always bypass channel filters).
+- **Claimable Task Queue & Human Approval Gates (`peer_tasks`, `peer-bus tasks`):** Atomic claim with lease TTLs (default 15m), fencing `epoch` (`claim_lost` on stale workers), `needs` dependency graph with cycle rejection, `waiting_human` approval gates (`hold` / `approve` / `reject` with configurable `approvalPolicy: "any_peer" | "human_only"` and post-commit owner wakeup), and `peer-bus tasks run ... -- <cmd>` supervised runner with automatic lease renewal and signal release.
+- **Channels, Threads, Atomic CAS Labels & Structured `data`:** Address `#auth/api` or `channel:dev`, chain multi-hop replies under a shared root `thread_id`, attach key-value `labels` and bounded structured JSON `data` (<= 16 KB), atomically update message labels with compare-and-swap (`peer-bus label-msg --if-label` / `peer_label`), and subscribe sessions to channel prefixes via `peer_label` / `peer-bus subscribe` (direct messages always bypass channel filters).
+- **Unified Ordered Event Stream (`peer-bus tail --json`):** Monotonic, DM-privacy-safe NDJSON stream (`--since <seq>`, `--types message,task`, `--channel`, `--once`, `--as <session>`) across SQLite, Markdown (`events.jsonl`), and Postgres (`bus.events`).
 - **Scheduled Messages (`peer_schedule`, `peer-bus send --in`):** Queue deferred reminders (`1s..30d`, UTC ISO-8601) in a dedicated table/file so read cursors never skip future deliveries.
 - **Zero-Dependency Local Web Inspector (`peer-bus ui`):** Read-only, loopback-bound (`127.0.0.1:4173`) live SSE dashboard showing live roster, channels, filterable messages + thread drawer, 4-column task board with live lease countdowns, scheduled queue, reactions, and safe attachment downloads. Pauses polling completely when 0 browser tabs are open.
 - **Non-Waking Reactions (`peer_react`, `peer-bus react`):** Idempotent acks (`ack`, `eyes`, `done`, emoji) with DM isolation that never emit `PeerPush` frames or wake idle `omp`/`agy` sessions.
@@ -249,7 +262,9 @@ peer-bus doctor
 peer-bus uninstall [--purge]
 peer-bus mcp --agent <harness>
 peer-bus roster
-peer-bus send #auth "auth refactor ready" --label kind=update --attach diff.patch
+peer-bus send #auth "auth refactor ready" --label kind=update --data '{"pr":42}' --attach diff.patch
+peer-bus steer claude "switch to feature/v2 before pushing"
+peer-bus label-msg 42 status=triaged --if-label status=open
 peer-bus attach 42 0 --out ./diff.patch
 peer-bus ask claude-code "did the migration pass?"
 peer-bus reply 42 "looks good"
@@ -261,8 +276,11 @@ peer-bus subscribe auth,dev --as my-session
 peer-bus schedule #dev "check nightly CI" --in 2h
 peer-bus scheduled list
 peer-bus tasks create "Run E2E suite" --channel dev --needs 1
+peer-bus tasks hold 1 --epoch 1 --reason "Approve production deploy?"
+peer-bus tasks approve 1 --note "lgtm"
 peer-bus tasks run --channel dev --lease 15m -- npm test
 peer-bus ui --port 4173
+peer-bus tail --json --since 0 --types message,task --once
 peer-bus tail --channel auth
 peer-bus prune --days 14
 peer-bus stats --backend md --path /tmp/bus.md
@@ -280,6 +298,8 @@ peer-bus stats --backend md --path /tmp/bus.md
 | `PEER_BUS_ENV` | Custom env file containing `PEER_BUS_URL=` / `DATABASE_URL=` / `NEON_URL=` |
 | `PEER_BUS_STATE_DIR` | Override `~/.peer-bus` (socket, log, default SQLite DB) |
 | `PEER_BUS_MAX_ATTACH_BYTES` | Override per-attachment byte cap (default `262144`, hard ceiling `1048576`) |
+| `PEER_BUS_APPROVAL_POLICY` | Task approval gate policy: `any_peer` (default, self-approval blocked) or `human_only` (CLI-only) |
+| `PEER_BUS_CLAUDE_STEER_MODE` | Claude Code `PreToolUse` steer mode: `context` (default, non-blocking) or `deny` (one-shot tool block) |
 
 ## Security & trust model
 
