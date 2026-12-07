@@ -303,6 +303,7 @@ describe("Bounded Message Attachments: Storage Parity, Blob GC, Daemon & CLI (FR
 						return true;
 					},
 					end() {},
+					destroy() {},
 				};
 				return { sock, frames };
 			};

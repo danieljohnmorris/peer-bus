@@ -248,8 +248,36 @@ function localHost(): string {
 	}
 }
 
-export default function peerBus(pi: ExtensionAPI): void {
-	if (disabled) {
+export interface PeerBusSocketLike {
+	destroyed?: boolean;
+	write(chunk: string): unknown;
+	end(): unknown;
+	destroy(): unknown;
+	on(event: string, listener: (...args: any[]) => void): unknown;
+	once(event: string, listener: (...args: any[]) => void): unknown;
+	removeListener(event: string, listener: (...args: any[]) => void): unknown;
+}
+
+export interface PeerBusExtensionOptions {
+	socketPath?: string;
+	coalesceMs?: number;
+	beatMs?: number;
+	quiet?: boolean;
+	disabled?: boolean;
+	autoSpawnDaemon?: boolean;
+	connectSocket?: () => Promise<PeerBusSocketLike>;
+}
+
+export default function peerBus(pi: ExtensionAPI, options: PeerBusExtensionOptions = {}): void {
+	const isDisabled = options.disabled ?? disabled;
+	const isQuiet = options.quiet ?? quiet;
+	const socketPath = options.socketPath ?? process.env.PEER_BUS_SOCKET?.trim() ?? SOCKET_PATH;
+	const coalesceMs = options.coalesceMs ?? COALESCE_MS;
+	const beatMs = options.beatMs ?? BEAT_MS;
+	const autoSpawnDaemon = options.autoSpawnDaemon ?? true;
+	const connectSocket = options.connectSocket;
+
+	if (isDisabled) {
 		pi.logger.info("peer-bus: disabled by OMP_PEER_BUS");
 		return;
 	}
@@ -259,7 +287,7 @@ export default function peerBus(pi: ExtensionAPI): void {
 	let subscribedChannels: string[] | null = null;
 	let activity: string | null = null;
 	let busy = false;
-	let socket: Socket | null = null;
+	let socket: PeerBusSocketLike | null = null;
 	let connecting: Promise<void> | null = null;
 	let hello: { resolve: (ok: boolean) => void } | null = null;
 	let sequence = 0;
@@ -326,7 +354,7 @@ export default function peerBus(pi: ExtensionAPI): void {
 	 * and answer requests that are still in flight on the new connection — all
 	 * from a socket nobody is talking to any more.
 	 */
-	const retire = (dead: Socket): void => {
+	const retire = (dead: PeerBusSocketLike): void => {
 		if (socket !== dead) return;
 		socket = null;
 		// Nothing written here can be answered once the daemon connection is
@@ -382,9 +410,10 @@ export default function peerBus(pi: ExtensionAPI): void {
 		handlePush(message);
 	};
 
-	const open = (): Promise<Socket> => {
-		const { promise, resolve, reject } = Promise.withResolvers<Socket>();
-		const candidate = connect(SOCKET_PATH);
+	const open = (): Promise<PeerBusSocketLike> => {
+		if (connectSocket) return connectSocket();
+		const { promise, resolve, reject } = Promise.withResolvers<PeerBusSocketLike>();
+		const candidate = connect(socketPath);
 		candidate.once("connect", () => {
 			candidate.removeListener("error", reject);
 			resolve(candidate);
@@ -403,10 +432,11 @@ export default function peerBus(pi: ExtensionAPI): void {
 		const ctx = lastCtx;
 		if (!ctx) throw new Error("peer-bus: no live session context to connect with");
 		connecting = (async () => {
-			let live: Socket;
+			let live: PeerBusSocketLike;
 			try {
 				live = await open();
-			} catch {
+			} catch (err) {
+				if (!autoSpawnDaemon) throw err;
 				startDaemon();
 				live = await waitForDaemon();
 			}
@@ -438,7 +468,7 @@ export default function peerBus(pi: ExtensionAPI): void {
 		}
 	};
 
-	const waitForDaemon = async (): Promise<Socket> => {
+	const waitForDaemon = async (): Promise<PeerBusSocketLike> => {
 		let lastError: unknown;
 		// A cold start on a busy machine (bun boot, Neon handshake, schema check)
 		// takes seconds; the socket appears long before the wait gives up.
@@ -486,7 +516,7 @@ export default function peerBus(pi: ExtensionAPI): void {
 		warned = false;
 		// A quiet session stays on the roster and receives nothing: the daemon
 		// holds its rows in the log until it listens again.
-		if (quiet) await request({ t: "watch", n: 0, enabled: false }, 5000).catch(() => undefined);
+		if (isQuiet) await request({ t: "watch", n: 0, enabled: false }, 5000).catch(() => undefined);
 	};
 
 	const request = async (message: RequestMessage, timeoutMs = REQUEST_MS): Promise<DaemonReply> => {
@@ -527,6 +557,8 @@ export default function peerBus(pi: ExtensionAPI): void {
 		}
 		const rows = pending.splice(0, pending.length);
 		try {
+			const hasSteer = rows.some((row) => row.kind === "steer");
+			const hasAsk = rows.some((row) => row.kind === "ask");
 			const requests = rows.filter((row) => row.kind === "ask" || row.kind === "steer");
 			// The daemon already decided what the wire carries: a `note` as an
 			// excerpt, an `ask`/`steer` whole. Nothing is re-clipped here — a
@@ -541,6 +573,15 @@ export default function peerBus(pi: ExtensionAPI): void {
 						truncated ? " Full body: peer_receive({ id: N })." : ""
 					} Answer: peer_send({ to: "<asker>", reply_to: N, text: "..." }).`
 				: "Full bodies stay on the bus — peer_receive({ id: N }) reads one. Nothing here needs an answer.";
+			const deliveryOptions = hasSteer
+				? busy
+					? ({ triggerTurn: true, deliverAs: "steer" } as const)
+					: ({ triggerTurn: true } as const)
+				: hasAsk
+					? busy
+						? ({ triggerTurn: true, deliverAs: "followUp" } as const)
+						: ({ triggerTurn: true } as const)
+					: ({ deliverAs: "nextTurn" } as const);
 			pi.sendMessage(
 				{
 					customType: "peer-bus",
@@ -548,7 +589,7 @@ export default function peerBus(pi: ExtensionAPI): void {
 					display: true,
 					attribution: "agent",
 				},
-				requests.length ? { triggerTurn: true } : { deliverAs: "nextTurn" },
+				deliveryOptions,
 			);
 			debug(`injected ${rows.length}: ${rows.map((row) => `#${row.id}`).join(",")}`);
 		} catch (error) {
@@ -566,7 +607,7 @@ export default function peerBus(pi: ExtensionAPI): void {
 	 */
 	const scheduleFlush = () => {
 		if (flushTimer !== null) return;
-		flushTimer = setTimeout(() => flush(), COALESCE_MS);
+		flushTimer = setTimeout(() => flush(), coalesceMs);
 	};
 
 	// ── tools ────────────────────────────────────────────────────────────────
@@ -1030,7 +1071,7 @@ export default function peerBus(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand("peers", {
-		description: "List peer sessions, or act on the bus: /peers label <text> | /peers send <to> <text> | /peers mute | /peers listen",
+		description: "List peer sessions, or act on the bus: /peers label <text> | /peers send|ask|steer <to> <text> | /peers mute | /peers listen",
 		handler: async (args: string, ctx: ExtensionContext) => {
 			const [verb, ...rest] = args.trim().split(/\s+/).filter(Boolean);
 			const tail = rest.join(" ");
@@ -1052,18 +1093,20 @@ export default function peerBus(pi: ExtensionAPI): void {
 						ctx.ui.notify("peer-bus: inbound messages resumed", "info");
 						return;
 					case "send":
-					case "ask": {
+					case "ask":
+					case "steer": {
 						const [to, ...body] = rest;
 						if (!to || body.length === 0) {
 							ctx.ui.notify(`usage: /peers ${verb} <session> <text>`, "warning");
 							return;
 						}
+						const kind: SendRequest["kind"] = verb === "ask" ? "ask" : verb === "steer" ? "steer" : "note";
 						const result = expect(
 							await request({
 								t: "send",
 								n: 0,
 								to,
-								kind: verb === "ask" ? "ask" : "note",
+								kind,
 								text: body.join(" "),
 							}),
 						);
@@ -1133,8 +1176,8 @@ export default function peerBus(pi: ExtensionAPI): void {
 			// risking stale roster liveness and delayed flushes. Process-owned
 			// timers remove that dependency. Re-arm
 			// defensively in case of a repeat start.
-			clearInterval(beatTimer);
-			beatTimer = setInterval(() => void beat().catch(() => undefined), BEAT_MS);
+			if (beatTimer !== null) clearInterval(beatTimer);
+			beatTimer = setInterval(() => void beat().catch(() => undefined), beatMs);
 		} catch (error) {
 			warn(error instanceof Error ? error.message : String(error), ctx);
 		}
@@ -1142,7 +1185,7 @@ export default function peerBus(pi: ExtensionAPI): void {
 		// exists, who is on it, and how to talk — no skill lookup needed.
 		// Detached from the startup path on purpose: the roster is one round
 		// trip to Neon, and a slow one must not hold up the first turn.
-		if (!quiet) {
+		if (!isQuiet) {
 			const sessionId = ctx.sessionManager.getSessionId();
 			void request({ t: "sessions", n: 0, limit: 20 })
 				.then((roster) => {
@@ -1194,9 +1237,16 @@ export default function peerBus(pi: ExtensionAPI): void {
 			clearTimeout(flushTimer);
 			flushTimer = null;
 		}
-		// Closing the socket is how the daemon learns this session exited: it
-		// marks the row offline and drops the connection state.
-		socket?.end();
-		socket = null;
+		for (const [, waiter] of waitingFor) {
+			waiter(null);
+		}
+		waitingFor.clear();
+		const active = socket;
+		if (active) {
+			retire(active);
+			// Closing the socket is how the daemon learns this session exited: it
+			// marks the row offline and drops the connection state.
+			active.end();
+		}
 	});
 }

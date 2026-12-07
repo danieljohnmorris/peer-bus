@@ -16,7 +16,7 @@ import {
 	updateAgySessionLabel,
 } from "../src/agy.ts";
 import { runDoctor, runSetup, runUninstall } from "../src/setup.ts";
-import { createStore } from "../src/store/index.ts";
+import { createStore, localHost } from "../src/store/index.ts";
 
 const tempDirs: string[] = [];
 
@@ -510,7 +510,7 @@ describe("Antigravity (agy) hooks & push helpers", () => {
 			})}\n`,
 		);
 		const sendResp = await waitForLine(2);
-		expect(JSON.stringify(sendResp)).toContain("hello from unified agy" ? "note" : "");
+		expect(JSON.stringify(sendResp)).toContain("note");
 		mcp.kill("SIGTERM");
 
 		// 3. Start `dist/bus.js agy-watch` (CLI fallback transport) and send a direct message -> verify mock agy --resume receives push!
@@ -559,4 +559,69 @@ describe("Antigravity (agy) hooks & push helpers", () => {
 			watcher.kill("SIGTERM");
 		}
 	}, 15_000);
+
+	test("lock-free spool directories prevent concurrent message loss and clean up steer spool after push", async () => {
+		const dir = makeTempDir();
+		const dbPath = join(dir, "spool.sqlite");
+		const stateDir = join(dir, "state");
+		const workDir = join(dir, "repo");
+		mkdirSync(workDir, { recursive: true });
+		const convId = "spool-conv-1234";
+
+		const store = createStore({ backend: "sqlite", path: dbPath });
+		await store.migrate();
+		try {
+			await handleAgyHookPayload(
+				{ conversationId: convId, cwd: workDir, hookEventName: "SessionStart" },
+				{ backend: "sqlite", path: dbPath },
+				{ stateDir, spawnWatcher: false },
+			);
+
+			const sender = { id: "peer:1", name: "codex@mac#1", host: "mac", agent: "codex", cwd: workDir };
+			await store.heartbeat(sender, { status: "working" });
+
+			// 1. Failing agentapi steer stays in steer spool and is delivered on PreInvocation first
+			const failBin = join(dir, "agentapi-fail");
+			writeFileSync(failBin, "#!/bin/sh\necho 'socket down' >&2\nexit 1\n", { mode: 0o755 });
+			await store.send(sender, `agy:${convId}`, "steer", "Abort PR merge immediately");
+			await store.send(sender, "all", "note", "Routine broadcast");
+
+			await runAgySidecarTick(store, failBin, localHost(), stateDir, false);
+
+			// Legacy pending-<id>.json file must still be drained cleanly alongside new spool dirs
+			writeFileSync(
+				join(stateDir, "agy", `pending-${convId}.json`),
+				JSON.stringify([
+					{ id: 999, ts: new Date().toISOString(), kind: "note", from_name: "legacy@h#1", text: "Legacy queued note" },
+				]),
+			);
+
+			const preInv = await handleAgyHookPayload(
+				{ conversationId: convId, cwd: workDir, hookEventName: "PreInvocation" },
+				{ backend: "sqlite", path: dbPath },
+				{ stateDir, spawnWatcher: false },
+			);
+			const injected = JSON.stringify(preInv);
+			expect(injected).toContain("Abort PR merge immediately");
+			expect(injected).toContain("Routine broadcast");
+			expect(injected).toContain("Legacy queued note");
+			// Steer appears before routine broadcast
+			expect(injected.indexOf("Abort PR merge immediately")).toBeLessThan(injected.indexOf("Routine broadcast"));
+
+			// 2. Successful agentapi steer removes itself from steer spool so PreInvocation does NOT double-deliver
+			const okBin = join(dir, "agentapi-ok");
+			writeFileSync(okBin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+			await store.send(sender, `agy:${convId}`, "steer", "Delivered via push already");
+			await runAgySidecarTick(store, okBin, localHost(), stateDir, false);
+
+			const afterOk = await handleAgyHookPayload(
+				{ conversationId: convId, cwd: workDir, hookEventName: "PreInvocation" },
+				{ backend: "sqlite", path: dbPath },
+				{ stateDir, spawnWatcher: false },
+			);
+			expect(afterOk).toEqual({});
+		} finally {
+			await store.close();
+		}
+	});
 });

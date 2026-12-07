@@ -249,12 +249,19 @@ export class PostgresBusStore implements BusStore {
 	private readonly explicitUrl?: string;
 	private readonly explicitEnvFile?: string;
 	private readonly injectedClient?: DbClient;
+	private readonly maxConnections: number;
 	private client: DbClient | undefined;
 
-	constructor(explicitUrl?: string, explicitEnvFile?: string, injectedClient?: DbClient) {
+	constructor(
+		explicitUrl?: string,
+		explicitEnvFile?: string,
+		injectedClient?: DbClient,
+		options: { maxConnections?: number } = {},
+	) {
 		this.explicitUrl = explicitUrl;
 		this.explicitEnvFile = explicitEnvFile;
 		this.injectedClient = injectedClient;
+		this.maxConnections = Math.max(1, Math.min(20, options.maxConnections ?? 2));
 		if (injectedClient) this.client = injectedClient;
 	}
 
@@ -262,7 +269,10 @@ export class PostgresBusStore implements BusStore {
 		if (this.client) return this.client;
 		const Ctor = sqlConstructor();
 		if (!Ctor) throw new Error("peer-bus: Bun.SQL is unavailable — Postgres backend needs the bun runtime");
-		this.client = new Ctor(resolvePostgresUrl(this.explicitUrl, this.explicitEnvFile), { max: 2, idleTimeout: 30 });
+		this.client = new Ctor(resolvePostgresUrl(this.explicitUrl, this.explicitEnvFile), {
+			max: this.maxConnections,
+			idleTimeout: 30,
+		});
 		return this.client;
 	}
 
@@ -849,20 +859,32 @@ export class PostgresBusStore implements BusStore {
 		const labelsFilter = options.labels ? normalizeLabels(options.labels) : null;
 
 		return await this.withTx(async (tx) => {
-			const allRows = (
-				await tx.unsafe<Record<string, unknown>>("select * from bus.tasks order by id asc for update skip locked")
-			).map(normalizePgTaskRow);
-			const byId = new Map(allRows.map((t) => [t.id, t]));
+			// Read completed prerequisite ids without FOR UPDATE so concurrent claimers never hide completed deps
+			const completedRows = await tx.unsafe<{ id: number | string; status: string }>(
+				"select id, status from bus.tasks where status = 'completed'",
+			);
+			const depMap = new Map<number, TaskRow>();
+			for (const row of completedRows) {
+				const id = Number(row.id);
+				depMap.set(id, { id, status: "completed" } as TaskRow);
+			}
 
 			let candidate: TaskRow | undefined;
 			if (options.id !== undefined && options.id !== null) {
-				candidate = byId.get(options.id);
+				const locked = (
+					await tx.unsafe<Record<string, unknown>>(
+						"select * from bus.tasks where id = $1 for update skip locked",
+						[options.id],
+					)
+				).map(normalizePgTaskRow);
+				candidate = locked[0];
 				if (!candidate) {
 					const check = await tx.unsafe<Record<string, unknown>>("select * from bus.tasks where id = $1", [options.id]);
 					if (!check[0]) throw new BusError("task_not_found", `task #${options.id} not found`);
 					throw new BusError("task_already_claimed", `task #${options.id} is locked by another claimer`);
 				}
-				const eff = taskEffectiveState(candidate, byId, nowMs);
+				depMap.set(candidate.id, candidate);
+				const eff = taskEffectiveState(candidate, depMap, nowMs);
 				if (eff === "completed" || eff === "failed" || eff === "cancelled") {
 					throw new BusError("validation_error", `task #${candidate.id} is already ${eff}`);
 				}
@@ -876,9 +898,21 @@ export class PostgresBusStore implements BusStore {
 					throw new BusError("task_not_ready", `task #${candidate.id} is blocked by incomplete dependencies`);
 				}
 			} else {
-				candidate = allRows.find(
+				// Lock ONLY claimable candidate rows (open or lease-expired claimed)
+				const candidates = (
+					await tx.unsafe<Record<string, unknown>>(
+						`select * from bus.tasks
+						  where status = 'open'
+						     or (status = 'claimed' and (lease_expires_at is null or lease_expires_at <= $1::timestamptz))
+						  order by id asc
+						  for update skip locked`,
+						[nowIso],
+					)
+				).map(normalizePgTaskRow);
+				for (const row of candidates) depMap.set(row.id, row);
+				candidate = candidates.find(
 					(t) =>
-						taskEffectiveState(t, byId, nowMs) === "ready" &&
+						taskEffectiveState(t, depMap, nowMs) === "ready" &&
 						channelMatchesPrefix(t.channel, channelFilter) &&
 						labelsMatch(t.labels, labelsFilter),
 				);

@@ -19,7 +19,7 @@ import type { BackendKind, BusStore } from "./types.ts";
 
 export * from "./types.ts";
 export { MarkdownBusStore } from "./md.ts";
-export { PostgresBusStore, hasEnvFileUrl, resolvePostgresUrl } from "./postgres.ts";
+export { PostgresBusStore, hasEnvFileUrl, resolvePostgresUrl, type DbClient } from "./postgres.ts";
 export { SqliteBusStore } from "./sqlite.ts";
 
 export interface StoreConfig {

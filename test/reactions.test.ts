@@ -120,7 +120,7 @@ for (const backend of ["sqlite", "md"] as const) {
 				const oldIso = new Date(Date.now() - 30 * 86_400_000).toISOString();
 				if (backend === "sqlite") {
 					// Backdate via a direct SQLite handle on the same file
-					const sqlStore = store as SqliteBusStore & {
+					const sqlStore = store as unknown as {
 						db: { prepare(sql: string): { run(...args: unknown[]): unknown } };
 					};
 					sqlStore.db.prepare("UPDATE messages SET ts = ?1 WHERE id = ?2").run(oldIso, oldMsg.id);
@@ -226,6 +226,7 @@ describe("Reactions: Postgres mock, Daemon non-waking & DM isolation, CLI (FR-22
 						return true;
 					},
 					end() {},
+					destroy() {},
 				};
 				return { sock, frames };
 			};

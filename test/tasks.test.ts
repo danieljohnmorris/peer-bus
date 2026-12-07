@@ -340,7 +340,14 @@ describe("Postgres task queue (mock DbClient)", () => {
 					rows.push(row);
 					return [row as T];
 				}
-				if (/select \* from bus\.tasks order by id asc for update skip locked/i.test(norm)) {
+				if (/select id, status from bus\.tasks where status = 'completed'/i.test(norm)) {
+					return rows.filter((r) => r.status === "completed").map((r) => ({ id: r.id, status: r.status })) as T[];
+				}
+				if (/select \* from bus\.tasks .*for update skip locked/i.test(norm)) {
+					if (/where id = \$1/i.test(norm)) {
+						const target = rows.find((r) => Number(r.id) === Number(params[0]));
+						return target ? ([{ ...target }] as T[]) : [];
+					}
 					return rows.map((r) => ({ ...r })) as T[];
 				}
 				if (/update bus\.tasks set status = 'claimed'/i.test(norm)) {

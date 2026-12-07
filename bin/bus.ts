@@ -386,6 +386,7 @@ const USAGE = [
 	"  schedule <to|#ch|all|last> <text|-> (--in <dur>|--at <iso>) [--kind note|ask|steer] [--channel <ch>] [--label k=v]",
 	"  scheduled [list [--status pending|all]] | scheduled cancel <id>",
 	"  ask  <to> <text|-> [--wait seconds]",
+	"  steer <to|#ch|all|last> <text|-> [--channel <ch>] [--label k=v] [--attach <file>] [--in <dur>|--at <iso>] [--as <session>]",
 	"  reply <id> <text|->",
 	"  react <message-id> <reaction> [--remove] [--as <session>] [--json]",
 	"  inbox [--limit n] [--channel <ch>] [--thread <id>] [--label k=v] [--search <q>] [--as <session>]",
@@ -504,7 +505,8 @@ async function main(argv: string[]): Promise<number> {
 			return 0;
 		}
 		case "send":
-		case "ask": {
+		case "ask":
+		case "steer": {
 			// Explicit, never defaulted: `send` with no recipient used to broadcast,
 			// so a mistyped command reached every live session on every machine.
 			const to = args.positional.shift();
@@ -513,8 +515,14 @@ async function main(argv: string[]): Promise<number> {
 					`${args.command} needs a recipient: peer-bus ${args.command} <name|id|host:<host>|all|last> <text|->`,
 				);
 			}
+			const explicitKind = flagString(args, "kind");
+			if (args.command === "steer" && explicitKind && explicitKind !== "steer") {
+				throw new Error(`peer-bus steer cannot be combined with --kind ${explicitKind}`);
+			}
 			const me = await resolveIdentity(bus, args);
-			const kind = (flagString(args, "kind") ?? (args.command === "ask" ? "ask" : "note")) as Kind;
+			const kind = (
+				args.command === "steer" ? "steer" : explicitKind ?? (args.command === "ask" ? "ask" : "note")
+			) as Kind;
 			const replyTo = flagString(args, "reply-to");
 			const channel = flagString(args, "channel");
 			const rawLabels = flagList(args, "label");
@@ -529,7 +537,7 @@ async function main(argv: string[]): Promise<number> {
 					: undefined;
 			const inFlag = flagString(args, "in");
 			const atFlag = flagString(args, "at");
-			if (args.command === "send" && (inFlag !== undefined || atFlag !== undefined)) {
+			if ((args.command === "send" || args.command === "steer") && (inFlag !== undefined || atFlag !== undefined)) {
 				const sched = await bus.scheduleMessage(me, {
 					to,
 					kind,

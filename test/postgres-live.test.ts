@@ -1,0 +1,115 @@
+/**
+ * Real Postgres integration test suite.
+ *
+ * Runs automatically in CI (against the `postgres:16-alpine` service container)
+ * and locally whenever `PEER_BUS_TEST_PG_URL` is exported under Bun (`Bun.SQL`).
+ * Cleanly skips under Node or when `PEER_BUS_TEST_PG_URL` is unset.
+ */
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "vitest";
+import { PostgresBusStore } from "../src/store/postgres.ts";
+
+const pgUrl = process.env.PEER_BUS_TEST_PG_URL?.trim();
+const hasBunSql =
+	typeof globalThis === "object" &&
+	globalThis !== null &&
+	"Bun" in globalThis &&
+	typeof (globalThis as { Bun?: { SQL?: unknown } }).Bun?.SQL === "function";
+
+const describeLivePg = pgUrl && hasBunSql ? describe : describe.skip;
+
+describeLivePg("Real Postgres integration suite (PEER_BUS_TEST_PG_URL)", () => {
+	let store: PostgresBusStore;
+
+	beforeAll(async () => {
+		store = new PostgresBusStore(pgUrl, undefined, undefined, { maxConnections: 10 });
+		await store.migrate();
+	});
+
+	beforeEach(async () => {
+		// Reset test tables between tests (dedicated CI/ephemeral test DB only)
+		const SQLCtor = (globalThis as unknown as { Bun: { SQL: new (url: string) => { unsafe(q: string): Promise<unknown>; close(): Promise<void> } } }).Bun.SQL;
+		const admin = new SQLCtor(pgUrl!);
+		try {
+			await admin.unsafe(
+				"TRUNCATE bus.reactions, bus.scheduled_messages, bus.tasks, bus.cursors, bus.messages, bus.sessions RESTART IDENTITY CASCADE",
+			);
+		} finally {
+			await admin.close();
+		}
+	});
+
+	afterAll(async () => {
+		await store?.close();
+	});
+
+	test("sessions, channels, threads, labels, reactions, schedules, and stats round-trip on real Postgres", async () => {
+		const alice = { id: "pg-alice", name: "alice@ci#1111", host: "ci", agent: "claude-code", cwd: "/tmp/a" };
+		const bob = { id: "pg-bob", name: "bob@ci#2222", host: "ci", agent: "codex", cwd: "/tmp/b" };
+		await store.heartbeat(alice, { status: "working", label: "building api" });
+		await store.heartbeat(bob, { status: "idle", label: "reviewing" });
+		await store.setSessionChannels(bob.id, ["auth"]);
+
+		const sessions = await store.listSessions(20);
+		expect(sessions.map((s) => s.id).sort()).toEqual(["pg-alice", "pg-bob"]);
+
+		const root = await store.send(alice, "#auth/jwt", "ask", "Verify token expiry?", {
+			labels: { kind: "review" },
+		});
+		const reply = await store.send(bob, "#auth/jwt", "reply", "Looks solid", { replyTo: root.id });
+		const thread = await store.getThread(root.id);
+		expect(thread.map((m) => m.id)).toEqual([root.id, reply.id]);
+
+		// Non-waking reaction
+		const rx = await store.addReaction(root.id, bob, "ack");
+		expect(rx.reaction).toBe("ack");
+		const rxMap = await store.listReactions([root.id]);
+		expect(rxMap[root.id]?.length).toBe(1);
+
+		// Scheduled message materialization
+		const now = Date.now();
+		const sched = await store.scheduleMessage(alice, {
+			to: bob.id,
+			kind: "note",
+			text: "Check staging",
+			deliverInSeconds: 10,
+			nowMs: now,
+		});
+		expect(sched.status).toBe("pending");
+		const materialized = await store.materializeDue(now + 15_000);
+		expect(materialized).toHaveLength(1);
+		expect(materialized[0]!.text).toBe("Check staging");
+
+		const stats = await store.stats();
+		expect(stats.sessions).toBe(2);
+		expect(stats.messages).toBeGreaterThanOrEqual(3);
+	});
+
+	test("claimTask under 10 concurrent claimers locks only candidate rows (no double-claims, no false blocked)", async () => {
+		const lead = { id: "pg-lead", name: "lead@ci#0001" };
+		const dep = await store.createTask(lead, { title: "Prerequisite" });
+		const depClaim = await store.claimTask(lead, { id: dep.id });
+		expect(depClaim).not.toBeNull();
+		await store.completeTask(dep.id, depClaim!.epoch, lead, "done");
+
+		const target = await store.createTask(lead, { title: "Dependent task", needs: [dep.id] });
+		const extra = await store.createTask(lead, { title: "Second ready task", needs: [dep.id] });
+
+		// 10 independent concurrent PostgresBusStore instances competing for `target`
+		const clients = Array.from({ length: 10 }, () => new PostgresBusStore(pgUrl, undefined, undefined, { maxConnections: 1 }));
+		try {
+			const results = await Promise.allSettled(
+				clients.map((c, idx) =>
+					c.claimTask({ id: `worker-${idx}`, name: `w${idx}@ci#000${idx}` }, { id: target.id, leaseSeconds: 120 }),
+				),
+			);
+			const winners = results.filter((r) => r.status === "fulfilled" && r.value !== null);
+			expect(winners).toHaveLength(1);
+		} finally {
+			await Promise.all(clients.map((c) => c.close()));
+		}
+
+		// Verify `extra` is still immediately claimable (completed prerequisite was NOT hidden)
+		const second = await store.claimTask({ id: "worker-extra", name: "extra@ci#9999" });
+		expect(second?.id).toBe(extra.id);
+	});
+});

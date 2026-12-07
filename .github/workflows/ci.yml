@@ -13,6 +13,20 @@ jobs:
   test:
     name: Test
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: peer_bus_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
 
@@ -25,6 +39,9 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
+      - name: Typecheck
+        run: bun run typecheck
+
       - name: Build dist binaries
         run: bun run build
 
@@ -36,5 +53,7 @@ jobs:
       - name: Run tests (Node)
         run: bun run test
 
-      - name: Run tests (Bun)
+      - name: Run tests (Bun + real Postgres)
+        env:
+          PEER_BUS_TEST_PG_URL: postgres://postgres:postgres@localhost:5432/peer_bus_test
         run: bun --bun run test

@@ -46,7 +46,7 @@ async function invokeUi(
 	let status = 200;
 	const headers: Record<string, string> = {};
 	const chunks: Buffer[] = [];
-	const res = new EventEmitter() as unknown as ServerResponse & {
+	const res = new EventEmitter() as unknown as {
 		writeHead: (code: number, hdrs?: Record<string, string>) => unknown;
 		write: (chunk: string | Buffer) => boolean;
 		end: (chunk?: string | Buffer) => void;
@@ -74,7 +74,7 @@ async function invokeUi(
 		resolveDone();
 	};
 
-	await handler.handleRequest(req, res);
+	await handler.handleRequest(req, res as unknown as ServerResponse);
 	await done;
 	const bodyBuffer = Buffer.concat(chunks);
 	return { status, headers, body: bodyBuffer.toString("utf8"), bodyBuffer };
@@ -90,7 +90,7 @@ function openMockSse(handler: UiRequestHandler, path = "/api/events") {
 	const headers: Record<string, string> = {};
 	const events: string[] = [];
 	let closed = false;
-	const res = new EventEmitter() as unknown as ServerResponse & {
+	const res = new EventEmitter() as unknown as {
 		writeHead: (code: number, hdrs?: Record<string, string>) => unknown;
 		write: (chunk: string | Buffer) => boolean;
 		end: () => void;
@@ -111,7 +111,7 @@ function openMockSse(handler: UiRequestHandler, path = "/api/events") {
 		closed = true;
 	};
 
-	const started = handler.handleRequest(req, res);
+	const started = handler.handleRequest(req, res as unknown as ServerResponse);
 	return {
 		started,
 		events,

@@ -31,6 +31,12 @@ import { basename, dirname, join, resolve } from "node:path";
 import { formatMessage } from "./format.ts";
 import { EXCERPT_CHARS, REQUEST_CHARS, STATE_DIR, excerpt } from "./protocol.ts";
 import {
+	drainSpoolMessages,
+	enqueueSpoolMessages,
+	removeSpoolMessage,
+	type SpoolMessage,
+} from "./spool.ts";
+import {
 	channelMatchesSubscription,
 	createStore,
 	localHost,
@@ -76,16 +82,7 @@ interface AgySessionState {
 	updatedAt: number;
 }
 
-interface PendingMessage {
-	id: number;
-	ts: string;
-	kind: string;
-	from_name: string;
-	channel?: string | null;
-	direct?: boolean;
-	reply_to?: number | null;
-	text: string;
-}
+type PendingMessage = SpoolMessage;
 
 const NON_CONTINUABLE_STOP_REASONS = new Set([
 	"USER_CANCELED",
@@ -403,40 +400,36 @@ function pendingBroadcastsPath(conversationId: string, stateDir = STATE_DIR): st
 	return join(agyStateDir(stateDir), `pending-${safeId(conversationId)}.json`);
 }
 
+function toSpoolMessage(row: MessageRow, recipientSessionId?: string): PendingMessage {
+	const isDirect = Boolean(recipientSessionId && row.to_id === recipientSessionId);
+	const maxLen = isDirect || row.kind === "ask" || row.kind === "steer" ? REQUEST_CHARS : EXCERPT_CHARS;
+	return {
+		id: row.id,
+		ts: row.ts,
+		kind: row.kind,
+		from_name: row.from_name,
+		channel: row.channel ?? null,
+		direct: isDirect,
+		reply_to: row.reply_to ?? null,
+		text: excerpt(row.text, maxLen).text,
+	};
+}
+
 function queuePendingMessages(
 	conversationId: string,
 	rows: MessageRow[],
 	stateDir = STATE_DIR,
 	recipientSessionId?: string,
+	bucket: "steer" | "pending" = "pending",
 ): void {
 	if (rows.length === 0) return;
-	const filePath = pendingBroadcastsPath(conversationId, stateDir);
-	const existing = readJsonSafe<PendingMessage[]>(filePath) ?? [];
-	const seen = new Set(existing.map((r) => r.id));
-	const merged = [...existing];
-	for (const row of rows) {
-		if (seen.has(row.id)) continue;
-		const isDirect = Boolean(recipientSessionId && row.to_id === recipientSessionId);
-		const maxLen = isDirect || row.kind === "ask" || row.kind === "steer" ? REQUEST_CHARS : EXCERPT_CHARS;
-		merged.push({
-			id: row.id,
-			ts: row.ts,
-			kind: row.kind,
-			from_name: row.from_name,
-			channel: row.channel ?? null,
-			direct: isDirect,
-			reply_to: row.reply_to ?? null,
-			text: excerpt(row.text, maxLen).text,
-		});
-	}
-	// Keep at most the 25 most recent queued messages, always preferring direct messages if over cap
-	const capped = merged.length <= 25 ? merged : merged.slice(-25);
-	writeJsonAtomic(filePath, capped);
+	const items = rows.map((row) => toSpoolMessage(row, recipientSessionId));
+	enqueueSpoolMessages(agyStateDir(stateDir), bucket, conversationId, items, 25);
 }
 
-function drainQueuedMessages(
+function drainLegacyPendingFile(
 	conversationId: string,
-	stateDir = STATE_DIR,
+	stateDir: string,
 	predicate?: (item: PendingMessage) => boolean,
 ): PendingMessage[] {
 	const filePath = pendingBroadcastsPath(conversationId, stateDir);
@@ -468,6 +461,26 @@ function drainQueuedMessages(
 		}
 	}
 	return matched;
+}
+
+function drainQueuedMessages(
+	conversationId: string,
+	stateDir = STATE_DIR,
+	predicate?: (item: PendingMessage) => boolean,
+): PendingMessage[] {
+	const baseDir = agyStateDir(stateDir);
+	const steers = drainSpoolMessages(baseDir, "steer", conversationId, predicate);
+	const pending = drainSpoolMessages(baseDir, "pending", conversationId, predicate);
+	const legacy = drainLegacyPendingFile(conversationId, stateDir, predicate);
+	const merged: PendingMessage[] = [];
+	const seen = new Set<number>();
+	// Put steers first so urgent redirects appear at the top of the injected system message
+	for (const item of [...steers, ...pending, ...legacy]) {
+		if (seen.has(item.id)) continue;
+		seen.add(item.id);
+		merged.push(item);
+	}
+	return merged;
 }
 
 function isUrgentPending(item: PendingMessage): boolean {
@@ -990,6 +1003,11 @@ export async function runAgyWatch(
 						if (row.from_id === me.id) continue;
 						if (shouldPushAgyMessage(row, me.id, subscribedChannels, pushBroadcasts)) {
 							const transport = useAgentApi && agentApi ? "agentapi" : "agy-cli";
+							const isSteer = row.kind === "steer";
+							if (isSteer) {
+								// Spool steer before pushing so an active mid-turn PreInvocation catches it immediately
+								queuePendingMessages(conversationId, [row], stateDir, me.id, "steer");
+							}
 							const res =
 								useAgentApi && agentApi
 									? deliverViaAgentApiWithResult(agentApi, conversationId, row)
@@ -997,6 +1015,10 @@ export async function runAgyWatch(
 										? await deliverViaAgyCliWithResult(agyBin, conversationId, row, process.env, pushCwd)
 										: { ok: false, error: "no push transport available" };
 							if (res.ok) {
+								if (isSteer) {
+									// Push delivered it — remove from steer spool to avoid double-delivery on idle wakeup
+									removeSpoolMessage(agyStateDir(stateDir), "steer", conversationId, row.id);
+								}
 								logAgyDebug(
 									stateDir,
 									`delivered msg=#${row.id} conv=${conversationId.slice(0, 8)} transport=${transport}`,
@@ -1006,8 +1028,8 @@ export async function runAgyWatch(
 									stateDir,
 									`deliver-failed msg=#${row.id} conv=${conversationId.slice(0, 8)} transport=${transport} err=${res.error ?? "unknown"}`,
 								);
-								// Never drop failed pushes — re-queue for PreInvocation / Stop hook catch-up
-								toQueue.push(row);
+								// Never drop failed pushes — keep steers in steer spool, re-queue others in pending spool
+								if (!isSteer) toQueue.push(row);
 							}
 						} else {
 							toQueue.push(row);
@@ -1085,8 +1107,15 @@ export async function runAgySidecarTick(
 		for (const row of rows) {
 			if (row.from_id === sessionId) continue;
 			if (shouldPushAgyMessage(row, sessionId, subs, pushBroadcasts)) {
+				const isSteer = row.kind === "steer";
+				if (isSteer) {
+					queuePendingMessages(conversationId, [row], stateDir, sessionId, "steer");
+				}
 				const res = deliverViaAgentApiWithResult(agentApi, conversationId, row);
 				if (res.ok) {
+					if (isSteer) {
+						removeSpoolMessage(agyStateDir(stateDir), "steer", conversationId, row.id);
+					}
 					logAgyDebug(
 						stateDir,
 						`delivered msg=#${row.id} conv=${conversationId.slice(0, 8)} transport=agentapi-sidecar`,
@@ -1096,7 +1125,7 @@ export async function runAgySidecarTick(
 						stateDir,
 						`deliver-failed msg=#${row.id} conv=${conversationId.slice(0, 8)} transport=agentapi-sidecar err=${res.error ?? "unknown"}`,
 					);
-					toQueue.push(row);
+					if (!isSteer) toQueue.push(row);
 				}
 			} else {
 				toQueue.push(row);
