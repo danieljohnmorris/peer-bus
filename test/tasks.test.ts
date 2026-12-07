@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { flagList, flagString, parseCliArgs } from "../src/cli-args.ts";
 import { createDaemonEngine, type AttachedSession, type DaemonSocketLike } from "../src/daemon-engine.ts";
 import { formatTaskDetail, formatTasks } from "../src/format.ts";
+import { LeaseKeeper } from "../src/lease-keeper.ts";
 import { type DaemonReply, type FromDaemon } from "../src/protocol.ts";
 import {
 	BusError,
@@ -820,6 +821,69 @@ describe("Daemon tasks protocol & CLI tasks run (FR-6, FR-7)", () => {
 				await st.close();
 			}
 			expect(hl.status).not.toBe(0); // --as unknown session cleanly fails
+		}
+	});
+
+	test("LeaseKeeper auto-renews live session claims, pauses during waiting_human, resumes after approve, and stops on untrackOwner", async () => {
+		const dir = makeTempDir();
+		const store = new SqliteBusStore(join(dir, "lease-keeper.sqlite"));
+		await store.migrate();
+		try {
+			const worker = { id: "lk-worker", name: "worker@mac#1111" };
+			const reviewer = { id: "lk-rev", name: "rev@mac#2222", agent: "cli" };
+			let fakeNow = Date.now();
+
+			const keeper = new LeaseKeeper(store, { minRenewMs: 0, now: () => fakeNow });
+			// Zero DB work when empty
+			expect(await keeper.tick(fakeNow)).toBe(0);
+
+			const created = await store.createTask(worker, { title: "Long refactor" });
+			const claimed = await store.claimTask(worker, { id: created.id, leaseSeconds: 60, nowMs: fakeNow });
+			expect(claimed).not.toBeNull();
+			const initialExpiry = claimed!.lease_expires_at!;
+			keeper.track(claimed!.id, worker, 60);
+			expect(keeper.size).toBe(1);
+
+			// Before 1/3 lease (20s), no renewal fires
+			fakeNow += 10_000;
+			expect(await keeper.tick(fakeNow)).toBe(0);
+
+			// At 20s (1/3 of 60s), LeaseKeeper renews automatically
+			fakeNow += 10_000;
+			expect(await keeper.tick(fakeNow)).toBe(1);
+			const afterRenew = await store.getTask(claimed!.id);
+			expect(afterRenew!.lease_expires_at! > initialExpiry).toBe(true);
+			expect(afterRenew!.epoch).toBe(1);
+
+			// Hold for human approval: LeaseKeeper keeps tracking without renewing while paused
+			await store.holdTask(claimed!.id, 1, worker, "Approve deploy?", fakeNow);
+			fakeNow += 30_000;
+			expect(await keeper.tick(fakeNow)).toBe(0);
+			expect(keeper.size).toBe(1);
+
+			// Approve bumps epoch to 3 -> LeaseKeeper resumes renewing automatically with epoch 3
+			const approved = await store.approveTask(claimed!.id, reviewer, { note: "go ahead", leaseSeconds: 60, nowMs: fakeNow });
+			expect(approved.epoch).toBe(3);
+			const postApproveExpiry = approved.lease_expires_at!;
+			fakeNow += 25_000;
+			expect(await keeper.tick(fakeNow)).toBe(1);
+			const resumed = await store.getTask(claimed!.id);
+			expect(resumed!.lease_expires_at! > postApproveExpiry).toBe(true);
+
+			// Disconnect / untrackOwner stops renewal immediately
+			keeper.untrackOwner(worker.id);
+			expect(keeper.size).toBe(0);
+			fakeNow += 30_000;
+			expect(await keeper.tick(fakeNow)).toBe(0);
+
+			// External completion drops tracked task automatically on next tick
+			keeper.track(claimed!.id, worker, 60);
+			await store.completeTask(claimed!.id, 3, worker, "done", fakeNow);
+			fakeNow += 25_000;
+			expect(await keeper.tick(fakeNow)).toBe(0);
+			expect(keeper.size).toBe(0);
+		} finally {
+			await store.close();
 		}
 	});
 });

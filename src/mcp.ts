@@ -25,6 +25,7 @@ import {
 import { resolveActiveClaudeSession, updateClaudeSessionLabel } from "./claude.ts";
 import { formatAttachmentPreview, prepareAttachments, type AttachmentInput } from "./attachments.ts";
 import { formatMessage, formatRoster, formatScheduled, formatTaskDetail, formatTasks } from "./format.ts";
+import { LeaseKeeper } from "./lease-keeper.ts";
 import { lineSplitter } from "./protocol.ts";
 import {
 	BusError,
@@ -377,6 +378,7 @@ export function runMcpServer(argv: string[]): Promise<number> {
 	let registered = false;
 	let beatTimer: ReturnType<typeof setInterval> | null = null;
 	let closing: Promise<void> | null = null;
+	const leaseKeeper = new LeaseKeeper(store, { autoTimer: true });
 
 	async function ensureMigrated(): Promise<void> {
 		if (migrated) return;
@@ -443,6 +445,7 @@ export function runMcpServer(argv: string[]): Promise<number> {
 	function shutdown(): Promise<void> {
 		if (closing) return closing;
 		closing = (async () => {
+			leaseKeeper.stop();
 			if (beatTimer) {
 				clearInterval(beatTimer);
 				beatTimer = null;
@@ -760,6 +763,7 @@ export function runMcpServer(argv: string[]): Promise<number> {
 						case "claim": {
 							const task = await store.claimTask(me, { id, channel, labels, leaseSeconds });
 							if (!task) return { content: [{ type: "text", text: "peer-bus: no ready task available to claim" }] };
+							leaseKeeper.track(task.id, me, leaseSeconds);
 							return {
 								content: [
 									{
@@ -774,6 +778,7 @@ export function runMcpServer(argv: string[]): Promise<number> {
 								throw new BusError("validation_error", "renew requires id and epoch");
 							}
 							const task = await store.renewTask(id, epoch, me, leaseSeconds);
+							leaseKeeper.track(task.id, me, leaseSeconds);
 							return {
 								content: [
 									{ type: "text", text: `renewed #${task.id} (epoch ${task.epoch}, lease until ${task.lease_expires_at})` },
@@ -786,6 +791,7 @@ export function runMcpServer(argv: string[]): Promise<number> {
 							}
 							const result = typeof args.result === "string" ? args.result : undefined;
 							const task = await store.completeTask(id, epoch, me, result);
+							leaseKeeper.untrack(task.id);
 							return { content: [{ type: "text", text: `completed #${task.id}: ${task.title}` }] };
 						}
 						case "fail": {
@@ -794,6 +800,7 @@ export function runMcpServer(argv: string[]): Promise<number> {
 							}
 							const result = typeof args.result === "string" ? args.result : undefined;
 							const task = await store.failTask(id, epoch, me, result);
+							leaseKeeper.untrack(task.id);
 							return { content: [{ type: "text", text: `failed #${task.id}: ${task.title}` }] };
 						}
 						case "release": {
@@ -801,6 +808,7 @@ export function runMcpServer(argv: string[]): Promise<number> {
 								throw new BusError("validation_error", "release requires id and epoch");
 							}
 							const task = await store.releaseTask(id, epoch, me);
+							leaseKeeper.untrack(task.id);
 							return { content: [{ type: "text", text: `released #${task.id}: ${task.title}` }] };
 						}
 						case "hold": {
@@ -879,6 +887,7 @@ export function runMcpServer(argv: string[]): Promise<number> {
 						case "cancel": {
 							if (id === undefined) throw new BusError("validation_error", "cancel requires id");
 							const task = await store.cancelTask(id, me);
+							leaseKeeper.untrack(task.id);
 							return { content: [{ type: "text", text: `cancelled #${task.id}: ${task.title}` }] };
 						}
 						default:

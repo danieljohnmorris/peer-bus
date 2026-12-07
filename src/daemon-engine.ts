@@ -6,6 +6,7 @@
 import type { Socket } from "node:net";
 import { formatAttachmentPreview } from "./attachments.ts";
 import { formatMessage, formatRoster, formatScheduled, formatTaskDetail, formatTasks } from "./format.ts";
+import { LeaseKeeper } from "./lease-keeper.ts";
 import {
 	REQUEST_CHARS,
 	encode,
@@ -64,6 +65,7 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 	const log = options.log ?? (() => {});
 	const attached = new Map<string, AttachedSession>();
 	const delivered = new Map<string, Set<number>>();
+	const leaseKeeper = new LeaseKeeper(bus);
 	let lastEvent = Date.now();
 
 	function identity(conn: AttachedSession): Identity {
@@ -440,6 +442,7 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 				if (!task) {
 					return { t: "reply", n: message.n, ok: true, text: "peer-bus: no ready task available to claim" };
 				}
+				leaseKeeper.track(task.id, me, message.leaseSeconds);
 				return {
 					t: "reply",
 					n: message.n,
@@ -453,6 +456,7 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 					throw new BusError("validation_error", "renew requires id and epoch");
 				}
 				const task = await bus.renewTask(message.id, message.epoch, me, message.leaseSeconds);
+				leaseKeeper.track(task.id, me, message.leaseSeconds);
 				return {
 					t: "reply",
 					n: message.n,
@@ -466,6 +470,7 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 					throw new BusError("validation_error", "complete requires id and epoch");
 				}
 				const task = await bus.completeTask(message.id, message.epoch, me, message.result);
+				leaseKeeper.untrack(task.id);
 				return { t: "reply", n: message.n, ok: true, task, text: `completed #${task.id}: ${task.title}` };
 			}
 			case "fail": {
@@ -473,6 +478,7 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 					throw new BusError("validation_error", "fail requires id and epoch");
 				}
 				const task = await bus.failTask(message.id, message.epoch, me, message.result);
+				leaseKeeper.untrack(task.id);
 				return { t: "reply", n: message.n, ok: true, task, text: `failed #${task.id}: ${task.title}` };
 			}
 			case "release": {
@@ -480,6 +486,7 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 					throw new BusError("validation_error", "release requires id and epoch");
 				}
 				const task = await bus.releaseTask(message.id, message.epoch, me);
+				leaseKeeper.untrack(task.id);
 				return { t: "reply", n: message.n, ok: true, task, text: `released #${task.id}: ${task.title}` };
 			}
 			case "hold": {
@@ -550,6 +557,7 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 			case "cancel": {
 				if (message.id === undefined) throw new BusError("validation_error", "cancel requires id");
 				const task = await bus.cancelTask(message.id, me);
+				leaseKeeper.untrack(task.id);
 				return { t: "reply", n: message.n, ok: true, task, text: `cancelled #${task.id}: ${task.title}` };
 			}
 		}
@@ -653,11 +661,13 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 		for (const conn of attached.values()) {
 			await bus.heartbeat(identity(conn), { status: conn.status, label: conn.label, activity: conn.activity });
 		}
+		await leaseKeeper.tick();
 	}
 
 	function detach(conn: AttachedSession | null, socket: Socket | DaemonSocketLike): void {
 		if (conn && attached.get(conn.session.id)?.socket === socket) {
 			attached.delete(conn.session.id);
+			leaseKeeper.untrackOwner(conn.session.id);
 			void bus.setStatus(conn.session.id, "offline");
 			log(`bye ${conn.session.name} (${attached.size} attached)`);
 		}
@@ -666,6 +676,7 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 	return {
 		attached,
 		delivered,
+		leaseKeeper,
 		getLastEvent: () => lastEvent,
 		dispatchFrame,
 		handleMessage,
