@@ -3,7 +3,7 @@
   "name": "io.github.danieljohnmorris/peer-bus",
   "title": "peer-bus",
   "description": "Shared message bus, live roster, claimable task queue, channels/threads, schedules, non-waking reactions, bounded attachments, and local web inspector for coding agents (Claude Code, Codex, Cursor, OpenCode, Antigravity, omp).",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "websiteUrl": "https://github.com/danieljohnmorris/peer-bus",
   "repository": {
     "url": "https://github.com/danieljohnmorris/peer-bus",
@@ -13,7 +13,7 @@
     {
       "registryType": "npm",
       "identifier": "peer-bus",
-      "version": "1.4.0",
+      "version": "1.4.1",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"

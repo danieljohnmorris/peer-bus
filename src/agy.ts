@@ -31,6 +31,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { formatMessage } from "./format.ts";
 import { EXCERPT_CHARS, REQUEST_CHARS, STATE_DIR, excerpt } from "./protocol.ts";
 import {
+	channelMatchesSubscription,
 	createStore,
 	localHost,
 	sleep,
@@ -49,6 +50,10 @@ export interface AgyHookInput {
 	hookEventName?: string;
 	cwd?: string;
 	invocationNum?: number;
+	continuationActive?: boolean;
+	terminationReason?: string;
+	fullyIdle?: boolean;
+	executionNum?: number;
 }
 
 export interface AgyActiveBinding {
@@ -71,14 +76,25 @@ interface AgySessionState {
 	updatedAt: number;
 }
 
-interface PendingBroadcast {
+interface PendingMessage {
 	id: number;
 	ts: string;
 	kind: string;
 	from_name: string;
 	channel?: string | null;
+	direct?: boolean;
+	reply_to?: number | null;
 	text: string;
 }
+
+const NON_CONTINUABLE_STOP_REASONS = new Set([
+	"USER_CANCELED",
+	"ERROR",
+	"MAX_INVOCATIONS",
+	"MAX_FORCED_INVOCATIONS",
+	"MAX_TOKEN_BUDGET_EXCEEDED",
+	"TERMINAL_CUSTOM_HOOK",
+]);
 
 const AGY_READER = "agy";
 const WATCH_POLL_MS = clamp(Number(process.env.PEER_BUS_POLL_MS ?? 2500), 500, 30_000);
@@ -387,38 +403,116 @@ function pendingBroadcastsPath(conversationId: string, stateDir = STATE_DIR): st
 	return join(agyStateDir(stateDir), `pending-${safeId(conversationId)}.json`);
 }
 
-function queueBroadcasts(conversationId: string, rows: MessageRow[], stateDir = STATE_DIR): void {
+function queuePendingMessages(
+	conversationId: string,
+	rows: MessageRow[],
+	stateDir = STATE_DIR,
+	recipientSessionId?: string,
+): void {
 	if (rows.length === 0) return;
 	const filePath = pendingBroadcastsPath(conversationId, stateDir);
-	const existing = readJsonSafe<PendingBroadcast[]>(filePath) ?? [];
+	const existing = readJsonSafe<PendingMessage[]>(filePath) ?? [];
 	const seen = new Set(existing.map((r) => r.id));
 	const merged = [...existing];
 	for (const row of rows) {
 		if (seen.has(row.id)) continue;
+		const isDirect = Boolean(recipientSessionId && row.to_id === recipientSessionId);
+		const maxLen = isDirect || row.kind === "ask" || row.kind === "steer" ? REQUEST_CHARS : EXCERPT_CHARS;
 		merged.push({
 			id: row.id,
 			ts: row.ts,
 			kind: row.kind,
 			from_name: row.from_name,
 			channel: row.channel ?? null,
-			text: excerpt(row.text, EXCERPT_CHARS).text,
+			direct: isDirect,
+			reply_to: row.reply_to ?? null,
+			text: excerpt(row.text, maxLen).text,
 		});
 	}
-	// Keep at most the 15 most recent queued broadcasts
-	writeJsonAtomic(filePath, merged.slice(-15));
+	// Keep at most the 25 most recent queued messages, always preferring direct messages if over cap
+	const capped = merged.length <= 25 ? merged : merged.slice(-25);
+	writeJsonAtomic(filePath, capped);
 }
 
-function drainQueuedBroadcasts(conversationId: string, stateDir = STATE_DIR): PendingBroadcast[] {
+function drainQueuedMessages(
+	conversationId: string,
+	stateDir = STATE_DIR,
+	predicate?: (item: PendingMessage) => boolean,
+): PendingMessage[] {
 	const filePath = pendingBroadcastsPath(conversationId, stateDir);
-	const existing = readJsonSafe<PendingBroadcast[]>(filePath) ?? [];
-	if (existing.length > 0) {
+	const existing = readJsonSafe<PendingMessage[]>(filePath) ?? [];
+	if (existing.length === 0) return [];
+	if (!predicate) {
 		try {
 			rmSync(filePath, { force: true });
 		} catch {
 			// ignore
 		}
+		return existing;
 	}
-	return existing;
+	const matched: PendingMessage[] = [];
+	const remaining: PendingMessage[] = [];
+	for (const item of existing) {
+		if (predicate(item)) matched.push(item);
+		else remaining.push(item);
+	}
+	if (matched.length > 0) {
+		if (remaining.length === 0) {
+			try {
+				rmSync(filePath, { force: true });
+			} catch {
+				// ignore
+			}
+		} else {
+			writeJsonAtomic(filePath, remaining);
+		}
+	}
+	return matched;
+}
+
+function isUrgentPending(item: PendingMessage): boolean {
+	return Boolean(item.direct || item.kind === "ask" || item.kind === "steer");
+}
+
+function formatPendingItem(item: PendingMessage): string {
+	const chTag = item.channel ? ` [#${item.channel}]` : "";
+	if (item.direct) {
+		const isRequest = item.kind === "ask" || item.kind === "steer";
+		const lines = [`[peer-bus #${item.id} ${item.kind}${chTag} from ${item.from_name} (direct)]`, item.text];
+		if (isRequest) {
+			lines.push(`Reply via peer-bus MCP tool \`peer_send\` with \`reply_to: ${item.id}\`.`);
+		}
+		return lines.join("\n");
+	}
+	const suffix =
+		item.kind === "ask" || item.kind === "steer"
+			? ` (reply via peer_send with reply_to=${item.id})`
+			: "";
+	return `#${item.id} ${item.kind}${chTag} from ${item.from_name} (broadcast): ${item.text}${suffix}`;
+}
+
+/**
+ * Decide whether an unread bus message should proactively wake an idle `agy` conversation
+ * vs wait in `pending-<id>.json` for the next `PreInvocation`.
+ */
+export function shouldPushAgyMessage(
+	row: MessageRow,
+	sessionId: string,
+	subscribedChannels: readonly string[] | null | undefined,
+	pushBroadcasts = false,
+): boolean {
+	if (row.from_id === sessionId) return false;
+	if (row.to_id === sessionId) return true;
+	if (row.kind === "ask" || row.kind === "steer") return true;
+	if (
+		row.channel &&
+		Array.isArray(subscribedChannels) &&
+		subscribedChannels.length > 0 &&
+		channelMatchesSubscription(row.channel, subscribedChannels)
+	) {
+		return true;
+	}
+	return pushBroadcasts;
 }
 
 export function formatPushMessage(row: MessageRow): { title: string; content: string } {
@@ -439,32 +533,54 @@ export function formatPushMessage(row: MessageRow): { title: string; content: st
 	return { title, content: lines.join("\n") };
 }
 
-export function deliverViaAgentApi(
+function deliverViaAgentApiWithResult(
 	agentApiBin: string,
 	conversationId: string,
 	row: MessageRow,
 	env: NodeJS.ProcessEnv = process.env,
-): boolean {
+): { ok: boolean; error?: string } {
 	const { title, content } = formatPushMessage(row);
 	const res = spawnSync(agentApiBin, ["send-message", `--title=${title}`, conversationId, content], {
 		env,
 		encoding: "utf8",
 		timeout: 15_000,
 	});
-	return res.status === 0;
+	if (res.status === 0) return { ok: true };
+	const detail = (res.stderr || res.stdout || res.error?.message || `exit ${res.status ?? "null"}`)
+		.replace(/\s+/g, " ")
+		.trim()
+		.slice(0, 240);
+	return { ok: false, error: detail };
 }
 
-export async function deliverViaAgyCli(
+export function deliverViaAgentApi(
+	agentApiBin: string,
+	conversationId: string,
+	row: MessageRow,
+	env: NodeJS.ProcessEnv = process.env,
+): boolean {
+	return deliverViaAgentApiWithResult(agentApiBin, conversationId, row, env).ok;
+}
+
+async function deliverViaAgyCliWithResult(
 	agyBin: string,
 	conversationId: string,
 	row: MessageRow,
 	env: NodeJS.ProcessEnv = process.env,
-): Promise<boolean> {
+	cwd?: string,
+): Promise<{ ok: boolean; error?: string }> {
 	const { content } = formatPushMessage(row);
-	return await new Promise<boolean>((resolveDeliver) => {
+	return await new Promise<{ ok: boolean; error?: string }>((resolveDeliver) => {
+		const validCwd = cwd && existsSync(cwd) ? cwd : undefined;
 		const child = spawn(agyBin, ["--resume", conversationId, "-p", content], {
 			env,
-			stdio: "ignore",
+			...(validCwd ? { cwd: validCwd } : {}),
+			stdio: ["ignore", "ignore", "pipe"],
+		});
+		let errText = "";
+		child.stderr?.setEncoding("utf8");
+		child.stderr?.on("data", (chunk: string) => {
+			if (errText.length < 512) errText += chunk;
 		});
 		const timer = setTimeout(() => {
 			try {
@@ -472,18 +588,32 @@ export async function deliverViaAgyCli(
 			} catch {
 				// ignore
 			}
-			resolveDeliver(false);
+			resolveDeliver({ ok: false, error: "timed out after 120s" });
 		}, 120_000);
 		timer.unref?.();
-		child.once("error", () => {
+		child.once("error", (err) => {
 			clearTimeout(timer);
-			resolveDeliver(false);
+			resolveDeliver({ ok: false, error: err.message });
 		});
 		child.once("exit", (code) => {
 			clearTimeout(timer);
-			resolveDeliver(code === 0);
+			if (code === 0) resolveDeliver({ ok: true });
+			else {
+				const clipped = errText.replace(/\s+/g, " ").trim().slice(0, 240);
+				resolveDeliver({ ok: false, error: clipped || `exit ${code ?? "null"}` });
+			}
 		});
 	});
+}
+
+export async function deliverViaAgyCli(
+	agyBin: string,
+	conversationId: string,
+	row: MessageRow,
+	env: NodeJS.ProcessEnv = process.env,
+	cwd?: string,
+): Promise<boolean> {
+	return (await deliverViaAgyCliWithResult(agyBin, conversationId, row, env, cwd)).ok;
 }
 
 function logAgyDebug(stateDir: string, message: string): void {
@@ -530,9 +660,11 @@ function spawnDetachedWatcher(
 	if (storeConfig.envFile) args.push("--env-file", storeConfig.envFile);
 
 	try {
+		const validCwd = cwd && existsSync(cwd) ? cwd : undefined;
 		const child = spawn(process.execPath, args, {
 			detached: true,
 			stdio: "ignore",
+			...(validCwd ? { cwd: validCwd } : {}),
 			env: { ...process.env },
 		});
 		child.unref();
@@ -571,15 +703,29 @@ export async function handleAgyHookPayload(
 	if (!conversationId) return {};
 
 	const stateDir = options.stateDir ?? STATE_DIR;
-	const rawCwd = payload.cwd?.trim() || payload.workspacePaths?.[0]?.trim() || "";
+	const sessionStatePath = join(agyStateDir(stateDir), `session-${safeId(conversationId)}.json`);
+	const prevState = readJsonSafe<AgySessionState>(sessionStatePath);
+
+	const geminiConfigDir = resolve(join(homedir(), ".gemini", "config"));
+	const rawPayloadCwd = payload.cwd?.trim() || "";
+	const workspaceCwd = payload.workspacePaths?.[0]?.trim() || "";
+	// Never let hooks.json's own `~/.gemini/config` working dir overwrite a conversation's real workspace cwd
+	const payloadCwd =
+		rawPayloadCwd && resolve(rawPayloadCwd) !== geminiConfigDir
+			? rawPayloadCwd
+			: workspaceCwd && resolve(workspaceCwd) !== geminiConfigDir
+				? workspaceCwd
+				: rawPayloadCwd || workspaceCwd;
+	const isHooksConfigDir = payloadCwd ? resolve(payloadCwd) === geminiConfigDir : false;
+	const rawCwd =
+		isHooksConfigDir && prevState?.cwd && resolve(prevState.cwd) !== geminiConfigDir
+			? prevState.cwd
+			: payloadCwd || prevState?.cwd || "";
 	const cwd = rawCwd || homedir();
-	const model = payload.modelName?.trim() || null;
+	const model = payload.modelName?.trim() || prevState?.model || null;
 	const event = payload.hookEventName?.trim() || "";
 	const me = agySessionIdentity(conversationId, rawCwd || "agy", model);
 	me.cwd = cwd;
-
-	const sessionStatePath = join(agyStateDir(stateDir), `session-${safeId(conversationId)}.json`);
-	const prevState = readJsonSafe<AgySessionState>(sessionStatePath);
 
 	let label: string | null = prevState?.label ?? null;
 	if (!label && payload.lastUserInput && payload.lastUserInput !== prevState?.lastPrompt) {
@@ -612,7 +758,45 @@ export async function handleAgyHookPayload(
 	try {
 		await store.migrate();
 
+		const watchPid = readPidFile(join(agyStateDir(stateDir), `watch-${safeId(conversationId)}.pid`));
+		const watcherActive = (watchPid !== null && pidAlive(watchPid)) || isSidecarRunning(stateDir);
+
 		if (event === "Stop") {
+			const stopReason = payload.terminationReason?.trim() ?? "";
+			const canContinue =
+				!isQuiet() &&
+				!payload.continuationActive &&
+				!NON_CONTINUABLE_STOP_REASONS.has(stopReason);
+			if (canContinue) {
+				const urgentLines: string[] = [];
+				const urgentPending = drainQueuedMessages(conversationId, stateDir, isUrgentPending);
+				for (const item of urgentPending) {
+					urgentLines.push(formatPendingItem(item));
+				}
+				if (!watcherActive) {
+					await store.initCursor(AGY_READER, me.id);
+					const unread = await store.poll(AGY_READER, me.id, 10);
+					const nonUrgent: MessageRow[] = [];
+					for (const row of unread) {
+						if (row.from_id === me.id) continue;
+						if (row.to_id === me.id || row.kind === "ask" || row.kind === "steer") {
+							urgentLines.push(formatMessage(row, me.id));
+						} else {
+							nonUrgent.push(row);
+						}
+					}
+					if (nonUrgent.length > 0) {
+						queuePendingMessages(conversationId, nonUrgent, stateDir, me.id);
+					}
+				}
+				if (urgentLines.length > 0) {
+					await store.heartbeat(me, label !== null ? { status: "working", label } : { status: "working" });
+					return {
+						decision: "continue",
+						reason: `[peer-bus] Incoming peer message(s) for ${me.name}:\n\n${urgentLines.join("\n\n")}`,
+					};
+				}
+			}
 			await store.heartbeat(me, label !== null ? { status: "idle", label } : { status: "idle" });
 			return {};
 		}
@@ -642,16 +826,13 @@ export async function handleAgyHookPayload(
 
 		const injectLines: string[] = [];
 
-		// 1. Drain any broadcasts queued by agy-watch / agy-sidecar so they surface on this turn
-		const queued = drainQueuedBroadcasts(conversationId, stateDir);
+		// 1. Drain any pending messages queued by agy-watch / agy-sidecar (broadcasts + any failed push fallback)
+		const queued = drainQueuedMessages(conversationId, stateDir);
 		for (const item of queued) {
-			const chTag = item.channel ? ` [#${item.channel}]` : "";
-			injectLines.push(`#${item.id} ${item.kind}${chTag} from ${item.from_name} (broadcast): ${item.text}`);
+			injectLines.push(formatPendingItem(item));
 		}
 
 		// 2. If no background watcher/sidecar is active, poll unread messages directly here
-		const watchPid = readPidFile(join(agyStateDir(stateDir), `watch-${safeId(conversationId)}.pid`));
-		const watcherActive = (watchPid !== null && pidAlive(watchPid)) || isSidecarRunning(stateDir);
 		if (!watcherActive) {
 			await store.initCursor(AGY_READER, me.id);
 			const unread = await store.poll(AGY_READER, me.id, 10);
@@ -748,6 +929,7 @@ export async function runAgyWatch(
 		let lastBeat = 0;
 		let lastLiveness = 0;
 		let consecutiveLsFailures = 0;
+		let subscribedChannels: string[] | null = null;
 
 		while (!stopping) {
 			const now = Date.now();
@@ -782,34 +964,63 @@ export async function runAgyWatch(
 					await store.heartbeat(me, {
 						label: latestState?.label ?? undefined,
 					});
+					const mine = (await store.findSessions(me.id)).find((s) => s.id === me.id);
+					subscribedChannels = mine?.channels ?? null;
 				} catch {
 					// transient store errors should not kill watcher
 				}
 			}
 
-			// Poll unread messages and push direct messages immediately
+			// Poll unread messages and push direct / request / subscribed-channel messages immediately
 			if (!isQuiet()) {
 				try {
 					const rows = await store.poll(AGY_READER, me.id, 10);
-					const queuedBroadcasts: MessageRow[] = [];
-					for (const row of rows) {
-						if (row.from_id === me.id) continue;
-						const isDirect = row.to_id === me.id;
-						if (isDirect || pushBroadcasts) {
-							if (useAgentApi && agentApi) {
-								deliverViaAgentApi(agentApi, conversationId, row);
-							} else if (agyBin) {
-								await deliverViaAgyCli(agyBin, conversationId, row);
-							}
-						} else {
-							queuedBroadcasts.push(row);
+					if (rows.length > 0 && subscribedChannels === null) {
+						try {
+							const mine = (await store.findSessions(me.id)).find((s) => s.id === me.id);
+							subscribedChannels = mine?.channels ?? null;
+						} catch {
+							// best effort
 						}
 					}
-					if (queuedBroadcasts.length > 0) {
-						queueBroadcasts(conversationId, queuedBroadcasts, stateDir);
+					const toQueue: MessageRow[] = [];
+					const latestState = readJsonSafe<AgySessionState>(sessionStatePath);
+					const pushCwd = latestState?.cwd || options.cwd;
+					for (const row of rows) {
+						if (row.from_id === me.id) continue;
+						if (shouldPushAgyMessage(row, me.id, subscribedChannels, pushBroadcasts)) {
+							const transport = useAgentApi && agentApi ? "agentapi" : "agy-cli";
+							const res =
+								useAgentApi && agentApi
+									? deliverViaAgentApiWithResult(agentApi, conversationId, row)
+									: agyBin
+										? await deliverViaAgyCliWithResult(agyBin, conversationId, row, process.env, pushCwd)
+										: { ok: false, error: "no push transport available" };
+							if (res.ok) {
+								logAgyDebug(
+									stateDir,
+									`delivered msg=#${row.id} conv=${conversationId.slice(0, 8)} transport=${transport}`,
+								);
+							} else {
+								logAgyDebug(
+									stateDir,
+									`deliver-failed msg=#${row.id} conv=${conversationId.slice(0, 8)} transport=${transport} err=${res.error ?? "unknown"}`,
+								);
+								// Never drop failed pushes — re-queue for PreInvocation / Stop hook catch-up
+								toQueue.push(row);
+							}
+						} else {
+							toQueue.push(row);
+						}
 					}
-				} catch {
-					// retry next poll cycle
+					if (toQueue.length > 0) {
+						queuePendingMessages(conversationId, toQueue, stateDir, me.id);
+					}
+				} catch (error) {
+					logAgyDebug(
+						stateDir,
+						`poll-error conv=${conversationId.slice(0, 8)} err=${error instanceof Error ? error.message : String(error)}`,
+					);
 				}
 			}
 
@@ -843,8 +1054,10 @@ export async function runAgySidecarTick(
 	const sessions = await store.listSessions(100);
 	const localAgy = sessions.filter((s) => s.agent === "agy" && s.host === host && s.id.startsWith("agy:"));
 	const known = new Map<string, string>();
+	const channelsBySession = new Map<string, string[] | null>();
 	for (const s of localAgy) {
 		known.set(s.id, s.id.slice("agy:".length));
+		channelsBySession.set(s.id, s.channels ?? null);
 	}
 	try {
 		const files = readdirSync(agyStateDir(stateDir));
@@ -867,18 +1080,30 @@ export async function runAgySidecarTick(
 		if (shouldStop()) break;
 		await store.initCursor(AGY_READER, sessionId);
 		const rows = await store.poll(AGY_READER, sessionId, 10, { materialize: false });
-		const queuedBroadcasts: MessageRow[] = [];
+		const toQueue: MessageRow[] = [];
+		const subs = channelsBySession.get(sessionId);
 		for (const row of rows) {
 			if (row.from_id === sessionId) continue;
-			const isDirect = row.to_id === sessionId;
-			if (isDirect || pushBroadcasts) {
-				deliverViaAgentApi(agentApi, conversationId, row);
+			if (shouldPushAgyMessage(row, sessionId, subs, pushBroadcasts)) {
+				const res = deliverViaAgentApiWithResult(agentApi, conversationId, row);
+				if (res.ok) {
+					logAgyDebug(
+						stateDir,
+						`delivered msg=#${row.id} conv=${conversationId.slice(0, 8)} transport=agentapi-sidecar`,
+					);
+				} else {
+					logAgyDebug(
+						stateDir,
+						`deliver-failed msg=#${row.id} conv=${conversationId.slice(0, 8)} transport=agentapi-sidecar err=${res.error ?? "unknown"}`,
+					);
+					toQueue.push(row);
+				}
 			} else {
-				queuedBroadcasts.push(row);
+				toQueue.push(row);
 			}
 		}
-		if (queuedBroadcasts.length > 0) {
-			queueBroadcasts(conversationId, queuedBroadcasts, stateDir);
+		if (toQueue.length > 0) {
+			queuePendingMessages(conversationId, toQueue, stateDir, sessionId);
 		}
 	}
 }

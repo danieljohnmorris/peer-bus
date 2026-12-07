@@ -414,7 +414,7 @@ function packageVersion(packageRoot: string): string {
 	} catch {
 		// fall back to default
 	}
-	return "1.4.0";
+	return "1.4.1";
 }
 
 function resolveMcpCommand(
@@ -1047,7 +1047,7 @@ const AGY_RULE_CONTENT = [
 	"",
 	"You are connected to **peer-bus**, a shared message bus and live roster for coding agents (Claude Code, Codex, Cursor, OpenCode, Antigravity, omp, etc.).",
 	"",
-	"- Incoming direct peer messages (`[peer-bus #id ...]`) are pushed automatically; reply using the `peer-bus` MCP tool `peer_send` with `reply_to: <id>` when asked a question or given a steer.",
+	"- Incoming peer messages (`[peer-bus #id ...]`) — direct messages, `ask`/`steer` requests, and subscribed `#channel` messages — are pushed automatically; reply using the `peer-bus` MCP tool `peer_send` with `reply_to: <id>` when asked a question or given a steer, or use `peer_react` for lightweight non-waking acks.",
 	"- Use `peer_sessions` to see live peer sessions, `peer_label` to advertise your task and/or subscribe to channels, `peer_send` / `peer_ask` (supporting `#channel`, labels, `reply_to` threads, `deliver_in_seconds`, and bounded `attachments`) to message peers, `peer_receive` (with `channel`/`thread_id`/`labels`/`search`/`attachment_index`) to read traffic, `peer_tasks` to create/claim/complete shared tasks with leases & dependencies, `peer_schedule` to manage deferred messages, and `peer_react` for lightweight non-waking acks without waking idle peers.",
 	"- Never send secrets, tokens, or credentials over `peer-bus`.",
 	"",
@@ -1068,6 +1068,10 @@ function agyRulePath(homeDir: string): string {
 
 function agySidecarPath(homeDir: string): string {
 	return join(homeDir, ".gemini", "config", "sidecars", "peer-bus", "sidecar.json");
+}
+
+function agyConfigPath(homeDir: string): string {
+	return join(homeDir, ".gemini", "config", "config.json");
 }
 
 function setupAgyExtras(
@@ -1115,13 +1119,42 @@ function setupAgyExtras(
 		description: "Push incoming peer-bus messages directly into idle Antigravity conversations via agentapi.",
 		command,
 		args: [...cliBaseArgs, "agy-sidecar", ...storeArgs],
-		restart_policy: "on-failure",
+		restart_policy: "always",
 	};
 	const loadedSidecar = readJsonObject(sidecarPath);
 	if (!loadedSidecar.ok || !loadedSidecar.existed || !deepEqual(loadedSidecar.data, desiredSidecar)) {
 		changed = true;
 		if (!dryRun) {
 			writeAtomic(sidecarPath, `${JSON.stringify(desiredSidecar, null, 2)}\n`);
+		}
+	}
+
+	// 4. Enable sidecar in `~/.gemini/config/config.json` (Antigravity disables sidecars by default)
+	const cfgPath = agyConfigPath(homeDir);
+	const loadedCfg = readJsonObject(cfgPath);
+	if (!loadedCfg.ok) return { ok: false, changed: false, error: loadedCfg.error };
+	const prevSidecars =
+		loadedCfg.data.sidecars && typeof loadedCfg.data.sidecars === "object" && !Array.isArray(loadedCfg.data.sidecars)
+			? (loadedCfg.data.sidecars as Record<string, unknown>)
+			: {};
+	const prevPeerBusSidecar =
+		prevSidecars["peer-bus"] &&
+		typeof prevSidecars["peer-bus"] === "object" &&
+		!Array.isArray(prevSidecars["peer-bus"])
+			? (prevSidecars["peer-bus"] as Record<string, unknown>)
+			: {};
+	const desiredPeerBusSidecar = { ...prevPeerBusSidecar, enabled: true };
+	if (!deepEqual(prevSidecars["peer-bus"], desiredPeerBusSidecar)) {
+		changed = true;
+		if (!dryRun) {
+			const nextCfg = {
+				...loadedCfg.data,
+				sidecars: {
+					...prevSidecars,
+					"peer-bus": desiredPeerBusSidecar,
+				},
+			};
+			writeAtomic(cfgPath, `${JSON.stringify(nextCfg, null, 2)}\n`);
 		}
 	}
 
@@ -1155,6 +1188,24 @@ function removeAgyExtras(homeDir: string, dryRun: boolean): { ok: boolean; remov
 	if (existsSync(sidecarPath)) {
 		removedAny = true;
 		if (!dryRun) rmSync(sidecarPath, { force: true });
+	}
+
+	const cfgPath = agyConfigPath(homeDir);
+	if (existsSync(cfgPath)) {
+		const loaded = readJsonObject(cfgPath);
+		if (!loaded.ok) return { ok: false, removedAny: false, error: loaded.error };
+		const sidecars = loaded.data.sidecars;
+		if (sidecars && typeof sidecars === "object" && !Array.isArray(sidecars) && "peer-bus" in sidecars) {
+			removedAny = true;
+			if (!dryRun) {
+				const nextSidecars = { ...(sidecars as Record<string, unknown>) };
+				delete nextSidecars["peer-bus"];
+				const nextCfg = { ...loaded.data };
+				if (Object.keys(nextSidecars).length === 0) delete nextCfg.sidecars;
+				else nextCfg.sidecars = nextSidecars;
+				writeAtomic(cfgPath, `${JSON.stringify(nextCfg, null, 2)}\n`);
+			}
+		}
 	}
 
 	return { ok: true, removedAny };
@@ -1632,8 +1683,32 @@ function inspectHarnessHealth(
 		const loadedHooks = readJsonObject(agyHooksPath(homeDir));
 		const hasHooks = loadedHooks.ok && Boolean(loadedHooks.data["peer-bus"]);
 		const hasRule = existsSync(agyRulePath(homeDir));
-		const extras = [hasHooks ? "hooks" : null, hasRule ? "rule" : null].filter(Boolean);
-		const suffix = extras.length > 0 ? ` (+ ${extras.join(", ")})` : " (no push hooks — re-run peer-bus setup)";
+		const hasSidecar = existsSync(agySidecarPath(homeDir));
+		const loadedCfg = readJsonObject(agyConfigPath(homeDir));
+		const cfgSidecars =
+			loadedCfg.ok &&
+			loadedCfg.data.sidecars &&
+			typeof loadedCfg.data.sidecars === "object" &&
+			!Array.isArray(loadedCfg.data.sidecars)
+				? (loadedCfg.data.sidecars as Record<string, unknown>)
+				: {};
+		const peerBusSidecar = cfgSidecars["peer-bus"];
+		const sidecarEnabled = Boolean(
+			peerBusSidecar &&
+				typeof peerBusSidecar === "object" &&
+				!Array.isArray(peerBusSidecar) &&
+				(peerBusSidecar as Record<string, unknown>).enabled === true,
+		);
+		const extras = [
+			hasHooks ? "hooks" : null,
+			hasRule ? "rule" : null,
+			hasSidecar ? (sidecarEnabled ? "sidecar enabled" : "sidecar disabled in config.json") : null,
+		].filter(Boolean);
+		const needsFix = !hasHooks || (hasSidecar && !sidecarEnabled);
+		const suffix =
+			extras.length > 0
+				? ` (+ ${extras.join(", ")}${needsFix ? " — re-run peer-bus setup" : ""})`
+				: " (no push hooks — re-run peer-bus setup)";
 		return { harness, configPath, detected: true, configured: true, healthy: true, detail: `${check.detail}${suffix}` };
 	}
 	return { harness, configPath, detected: true, configured: true, ...check };

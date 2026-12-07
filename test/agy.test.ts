@@ -11,9 +11,11 @@ import {
 	handleAgyHookPayload,
 	parseHostPort,
 	resolveActiveAgySession,
+	runAgySidecarTick,
+	shouldPushAgyMessage,
 	updateAgySessionLabel,
 } from "../src/agy.ts";
-import { runSetup, runUninstall } from "../src/setup.ts";
+import { runDoctor, runSetup, runUninstall } from "../src/setup.ts";
 import { createStore } from "../src/store/index.ts";
 
 const tempDirs: string[] = [];
@@ -171,12 +173,13 @@ describe("Antigravity (agy) hooks & push helpers", () => {
 		expect(chPushed.content).toContain("[#auth/api]");
 	});
 
-	test("setup/uninstall manages agy hooks.json, rule, and sidecar while preserving user hooks", () => {
+	test("setup/uninstall manages agy hooks.json, rule, sidecar.json, and config.json sidecars while preserving user keys", async () => {
 		const homeDir = makeTempDir("peer-bus-agy-setup-");
 		const pkgRoot = makeTempDir("peer-bus-agy-pkg-");
+		const dbPath = join(makeTempDir("peer-bus-agy-db-"), "bus.sqlite");
 		mkdirSync(join(pkgRoot, "dist"), { recursive: true });
 		mkdirSync(join(pkgRoot, "src"), { recursive: true });
-		writeFileSync(join(pkgRoot, "package.json"), JSON.stringify({ name: "peer-bus", version: "1.2.0" }));
+		writeFileSync(join(pkgRoot, "package.json"), JSON.stringify({ name: "peer-bus", version: "1.4.1" }));
 		writeFileSync(join(pkgRoot, "dist", "mcp.js"), "#!/usr/bin/env node\n");
 		writeFileSync(join(pkgRoot, "dist", "bus.js"), "#!/usr/bin/env node\n");
 
@@ -184,6 +187,10 @@ describe("Antigravity (agy) hooks & push helpers", () => {
 		writeFileSync(
 			join(homeDir, ".gemini", "config", "hooks.json"),
 			JSON.stringify({ "my-custom-hook": { Stop: [{ type: "command", command: "echo hi" }] } }, null, 2),
+		);
+		writeFileSync(
+			join(homeDir, ".gemini", "config", "config.json"),
+			JSON.stringify({ plugins: ["foo"], sidecars: { other: { enabled: true } } }, null, 2),
 		);
 
 		const env = {
@@ -208,9 +215,32 @@ describe("Antigravity (agy) hooks & push helpers", () => {
 		);
 		const sidecar = JSON.parse(
 			readFileSync(join(homeDir, ".gemini", "config", "sidecars", "peer-bus", "sidecar.json"), "utf8"),
-		) as { args: string[] };
+		) as { args: string[]; restart_policy: string };
 		expect(sidecar.args).toContain("agy-sidecar");
+		expect(sidecar.restart_policy).toBe("always");
 
+		// config.json enables sidecars["peer-bus"] while preserving plugins and other sidecars
+		const cfgAfterSetup = JSON.parse(readFileSync(join(homeDir, ".gemini", "config", "config.json"), "utf8")) as {
+			plugins: string[];
+			sidecars: Record<string, { enabled?: boolean }>;
+		};
+		expect(cfgAfterSetup.plugins).toEqual(["foo"]);
+		expect(cfgAfterSetup.sidecars.other?.enabled).toBe(true);
+		expect(cfgAfterSetup.sidecars["peer-bus"]?.enabled).toBe(true);
+
+		// doctor reports sidecar enabled, and warns when disabled in config.json
+		const docEnabled = await runDoctor({ backend: "sqlite", path: dbPath }, env);
+		expect(docEnabled.harnesses.find((h) => h.harness === "agy")?.detail).toContain("sidecar enabled");
+
+		writeFileSync(
+			join(homeDir, ".gemini", "config", "config.json"),
+			JSON.stringify({ plugins: ["foo"], sidecars: { other: { enabled: true } } }, null, 2),
+		);
+		const docDisabled = await runDoctor({ backend: "sqlite", path: dbPath }, env);
+		expect(docDisabled.harnesses.find((h) => h.harness === "agy")?.detail).toContain("sidecar disabled in config.json");
+
+		// Re-run setup restores enabled: true; uninstall removes peer-bus sidecar entry cleanly
+		runSetup({ only: ["agy"] }, env);
 		const uninstalled = runUninstall({ only: ["agy"] }, env);
 		expect(uninstalled[0]?.status).toBe("removed");
 		const hooksAfter = JSON.parse(readFileSync(join(homeDir, ".gemini", "config", "hooks.json"), "utf8")) as Record<
@@ -221,6 +251,152 @@ describe("Antigravity (agy) hooks & push helpers", () => {
 		expect(hooksAfter["peer-bus"]).toBeUndefined();
 		expect(existsSync(join(homeDir, ".gemini", "config", "rules", "peer-bus.md"))).toBe(false);
 		expect(existsSync(join(homeDir, ".gemini", "config", "sidecars", "peer-bus", "sidecar.json"))).toBe(false);
+		const cfgAfterUninstall = JSON.parse(readFileSync(join(homeDir, ".gemini", "config", "config.json"), "utf8")) as {
+			plugins: string[];
+			sidecars: Record<string, unknown>;
+		};
+		expect(cfgAfterUninstall.plugins).toEqual(["foo"]);
+		expect(cfgAfterUninstall.sidecars.other).toBeDefined();
+		expect(cfgAfterUninstall.sidecars["peer-bus"]).toBeUndefined();
+	});
+
+	test("shouldPushAgyMessage wakes on DMs, ask/steer broadcasts, and subscribed channels while queuing routine notes", () => {
+		const base = {
+			id: 1,
+			ts: "2026-12-07T00:00:00Z",
+			from_id: "peer-1",
+			from_name: "peer@h#1",
+			to_id: null as string | null,
+			kind: "note" as const,
+			text: "hi",
+			reply_to: null,
+			channel: null as string | null,
+			thread_id: 1,
+			labels: {},
+			meta: {},
+		};
+		const me = "agy:conv-1";
+		expect(shouldPushAgyMessage({ ...base, to_id: me }, me, null, false)).toBe(true);
+		expect(shouldPushAgyMessage({ ...base, from_id: me, to_id: me }, me, null, true)).toBe(false);
+		expect(shouldPushAgyMessage({ ...base, kind: "ask" }, me, null, false)).toBe(true);
+		expect(shouldPushAgyMessage({ ...base, kind: "steer" }, me, null, false)).toBe(true);
+		expect(shouldPushAgyMessage({ ...base, channel: "auth/api" }, me, ["auth"], false)).toBe(true);
+		expect(shouldPushAgyMessage({ ...base, channel: "dev" }, me, ["auth"], false)).toBe(false);
+		expect(shouldPushAgyMessage(base, me, null, false)).toBe(false);
+		expect(shouldPushAgyMessage(base, me, null, true)).toBe(true);
+	});
+
+	test("failed sidecar push re-queues DM without loss, logs error, and Stop hook continues without looping", async () => {
+		const dir = makeTempDir("peer-bus-agy-lossless-");
+		const stateDir = join(dir, "state");
+		const dbPath = join(dir, "bus.sqlite");
+		const workDir = join(dir, "my-app");
+		const binDir = join(dir, "bin");
+		mkdirSync(workDir, { recursive: true });
+		mkdirSync(binDir, { recursive: true });
+
+		// Mock failing agentapi binary
+		const failingAgentApi = join(binDir, "agentapi");
+		writeFileSync(failingAgentApi, "#!/bin/sh\necho 'connection refused to LS' >&2\nexit 1\n", { mode: 0o755 });
+		chmodSync(failingAgentApi, 0o755);
+
+		const storeCfg = { backend: "sqlite", path: dbPath };
+		const convId = "11112222-3333-4444-5555-666677778888";
+
+		await handleAgyHookPayload(
+			{ hookEventName: "SessionStart", conversationId: convId, cwd: workDir, modelName: "gemini-4" },
+			storeCfg,
+			{ stateDir, spawnWatcher: false },
+		);
+
+		const store = createStore(storeCfg);
+		try {
+			await store.migrate();
+			const sender = { id: "omp-1", name: "omp@h#1", host: "h", agent: "omp", cwd: workDir };
+			await store.heartbeat(sender, { status: "working" });
+			const dm = await store.send(sender, `agy:${convId}`, "ask", "Did PR 42 pass CI?");
+			// Also send a non-urgent routine broadcast note
+			await store.send(sender, "all", "note", "Routine status broadcast");
+
+			// Sidecar tick attempts push via failing agentapi -> must NOT lose the DM!
+			const sessions = await store.listSessions(10);
+			const agyHost = sessions.find((s) => s.id === `agy:${convId}`)!.host;
+			await runAgySidecarTick(store, failingAgentApi, agyHost, stateDir, false);
+
+			// Error must be logged in watch.log
+			const watchLog = readFileSync(join(stateDir, "agy", "watch.log"), "utf8");
+			expect(watchLog).toContain(`deliver-failed msg=#${dm.id}`);
+			expect(watchLog).toContain("connection refused to LS");
+		} finally {
+			await store.close();
+		}
+
+		// Stop hook with continuationActive=true MUST NOT loop
+		const noLoop = await handleAgyHookPayload(
+			{
+				hookEventName: "Stop",
+				conversationId: convId,
+				cwd: workDir,
+				continuationActive: true,
+				terminationReason: "NO_TOOL_CALL",
+			},
+			storeCfg,
+			{ stateDir, spawnWatcher: false },
+		);
+		expect(noLoop).toEqual({});
+
+		// Stop hook with USER_CANCELED MUST NOT force-continue
+		const canceled = await handleAgyHookPayload(
+			{
+				hookEventName: "Stop",
+				conversationId: convId,
+				cwd: workDir,
+				continuationActive: false,
+				terminationReason: "USER_CANCELED",
+			},
+			storeCfg,
+			{ stateDir, spawnWatcher: false },
+		);
+		expect(canceled).toEqual({});
+
+		// Stop hook with normal NO_TOOL_CALL & !continuationActive catches up the failed-push DM as (direct)!
+		const cont = (await handleAgyHookPayload(
+			{
+				hookEventName: "Stop",
+				conversationId: convId,
+				cwd: workDir,
+				continuationActive: false,
+				terminationReason: "NO_TOOL_CALL",
+			},
+			storeCfg,
+			{ stateDir, spawnWatcher: false },
+		)) as { decision?: string; reason?: string };
+		expect(cont.decision).toBe("continue");
+		expect(cont.reason).toContain("(direct)");
+		expect(cont.reason).toContain("Did PR 42 pass CI?");
+		// Routine broadcast note was NOT forced into Stop continuation; stays queued for next PreInvocation!
+		expect(cont.reason).not.toContain("Routine status broadcast");
+
+		const nextPre = await handleAgyHookPayload(
+			{ hookEventName: "PreInvocation", conversationId: convId, cwd: workDir },
+			storeCfg,
+			{ stateDir, spawnWatcher: false },
+		);
+		const steps = nextPre.injectSteps as Array<{ systemMessage: { systemMessage: string } }>;
+		expect(steps).toHaveLength(1);
+		expect(steps[0]!.systemMessage.systemMessage).toContain("Routine status broadcast");
+		expect(steps[0]!.systemMessage.systemMessage).not.toContain("Did PR 42 pass CI?");
+
+		// Hook invoked with `~/.gemini/config` cwd MUST NOT clobber the conversation's real workspace name (`my-app@`)
+		const geminiCfgDir = join(process.env.HOME ?? tmpdir(), ".gemini", "config");
+		await handleAgyHookPayload(
+			{ hookEventName: "Stop", conversationId: convId, cwd: geminiCfgDir, terminationReason: "NO_TOOL_CALL" },
+			storeCfg,
+			{ stateDir, spawnWatcher: false },
+		);
+		const bound = resolveActiveAgySession(workDir, stateDir, {});
+		expect(bound?.name).toContain("my-app@");
+		expect(bound?.name).not.toContain("config@");
 	});
 
 	test("e2e: hook-managed MCP avoids ghost registration and agy-watch pushes direct messages via agentapi", async () => {

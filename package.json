@@ -1,7 +1,7 @@
 {
   "name": "peer-bus",
   "mcpName": "io.github.danieljohnmorris/peer-bus",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "Shared message bus, live roster, claimable task queue, channels/threads, schedules, non-waking reactions, bounded attachments, and local web inspector for coding agents (Claude Code, Codex, Cursor, OpenCode, Antigravity, VS Code, Claude Desktop, omp)",
   "type": "module",
   "main": "src/index.ts",
