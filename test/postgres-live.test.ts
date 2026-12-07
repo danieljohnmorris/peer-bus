@@ -5,8 +5,12 @@
  * and locally whenever `PEER_BUS_TEST_PG_URL` is exported under Bun (`Bun.SQL`).
  * Cleanly skips under Node or when `PEER_BUS_TEST_PG_URL` is unset.
  */
+import { EventEmitter } from "node:events";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "vitest";
+import { prepareAttachments } from "../src/attachments.ts";
 import { PostgresBusStore } from "../src/store/postgres.ts";
+import { createUiHandler, type UiRequestHandler } from "../src/ui.ts";
 
 const pgUrl = process.env.PEER_BUS_TEST_PG_URL?.trim();
 const hasBunSql =
@@ -191,5 +195,98 @@ describeLivePg("Real Postgres integration suite (PEER_BUS_TEST_PG_URL)", () => {
 
 		const latest = await store.latestEventSeq();
 		expect(latest).toBeGreaterThan(0);
+	});
+
+	test("attachments round-trip, UI snapshot + download, and pruneAll work on real Postgres", async () => {
+		const alice = { id: "pg-att-a", name: "alice@ci#1", host: "ci", agent: "opencode" };
+		const bob = { id: "pg-att-b", name: "bob@ci#2", host: "ci", agent: "hermes" };
+		await store.heartbeat(alice, { status: "working", label: "pg-attachments" });
+		await store.heartbeat(bob, { status: "idle" });
+
+		// 1. Bounded attachment upload & exact byte/SHA-256 retrieval on real Postgres
+		const payloadText = "trace line 1\ntrace line 2\nsha-check-ok\n";
+		const prepared = prepareAttachments([{ text: payloadText, name: "trace.log" }], {
+			allowSymlinks: false,
+			allowSensitive: false,
+		});
+		const sent = await store.send(alice, "#pg-verify", "note", "Attached live PG trace", {
+			attachments: prepared,
+		});
+		const loadedAtt = await store.getAttachmentData(sent.id, 0);
+		expect(loadedAtt).not.toBeNull();
+		expect(loadedAtt!.meta.name).toBe("trace.log");
+		expect(loadedAtt!.meta.sha256).toBe(prepared[0]!.sha256);
+		expect(loadedAtt!.data.toString("utf8")).toBe(payloadText);
+
+		// Seed a waiting_human task so UI snapshot includes approval state
+		const task = await store.createTask(alice, { title: "Approve PG deploy", channel: "pg-verify" });
+		const claimed = await store.claimTask(alice, { id: task.id });
+		await store.holdTask(task.id, claimed!.epoch, alice, "Ready for prod?");
+
+		// 2. Local UI handler against real Postgres (/api/snapshot + /api/attachments/:id/:idx)
+		const invoke = async (handler: UiRequestHandler, url: string) => {
+			const req = new EventEmitter() as unknown as IncomingMessage;
+			req.method = "GET";
+			req.url = url;
+			req.headers = { host: "127.0.0.1:4173" };
+			let status = 200;
+			const chunks: Buffer[] = [];
+			const res = new EventEmitter() as unknown as {
+				writeHead: (c: number) => unknown;
+				write: (b: string | Buffer) => boolean;
+				end: (b?: string | Buffer) => void;
+			};
+			let finish!: () => void;
+			const done = new Promise<void>((r) => {
+				finish = r;
+			});
+			res.writeHead = (c) => {
+				status = c;
+				return res;
+			};
+			res.write = (b) => {
+				chunks.push(Buffer.isBuffer(b) ? b : Buffer.from(b));
+				return true;
+			};
+			res.end = (b) => {
+				if (b) chunks.push(Buffer.isBuffer(b) ? b : Buffer.from(b));
+				finish();
+			};
+			await handler.handleRequest(req, res as unknown as ServerResponse);
+			await done;
+			return { status, body: Buffer.concat(chunks).toString("utf8") };
+		};
+
+		const ui = createUiHandler(store, { host: "127.0.0.1", pollIntervalMs: 500 });
+		try {
+			const snapRes = await invoke(ui, "/api/snapshot");
+			expect(snapRes.status).toBe(200);
+			const snap = JSON.parse(snapRes.body) as {
+				backend: string;
+				sessions: Array<{ id: string }>;
+				messages: Array<{ id: number }>;
+				tasks: Array<{ id: number; status: string }>;
+			};
+			expect(snap.backend).toBe("postgres");
+			expect(snap.sessions.some((s) => s.id === alice.id)).toBe(true);
+			expect(snap.messages.some((m) => m.id === sent.id)).toBe(true);
+			expect(snap.tasks.some((t) => t.id === task.id && t.status === "waiting_human")).toBe(true);
+
+			const dlRes = await invoke(ui, `/api/attachment/${sent.id}/0`);
+			expect(dlRes.status).toBe(200);
+			expect(dlRes.body).toBe(payloadText);
+		} finally {
+			ui.close();
+		}
+
+		// 3. pruneAll cleans up messages, completed tasks, and events cleanly on real Postgres
+		const approved = await store.approveTask(task.id, bob, { note: "approved-for-prune" });
+		await store.completeTask(task.id, approved.epoch, alice, "done");
+		const pruned = await store.pruneAll(0);
+		expect(pruned.messages).toBeGreaterThanOrEqual(1);
+		expect(pruned.tasks).toBeGreaterThanOrEqual(1);
+		expect(pruned.events ?? 0).toBeGreaterThanOrEqual(1);
+		const afterStats = await store.stats();
+		expect(afterStats.messages).toBe(0);
 	});
 });

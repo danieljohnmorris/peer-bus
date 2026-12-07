@@ -56,4 +56,4 @@ jobs:
       - name: Run tests (Bun + real Postgres)
         env:
           PEER_BUS_TEST_PG_URL: postgres://postgres:postgres@localhost:5432/peer_bus_test
-        run: bun --bun run test
+        run: bun --bun run test -- --no-file-parallelism

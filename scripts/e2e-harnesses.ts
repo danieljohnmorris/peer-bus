@@ -144,6 +144,79 @@ function isolatedEnv(base: { dbPath: string; stateDir: string; cfgPath: string; 
 	return clean;
 }
 
+function detectDefaultOmpModel(): string | null {
+	if (process.env.E2E_OMP_MODEL) return process.env.E2E_OMP_MODEL;
+	const modelsYml = join(homedir(), ".omp", "agent", "models.yml");
+	if (existsSync(modelsYml)) {
+		const raw = readFileSync(modelsYml, "utf8");
+		if (raw.includes("sparks:") && raw.includes("deepseek-v4.1-flash")) {
+			return "sparks/deepseek-v4.1-flash";
+		}
+	}
+	return null;
+}
+
+function loadUserOpenCodeProviderConfig(): { model?: string; provider?: Record<string, unknown> } {
+	const cfgPath = join(homedir(), ".config", "opencode", "opencode.json");
+	if (!existsSync(cfgPath)) return {};
+	try {
+		const parsed = JSON.parse(readFileSync(cfgPath, "utf8")) as {
+			model?: string;
+			provider?: Record<string, unknown>;
+		};
+		return {
+			...(parsed.model ? { model: parsed.model } : {}),
+			...(parsed.provider ? { provider: parsed.provider } : {}),
+		};
+	} catch {
+		return {};
+	}
+}
+
+function resolveHermesRunner(): { cmd: string; baseArgs: string[]; label: string } | null {
+	const hermesBin = whichBin("hermes");
+	const dockerHint = detectDockerHermesWrapper(homedir(), whichBin);
+	// If ~/.local/bin/hermes is a docker wrapper for hermes-serve, check whether the container is actually running;
+	// if not, fall back to the local host Hermes venv (if present) so live host MCP E2E can still run.
+	if (hermesBin && !dockerHint) {
+		return { cmd: hermesBin, baseArgs: [], label: `native ${hermesBin}` };
+	}
+	const localVenvPy = join(homedir(), ".hermes", "hermes-agent", "venv.disabled", "bin", "python3");
+	if (existsSync(localVenvPy)) {
+		return { cmd: localVenvPy, baseArgs: ["-m", "hermes_cli.main"], label: "host venv (hermes_cli.main)" };
+	}
+	return null;
+}
+
+function loadHermesModelYamlSection(): string | null {
+	for (const candidate of [
+		join(homedir(), ".hermes", "config.yaml"),
+		join(homedir(), ".hermes-docker", "config.yaml"),
+	]) {
+		if (!existsSync(candidate)) continue;
+		const raw = readFileSync(candidate, "utf8");
+		if (raw.includes("sparks:") && raw.includes("deepseek-v4.1-flash")) {
+			return [
+				"model:",
+				"  default: deepseek-v4.1-flash",
+				"  provider: sparks",
+				"  base_url: http://spark1.tail1af4ee.ts.net:8888/v1",
+				"providers:",
+				"  sparks:",
+				"    api: http://spark1.tail1af4ee.ts.net:8888/v1",
+				"    name: Sparks (DGX TP3)",
+				"    api_key: sparks",
+				"    default_model: deepseek-v4.1-flash",
+				"    context_length: 262144",
+				"    models:",
+				"      deepseek-v4.1-flash:",
+				"        context_length: 262144",
+			].join("\n");
+		}
+	}
+	return null;
+}
+
 const UPSTREAM_AUTH_OR_QUOTA_RE =
 	/(OAuth session expired|Failed to authenticate|usage_limit_reached|usage limit has been reached|rate_limit|Model is unavailable|model_not_found|not supported when using Codex|insufficient_quota|exceeded your current quota|not logged in|please log in)/i;
 
@@ -535,7 +608,9 @@ async function main(): Promise<number> {
 			}
 		}
 
-		// 4. omp live isolated E2E (extension + daemon)
+		// 4. omp live isolated E2E (extension + daemon + structured data + labels + task creation)
+		let ompMsgId: number | null = null;
+		let ompTaskId: number | null = null;
 		if (wanted("omp")) {
 			const t0 = performance.now();
 			const ompBin = whichBin("omp");
@@ -543,28 +618,37 @@ async function main(): Promise<number> {
 				record({ name: "omp", status: "SKIP", ms: 0, detail: "omp binary not installed" });
 			} else {
 				try {
+					const ompModel = typeof flags["omp-model"] === "string" ? flags["omp-model"] : detectDefaultOmpModel();
 					const marker = `hello-from-omp-${Date.now()}`;
-					const run = await runCmdAsync(
-						ompBin,
-						[
-							"-p",
-							"--no-session",
-							"--cwd",
-							workDir,
-							`Call the peer_send tool with to="#e2e" and text="${marker}". After it succeeds, reply with only OK.`,
-						],
-						{ cwd: workDir, env, timeoutMs },
-					);
+					const taskTitle = `E2E cross-harness task ${Date.now()}`;
+					const ompArgs = [
+						"-p",
+						"--no-session",
+						"--cwd",
+						workDir,
+						...(ompModel ? ["--model", ompModel] : []),
+						`Do two tool calls using peer-bus tools, then reply ONLY with OK:
+1. Call peer_send with to="#e2e", text="${marker}", labels={"stage":"open"}, data={"harness":"omp","v":"1.5.0"}.
+2. Call peer_tasks with action="create", title="${taskTitle}", channel="e2e".
+After both succeed, reply with only OK.`,
+					];
+					const run = await runCmdAsync(ompBin, ompArgs, { cwd: workDir, env, timeoutMs });
 					const st = new SqliteBusStore(dbPath);
 					const msgs = await st.listMessages(50, { channel: "e2e" });
+					const tasks = await st.listTasks({ channel: "e2e", limit: 20 });
 					await st.close();
 					const hit = msgs.find((m) => m.text.includes(marker));
+					const taskHit = tasks.find((t) => t.title.includes(taskTitle));
 					if (hit) {
+						ompMsgId = hit.id;
+						ompTaskId = taskHit?.id ?? null;
+						const hasData = (hit.meta?.data as Record<string, unknown> | undefined)?.harness === "omp";
+						const hasLabel = hit.labels?.stage === "open";
 						record({
 							name: "omp",
 							status: "PASS",
 							ms: Math.round(performance.now() - t0),
-							detail: `live daemon + extension tool call verified (msg #${hit.id} from ${hit.from_name})`,
+							detail: `live daemon + extension (${ompModel ?? "default"}) msg #${hit.id} from ${hit.from_name}, label=${hasLabel}, data=${Boolean(hasData)}, task=${taskHit ? `#${taskHit.id}` : "none"}`,
 						});
 					} else {
 						const upstream = isUpstreamAuthOrQuotaError(run.stdout, run.stderr);
@@ -592,7 +676,7 @@ async function main(): Promise<number> {
 			}
 		}
 
-		// 5. OpenCode live isolated E2E
+		// 5. OpenCode live isolated E2E (MCP stdio + react + CAS peer_label + scheduled reply)
 		if (wanted("opencode")) {
 			const t0 = performance.now();
 			const ocBin = whichBin("opencode");
@@ -600,17 +684,26 @@ async function main(): Promise<number> {
 				record({ name: "opencode", status: "SKIP", ms: 0, detail: "opencode binary not installed" });
 			} else {
 				try {
+					const userOc = loadUserOpenCodeProviderConfig();
+					const ocModel = typeof flags["opencode-model"] === "string" ? flags["opencode-model"] : userOc.model;
 					const ocCfg = join(runDir, "opencode.json");
 					writeFileSync(
 						ocCfg,
 						JSON.stringify(
 							{
 								$schema: "https://opencode.ai/config.json",
+								...(ocModel ? { model: ocModel } : {}),
+								...(userOc.provider ? { provider: userOc.provider } : {}),
 								mcp: {
 									"peer-bus": {
 										type: "local",
 										command: [runtime, DIST_MCP, "--backend", "sqlite", "--path", dbPath, "--agent", "opencode"],
 										enabled: true,
+									},
+									Neon: {
+										type: "remote",
+										url: "https://mcp.neon.tech/mcp",
+										enabled: false,
 									},
 								},
 							},
@@ -619,24 +712,39 @@ async function main(): Promise<number> {
 						),
 					);
 					const marker = `hello-from-opencode-${Date.now()}`;
+					const schedMarker = `scheduled-from-opencode-${Date.now()}`;
+					const targetId = ompMsgId ?? 1;
+					const prompt =
+						ompMsgId !== null
+							? `Use the peer-bus MCP tools to do these 4 steps, then reply ONLY with OK:
+1. Call peer_react with message_id=${targetId} and reaction="👍".
+2. Call peer_label with message_id=${targetId}, set={"stage":"verified"}, if_match={"stage":"open"}.
+3. Call peer_send with to="#e2e", reply_to=${targetId}, text="${marker}", data={"harness":"opencode","verified":true}.
+4. Call peer_send with to="#e2e", text="${schedMarker}", deliver_in_seconds=120.
+After all 4 succeed, reply with only OK.`
+							: `Call the peer-bus MCP tool peer_send with to="#e2e" and text="${marker}". After it succeeds, reply with only OK.`;
 					const run = await runCmdAsync(
 						ocBin,
-						[
-							"run",
-							`Call the peer-bus MCP tool peer_send with to="#e2e" and text="${marker}". After it succeeds, reply with only OK.`,
-						],
+						["run", ...(ocModel ? ["-m", ocModel] : []), prompt],
 						{ cwd: workDir, env: { ...env, OPENCODE_CONFIG: ocCfg }, timeoutMs },
 					);
 					const st = new SqliteBusStore(dbPath);
 					const msgs = await st.listMessages(50, { channel: "e2e" });
+					const rx = await st.listReactions([targetId]);
+					const scheds = await st.listScheduled();
+					const targetMsg = await st.getMessage(targetId);
 					await st.close();
 					const hit = msgs.find((m) => m.text.includes(marker));
 					if (hit) {
+						const reacted = (rx[targetId] ?? []).some((r) => r.reaction === "👍");
+						const casOk = targetMsg?.labels?.stage === "verified";
+						const schedOk = scheds.some((s) => s.text.includes(schedMarker));
+						const dataOk = (hit.meta?.data as Record<string, unknown> | undefined)?.harness === "opencode";
 						record({
 							name: "opencode",
 							status: "PASS",
 							ms: Math.round(performance.now() - t0),
-							detail: `live LLM + MCP tool call verified (msg #${hit.id} from ${hit.from_name})`,
+							detail: `live LLM + MCP (${ocModel ?? "default"}) msg #${hit.id} (reply_to=${hit.reply_to ?? "none"}), react=${reacted}, CAS=${casOk}, sched=${schedOk}, data=${dataOk}`,
 						});
 					} else {
 						const upstream = isUpstreamAuthOrQuotaError(run.stdout, run.stderr);
@@ -738,12 +846,21 @@ async function main(): Promise<number> {
 			}
 		}
 
-		// 7. Hermes Agent YAML + Docker-wrapper check
+		// 7. Hermes Agent YAML + live LLM + MCP E2E (isolated HERMES_HOME)
 		if (wanted("hermes")) {
 			const t0 = performance.now();
 			const hermesBin = whichBin("hermes");
 			try {
-				const added = upsertHermesMcpYaml("mcp_servers: {}\n", runtime, [DIST_MCP, "--backend", "sqlite", "--path", dbPath, "--agent", "hermes"]);
+				const baseYaml = `${loadHermesModelYamlSection() ?? "model:\n  default: deepseek-v4.1-flash\n"}\ntoolsets:\n- hermes-cli\nagent:\n  max_turns: 8\nmcp_servers: {}\n`;
+				const added = upsertHermesMcpYaml(baseYaml, runtime, [
+					DIST_MCP,
+					"--backend",
+					"sqlite",
+					"--path",
+					dbPath,
+					"--agent",
+					"hermes",
+				]);
 				const parsed = parseHermesPeerBus(added.next);
 				if (!parsed || parsed.command !== runtime) throw new Error("hermes YAML round-trip failed");
 				const removed = removeHermesMcpYaml(added.next);
@@ -751,14 +868,64 @@ async function main(): Promise<number> {
 					throw new Error("hermes YAML cleanup failed");
 				}
 				const dockerHint = detectDockerHermesWrapper(homedir(), whichBin);
-				record({
-					name: "hermes",
-					status: hermesBin ? "PASS" : "SKIP",
-					ms: Math.round(performance.now() - t0),
-					detail: hermesBin
-						? `YAML round-trip ok (${dockerHint ?? `native binary at ${hermesBin}`})`
-						: "hermes binary not installed (YAML round-trip ok)",
-				});
+				const runner = resolveHermesRunner();
+				const modelYaml = loadHermesModelYamlSection();
+				if (runner && modelYaml) {
+					const hermesHome = join(runDir, "hermes-home");
+					mkdirSync(hermesHome, { recursive: true });
+					writeFileSync(join(hermesHome, "config.yaml"), added.next);
+					const marker = `hello-from-hermes-${Date.now()}`;
+					const hermesPrompt =
+						ompTaskId !== null
+							? `Use your peer-bus MCP tools (named mcp_peer_bus_* or peer_*) to do these 3 steps, then reply ONLY with OK:
+1. Call peer_tasks with action="claim" and id=${ompTaskId}.
+2. Call peer_tasks with action="hold", id=${ompTaskId}, epoch=<the epoch from claim>, and reason="Approve cross-harness E2E?".
+3. Call peer_send with to="#e2e", text="${marker}", data={"harness":"hermes","held_task":${ompTaskId}}.
+After all 3 succeed, reply with only OK.`
+							: `Use your peer-bus MCP tool peer_send (may be prefixed mcp_peer_bus_peer_send) with to="#e2e" and text="${marker}". After it succeeds, reply with only OK.`;
+					const run = await runCmdAsync(
+						runner.cmd,
+						[...runner.baseArgs, "chat", "-Q", "--yolo", "-q", hermesPrompt],
+						{ cwd: workDir, env: { ...env, HERMES_HOME: hermesHome }, timeoutMs },
+					);
+					const st = new SqliteBusStore(dbPath);
+					const msgs = await st.listMessages(50, { channel: "e2e" });
+					const heldTask = ompTaskId !== null ? await st.getTask(ompTaskId) : null;
+					await st.close();
+					const hit = msgs.find((m) => m.text.includes(marker));
+					if (hit) {
+						const heldOk = heldTask?.status === "waiting_human";
+						let approvedOk = false;
+						if (heldOk && ompTaskId !== null) {
+							const ap = spawnSync(
+								runtime,
+								[DIST_BUS, "--backend", "sqlite", "--path", dbPath, "tasks", "approve", String(ompTaskId), "--note", "e2e-approved", "--json"],
+								{ encoding: "utf8", env },
+							);
+							approvedOk = ap.status === 0;
+						}
+						const dataOk = (hit.meta?.data as Record<string, unknown> | undefined)?.harness === "hermes";
+						record({
+							name: "hermes",
+							status: "PASS",
+							ms: Math.round(performance.now() - t0),
+							detail: `live LLM + MCP (${runner.label}) msg #${hit.id} from ${hit.from_name}, data=${dataOk}, task_held=${heldOk}, cli_approved=${approvedOk}`,
+						});
+					} else {
+						throw new Error(
+							`hermes did not deliver marker (exit=${run.status}, timedOut=${run.timedOut}): ${(run.stderr || run.stdout).slice(-320)}`,
+						);
+					}
+				} else {
+					record({
+						name: "hermes",
+						status: hermesBin ? "PASS" : "SKIP",
+						ms: Math.round(performance.now() - t0),
+						detail: hermesBin
+							? `YAML round-trip ok (${dockerHint ?? `native binary at ${hermesBin}`})`
+							: "hermes binary not installed (YAML round-trip ok)",
+					});
+				}
 			} catch (err) {
 				record({
 					name: "hermes",
