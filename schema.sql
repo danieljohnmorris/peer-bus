@@ -107,3 +107,14 @@ create table if not exists bus.scheduled_messages (
 );
 
 create index if not exists scheduled_status_deliver_idx on bus.scheduled_messages (status, deliver_at);
+
+create table if not exists bus.reactions (
+  message_id   bigint not null references bus.messages (id) on delete cascade,
+  session_id   text not null,
+  session_name text not null,
+  reaction     text not null,
+  ts           timestamptz not null default now(),
+  primary key (message_id, session_id, reaction)
+);
+
+create index if not exists reactions_message_idx on bus.reactions (message_id);

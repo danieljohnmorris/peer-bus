@@ -21,6 +21,7 @@ import {
 	normalizeChannel,
 	normalizeChannelList,
 	normalizeLabels,
+	normalizeReaction,
 	parseChannelRef,
 	resolveDeliverAtIso,
 	sleep,
@@ -43,6 +44,7 @@ import {
 	type MessageRow,
 	type PollOptions,
 	type PruneReport,
+	type ReactionRow,
 	type ScheduleMessageOptions,
 	type ScheduledMessageRow,
 	type ScheduledStatus,
@@ -179,6 +181,17 @@ CREATE TABLE IF NOT EXISTS scheduled_messages (
 );
 
 CREATE INDEX IF NOT EXISTS scheduled_status_deliver_idx ON scheduled_messages (status, deliver_at);
+
+CREATE TABLE IF NOT EXISTS reactions (
+  message_id   INTEGER NOT NULL REFERENCES messages (id) ON DELETE CASCADE,
+  session_id   TEXT NOT NULL,
+  session_name TEXT NOT NULL,
+  reaction     TEXT NOT NULL,
+  ts           TEXT NOT NULL,
+  PRIMARY KEY (message_id, session_id, reaction)
+);
+
+CREATE INDEX IF NOT EXISTS reactions_message_idx ON reactions (message_id);
 `;
 
 interface RawSessionRow {
@@ -799,6 +812,74 @@ export class SqliteBusStore implements BusStore {
 			}));
 	}
 
+	async addReaction(messageId: number, me: { id: string; name: string }, reaction: string): Promise<ReactionRow> {
+		if (!Number.isInteger(messageId) || messageId <= 0) {
+			throw new BusError("validation_error", `invalid message_id '${messageId}'`);
+		}
+		const clean = normalizeReaction(reaction);
+		const nowIso = canonicalIso();
+		return this.runImmediateSync(() => {
+			const exists = this.db.prepare<{ id: number }>("SELECT id FROM messages WHERE id = ?1").get(messageId);
+			if (!exists) {
+				throw new BusError("validation_error", `message #${messageId} does not exist`);
+			}
+			this.db
+				.prepare(
+					`INSERT INTO reactions (message_id, session_id, session_name, reaction, ts)
+					 VALUES (?1, ?2, ?3, ?4, ?5)
+					 ON CONFLICT (message_id, session_id, reaction) DO UPDATE
+					   SET session_name = excluded.session_name, ts = excluded.ts`,
+				)
+				.run(messageId, me.id, me.name, clean, nowIso);
+			return {
+				message_id: messageId,
+				session_id: me.id,
+				session_name: me.name,
+				reaction: clean,
+				ts: nowIso,
+			};
+		});
+	}
+
+	async removeReaction(messageId: number, sessionId: string, reaction: string): Promise<boolean> {
+		if (!Number.isInteger(messageId) || messageId <= 0) {
+			throw new BusError("validation_error", `invalid message_id '${messageId}'`);
+		}
+		const clean = normalizeReaction(reaction);
+		const res = this.db
+			.prepare("DELETE FROM reactions WHERE message_id = ?1 AND session_id = ?2 AND reaction = ?3")
+			.run(messageId, sessionId, clean);
+		return Number(res.changes ?? 0) > 0;
+	}
+
+	async listReactions(messageIds: number[]): Promise<Record<number, ReactionRow[]>> {
+		const ids = [...new Set(messageIds.filter((id) => Number.isInteger(id) && id > 0))];
+		const out: Record<number, ReactionRow[]> = {};
+		if (ids.length === 0) return out;
+		const placeholders = ids.map((_, idx) => `?${idx + 1}`).join(", ");
+		const rows = this.db
+			.prepare<ReactionRow>(
+				`SELECT message_id, session_id, session_name, reaction, ts
+				   FROM reactions
+				  WHERE message_id IN (${placeholders})
+				  ORDER BY message_id ASC, ts ASC, session_id ASC`,
+			)
+			.all(...ids);
+		for (const row of rows) {
+			const mid = Number(row.message_id);
+			const bucket = out[mid] ?? [];
+			bucket.push({
+				message_id: mid,
+				session_id: row.session_id,
+				session_name: row.session_name,
+				reaction: row.reaction,
+				ts: row.ts,
+			});
+			out[mid] = bucket;
+		}
+		return out;
+	}
+
 	async awaitReply(
 		reader: string,
 		sessionId: string,
@@ -1368,7 +1449,9 @@ export class SqliteBusStore implements BusStore {
 	async pruneAll(days = 14): Promise<PruneReport> {
 		const cutoff = canonicalIso(Date.now() - days * 86400 * 1000);
 		return this.runImmediateSync(() => {
+			const rxBefore = Number(this.db.prepare<{ c: number }>("SELECT COUNT(*) AS c FROM reactions").get()?.c ?? 0);
 			const msgRes = this.db.prepare("DELETE FROM messages WHERE ts < ?1").run(cutoff);
+			const rxAfter = Number(this.db.prepare<{ c: number }>("SELECT COUNT(*) AS c FROM reactions").get()?.c ?? 0);
 			const allTasks = this.loadAllTasksSync();
 			const referenced = new Set<number>();
 			for (const task of allTasks) {
@@ -1395,7 +1478,7 @@ export class SqliteBusStore implements BusStore {
 				messages: Number(msgRes.changes ?? 0),
 				tasks: removedTasks,
 				scheduled: Number(schedRes.changes ?? 0),
-				reactions: 0,
+				reactions: Math.max(0, rxBefore - rxAfter),
 				blobs: 0,
 			};
 		});

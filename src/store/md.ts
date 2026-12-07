@@ -26,6 +26,7 @@ import {
 	normalizeChannel,
 	normalizeChannelList,
 	normalizeLabels,
+	normalizeReaction,
 	parseChannelRef,
 	pidAlive,
 	resolveDeliverAtIso,
@@ -49,6 +50,7 @@ import {
 	type MessageRow,
 	type PollOptions,
 	type PruneReport,
+	type ReactionRow,
 	type ScheduleMessageOptions,
 	type ScheduledMessageRow,
 	type ScheduledStatus,
@@ -479,6 +481,42 @@ function parseScheduledList(content: string): ScheduledMessageRow[] {
 	return items;
 }
 
+function serializeReactions(reactions: ReactionRow[]): string {
+	const lines = ["# peer-bus reactions", ""];
+	for (const r of reactions) {
+		lines.push(`- #${r.message_id} ${r.reaction} by ${r.session_name} (${r.ts})`);
+		lines.push(`<!-- bus:${JSON.stringify(r)} -->`);
+	}
+	return lines.join("\n") + "\n";
+}
+
+function parseReactions(content: string): ReactionRow[] {
+	const out: ReactionRow[] = [];
+	for (const line of content.split("\n")) {
+		const match = MSG_META_RE.exec(line.trim());
+		if (!match) continue;
+		try {
+			const parsed = JSON.parse(match[1]!) as Partial<ReactionRow>;
+			if (
+				typeof parsed.message_id === "number" &&
+				typeof parsed.session_id === "string" &&
+				typeof parsed.reaction === "string"
+			) {
+				out.push({
+					message_id: Number(parsed.message_id),
+					session_id: parsed.session_id,
+					session_name: parsed.session_name ?? parsed.session_id,
+					reaction: parsed.reaction,
+					ts: parsed.ts ?? canonicalIso(),
+				});
+			}
+		} catch {
+			// skip malformed line
+		}
+	}
+	return out;
+}
+
 export class MarkdownBusStore implements BusStore {
 	readonly kind = "md" as const;
 	readonly messagesFile: string;
@@ -486,6 +524,7 @@ export class MarkdownBusStore implements BusStore {
 	readonly cursorsFile: string;
 	readonly tasksFile: string;
 	readonly scheduledFile: string;
+	readonly reactionsFile: string;
 
 	constructor(targetPath: string) {
 		if (targetPath.toLowerCase().endsWith(".md")) {
@@ -496,12 +535,14 @@ export class MarkdownBusStore implements BusStore {
 			this.cursorsFile = join(dir, `${stem}.cursors.md`);
 			this.tasksFile = join(dir, `${stem}.tasks.md`);
 			this.scheduledFile = join(dir, `${stem}.scheduled.md`);
+			this.reactionsFile = join(dir, `${stem}.reactions.md`);
 		} else {
 			this.messagesFile = join(targetPath, "messages.md");
 			this.sessionsFile = join(targetPath, "sessions.md");
 			this.cursorsFile = join(targetPath, "cursors.md");
 			this.tasksFile = join(targetPath, "tasks.md");
 			this.scheduledFile = join(targetPath, "scheduled.md");
+			this.reactionsFile = join(targetPath, "reactions.md");
 		}
 	}
 
@@ -529,6 +570,11 @@ export class MarkdownBusStore implements BusStore {
 		if (!existsSync(this.scheduledFile)) {
 			await withFileLock(this.scheduledFile, () => {
 				if (!existsSync(this.scheduledFile)) atomicWrite(this.scheduledFile, serializeScheduledList([]));
+			});
+		}
+		if (!existsSync(this.reactionsFile)) {
+			await withFileLock(this.reactionsFile, () => {
+				if (!existsSync(this.reactionsFile)) atomicWrite(this.reactionsFile, serializeReactions([]));
 			});
 		}
 	}
@@ -580,6 +626,15 @@ export class MarkdownBusStore implements BusStore {
 
 	private writeScheduled(items: ScheduledMessageRow[]): void {
 		atomicWrite(this.scheduledFile, serializeScheduledList(items));
+	}
+
+	private readReactions(): ReactionRow[] {
+		if (!existsSync(this.reactionsFile)) return [];
+		return parseReactions(readFileSync(this.reactionsFile, "utf8"));
+	}
+
+	private writeReactions(reactions: ReactionRow[]): void {
+		atomicWrite(this.reactionsFile, serializeReactions(reactions));
 	}
 
 	async heartbeat(me: Identity, options: HeartbeatOptions = {}): Promise<void> {
@@ -909,6 +964,66 @@ export class MarkdownBusStore implements BusStore {
 			}
 		}
 		return [...map.values()].sort((a, b) => b.last_id - a.last_id);
+	}
+
+	async addReaction(messageId: number, me: { id: string; name: string }, reaction: string): Promise<ReactionRow> {
+		if (!Number.isInteger(messageId) || messageId <= 0) {
+			throw new BusError("validation_error", `invalid message_id '${messageId}'`);
+		}
+		const clean = normalizeReaction(reaction);
+		const exists = this.readMessages().some((m) => m.id === messageId);
+		if (!exists) {
+			throw new BusError("validation_error", `message #${messageId} does not exist`);
+		}
+		const nowIso = canonicalIso();
+		return await withFileLock(this.reactionsFile, () => {
+			const rows = this.readReactions();
+			const idx = rows.findIndex(
+				(r) => r.message_id === messageId && r.session_id === me.id && r.reaction === clean,
+			);
+			const next: ReactionRow = {
+				message_id: messageId,
+				session_id: me.id,
+				session_name: me.name,
+				reaction: clean,
+				ts: nowIso,
+			};
+			if (idx >= 0) rows[idx] = next;
+			else rows.push(next);
+			this.writeReactions(rows);
+			return { ...next };
+		});
+	}
+
+	async removeReaction(messageId: number, sessionId: string, reaction: string): Promise<boolean> {
+		if (!Number.isInteger(messageId) || messageId <= 0) {
+			throw new BusError("validation_error", `invalid message_id '${messageId}'`);
+		}
+		const clean = normalizeReaction(reaction);
+		return await withFileLock(this.reactionsFile, () => {
+			const rows = this.readReactions();
+			const kept = rows.filter(
+				(r) => !(r.message_id === messageId && r.session_id === sessionId && r.reaction === clean),
+			);
+			if (kept.length === rows.length) return false;
+			this.writeReactions(kept);
+			return true;
+		});
+	}
+
+	async listReactions(messageIds: number[]): Promise<Record<number, ReactionRow[]>> {
+		const idSet = new Set(messageIds.filter((id) => Number.isInteger(id) && id > 0));
+		const out: Record<number, ReactionRow[]> = {};
+		if (idSet.size === 0) return out;
+		const rows = this.readReactions()
+			.filter((r) => idSet.has(r.message_id))
+			.sort((a, b) => a.message_id - b.message_id || a.ts.localeCompare(b.ts) || a.session_id.localeCompare(b.session_id));
+		for (const r of rows) {
+			const bucket = out[r.message_id] ?? [];
+			bucket.push(r);
+			out[r.message_id] = bucket;
+		}
+		return out;
 	}
 
 	async awaitReply(
@@ -1382,11 +1497,18 @@ export class MarkdownBusStore implements BusStore {
 
 	async pruneAll(days = 14): Promise<PruneReport> {
 		const cutoffMs = Date.now() - days * 86400 * 1000;
-		const removedMessages = await withFileLock(this.messagesFile, () => {
+		const { removedMessages, keptMessageIds } = await withFileLock(this.messagesFile, () => {
 			const messages = this.readMessages();
 			const kept = messages.filter((m) => Date.parse(m.ts) >= cutoffMs);
 			const removed = messages.length - kept.length;
 			if (removed > 0) this.writeMessages(kept);
+			return { removedMessages: removed, keptMessageIds: new Set(kept.map((m) => m.id)) };
+		});
+		const removedReactions = await withFileLock(this.reactionsFile, () => {
+			const reactions = this.readReactions();
+			const kept = reactions.filter((r) => keptMessageIds.has(r.message_id));
+			const removed = reactions.length - kept.length;
+			if (removed > 0) this.writeReactions(kept);
 			return removed;
 		});
 		const removedTasks = await withFileLock(this.tasksFile, () => {
@@ -1424,7 +1546,7 @@ export class MarkdownBusStore implements BusStore {
 			messages: removedMessages,
 			tasks: removedTasks,
 			scheduled: removedScheduled,
-			reactions: 0,
+			reactions: removedReactions,
 			blobs: 0,
 		};
 	}

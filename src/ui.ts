@@ -733,10 +733,12 @@ async function computeSnapshot(store: BusStore, url: URL) {
 		...t,
 		effective_state: taskEffectiveState(t, byId, nowMs),
 	}));
+	const reactions = await store.listReactions(messages.map((m) => m.id));
 
 	const revSource = JSON.stringify({
 		s: sessions.map((x) => [x.id, x.status, x.label, x.channels]),
 		m: messages.map((x) => x.id),
+		r: reactions,
 		t: allTasks.map((x) => [x.id, x.status, x.epoch, x.updated_at]),
 		sc: scheduled.map((x) => [x.id, x.status, x.deliver_at]),
 	});
@@ -752,7 +754,7 @@ async function computeSnapshot(store: BusStore, url: URL) {
 		messages,
 		tasks,
 		scheduled,
-		reactions: {},
+		reactions,
 	};
 }
 
@@ -765,10 +767,12 @@ async function computeLightweightRevision(store: BusStore): Promise<string> {
 		store.listTasks({ status: "all", limit: 200 }),
 		store.listScheduled({ status: "pending", limit: 100 }),
 	]);
+	const reactions = await store.listReactions(messages.map((m) => m.id));
 	const src = JSON.stringify({
 		stats,
 		s: sessions.map((x) => [x.id, x.status, x.label, x.channels]),
 		m: messages.map((x) => x.id),
+		r: reactions,
 		t: tasks.map((x) => [x.id, x.status, x.epoch, x.updated_at]),
 		sc: scheduled.map((x) => [x.id, x.status, x.deliver_at]),
 	});
@@ -923,11 +927,12 @@ export function createUiHandler(store: BusStore, options: UiServerOptions = {}):
 					return;
 				}
 				const rootId = messages[0]!.thread_id ?? messages[0]!.id;
+				const reactions = await store.listReactions(messages.map((m) => m.id));
 				sendResponse(
 					res,
 					200,
 					"application/json; charset=utf-8",
-					JSON.stringify({ root_id: rootId, messages, reactions: {} }),
+					JSON.stringify({ root_id: rootId, messages, reactions }),
 					{ "Cache-Control": "no-store" },
 					headOnly,
 				);

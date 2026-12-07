@@ -930,6 +930,33 @@ export default function peerBus(pi: ExtensionAPI): void {
 		},
 	});
 
+	pi.registerTool({
+		name: "peer_react",
+		label: "Peer React",
+		description:
+			"Add or remove a lightweight, strictly non-waking reaction (e.g. 'ack', 'eyes', 'done', 'blocked', emoji) on a peer-bus message without waking idle peers.",
+		parameters: Type.Object({
+			message_id: Type.Number({ description: "Message id to react to." }),
+			reaction: Type.String({ description: "Reaction token or emoji (1..24 chars, no newlines/control chars)." }),
+			remove: Type.Optional(Type.Boolean({ description: "Set true to remove your reaction instead of adding it." })),
+		}),
+		async execute(_callId: string, params: { message_id: number; reaction: string; remove?: boolean }) {
+			const reply = expect(
+				await request({
+					t: "react",
+					n: 0,
+					messageId: params.message_id,
+					reaction: params.reaction,
+					remove: params.remove,
+				}),
+			);
+			return {
+				content: [{ type: "text" as const, text: reply.text ?? "(ok)" }],
+				details: { reaction: reply.reaction, removed: reply.removed },
+			};
+		},
+	});
+
 	pi.registerCommand("tasks", {
 		description: "Inspect or act on peer-bus tasks: /tasks [all] | /tasks claim [<id>] | /tasks create <title>",
 		handler: async (args: string, ctx: ExtensionContext) => {
@@ -1105,7 +1132,7 @@ export default function peerBus(pi: ExtensionAPI): void {
 							content: [
 								"[peer-bus] You are on a shared message bus with other coding agent sessions.",
 								`On the bus now: ${names}.`,
-								"Talk to them with peer_send({ to, text, kind?, channel?, labels?, deliver_in_seconds? }) — target a session, '#channel', or 'all'; 'note' informs, 'ask' asks a question, 'steer' redirects. peer_ask({ to, question }) blocks for a reply; peer_sessions() lists who is live; peer_receive({ channel?, thread_id?, labels?, search? }) catches up; peer_label({ label?, channels? }) sets task/channel subscriptions; peer_tasks({ action }) coordinates claimable tasks; peer_schedule({ action }) manages deferred reminders. Messages from peers arrive as [peer-bus …] injections — answer asks with peer_send({ to, reply_to }).",
+								"Talk to them with peer_send({ to, text, kind?, channel?, labels?, deliver_in_seconds? }) — target a session, '#channel', or 'all'; 'note' informs, 'ask' asks a question, 'steer' redirects. peer_ask({ to, question }) blocks for a reply; peer_sessions() lists who is live; peer_receive({ channel?, thread_id?, labels?, search? }) catches up; peer_label({ label?, channels? }) sets task/channel subscriptions; peer_tasks({ action }) coordinates claimable tasks; peer_schedule({ action }) manages deferred reminders; peer_react({ message_id, reaction, remove? }) sends non-waking acks without waking idle peers. Messages from peers arrive as [peer-bus …] injections — answer asks with peer_send({ to, reply_to }).",
 								"Use it for coordination between agents: handovers, questions, 'is the port free', 'what changed in X'. Don't spam; don't send secrets.",
 							].join("\n"),
 							display: true,

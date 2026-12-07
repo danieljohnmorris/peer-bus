@@ -95,12 +95,13 @@ async function runTwoAgentExchange(
 
 		const list = await claude.request("tools/list");
 		const toolNames = (list.result as { tools: { name: string }[] }).tools.map((t) => t.name);
-		expect(toolNames).toHaveLength(7);
+		expect(toolNames).toHaveLength(8);
 		expect(toolNames).toContain("peer_sessions");
 		expect(toolNames).toContain("peer_send");
 		expect(toolNames).toContain("peer_receive");
 		expect(toolNames).toContain("peer_tasks");
 		expect(toolNames).toContain("peer_schedule");
+		expect(toolNames).toContain("peer_react");
 
 		await claude.request("tools/call", { name: "peer_label", arguments: { label: "refactoring auth" } });
 
@@ -277,9 +278,9 @@ for (const backend of ["sqlite", "md"] as const) {
 				await bob.request("initialize", {});
 				await charlie.request("initialize", {});
 
-				// Confirm tool count in current slice (7 tools: +peer_tasks +peer_schedule)
+				// Confirm tool count in current slice (8 tools: final cap +peer_tasks +peer_schedule +peer_react)
 				const list = await alice.request("tools/list");
-				expect((list.result as { tools: unknown[] }).tools).toHaveLength(7);
+				expect((list.result as { tools: unknown[] }).tools).toHaveLength(8);
 
 				// Unified peer_label: set label then channels -> label is preserved
 				await bob.request("tools/call", { name: "peer_label", arguments: { label: "auth work" } });
@@ -379,6 +380,68 @@ for (const backend of ["sqlite", "md"] as const) {
 				});
 				expect((aliceCancel.result as { isError?: boolean }).isError).toBeUndefined();
 				expect((aliceCancel.result as { content: { text: string }[] }).content[0]!.text).toContain("cancelled scheduled #1");
+			} finally {
+				await alice.close();
+				await bob.close();
+				await charlie.close();
+			}
+		});
+
+		test("peer_react enforces DM isolation, renders reactions in peer_receive, and supports removal", async () => {
+			const dir = makeTempDir();
+			const path = backend === "sqlite" ? join(dir, "bus.sqlite") : join(dir, "bus.md");
+			const alice = new McpClient(process.execPath, [BUS_TS_BIN, "mcp", "--backend", backend, "--path", path, "--agent", "claude-code", "--name", "alice"]);
+			const bob = new McpClient(process.execPath, [BUS_TS_BIN, "mcp", "--backend", backend, "--path", path, "--agent", "codex", "--name", "bob"]);
+			const charlie = new McpClient(process.execPath, [BUS_TS_BIN, "mcp", "--backend", backend, "--path", path, "--agent", "cursor", "--name", "charlie"]);
+			try {
+				await alice.request("initialize", {});
+				await bob.request("initialize", {});
+				await charlie.request("initialize", {});
+				await alice.request("tools/call", { name: "peer_sessions", arguments: {} });
+				await bob.request("tools/call", { name: "peer_sessions", arguments: {} });
+				await charlie.request("tools/call", { name: "peer_sessions", arguments: {} });
+
+				// Alice sends private DM to Bob
+				await alice.request("tools/call", {
+					name: "peer_send",
+					arguments: { to: "bob", text: "private dm for react" },
+				});
+
+				// Bob reacts with 'ack'
+				const bobReact = await bob.request("tools/call", {
+					name: "peer_react",
+					arguments: { message_id: 1, reaction: "ack" },
+				});
+				expect((bobReact.result as { isError?: boolean }).isError).toBeUndefined();
+				expect((bobReact.result as { content: { text: string }[] }).content[0]!.text).toContain("non-waking");
+
+				// Bystander Charlie cannot react to or probe Alice<->Bob DM
+				const charlieReact = await charlie.request("tools/call", {
+					name: "peer_react",
+					arguments: { message_id: 1, reaction: "eyes" },
+				});
+				expect((charlieReact.result as { isError?: boolean }).isError).toBe(true);
+
+				// Alice's peer_receive hydrates reactions
+				const aliceRead = await alice.request("tools/call", {
+					name: "peer_receive",
+					arguments: { id: 1 },
+				});
+				expect((aliceRead.result as { content: { text: string }[] }).content[0]!.text).toContain(
+					"[reactions: ack(1)]",
+				);
+
+				// Bob removes reaction
+				const bobUnreact = await bob.request("tools/call", {
+					name: "peer_react",
+					arguments: { message_id: 1, reaction: "ack", remove: true },
+				});
+				expect((bobUnreact.result as { isError?: boolean }).isError).toBeUndefined();
+				const aliceAfter = await alice.request("tools/call", {
+					name: "peer_receive",
+					arguments: { id: 1 },
+				});
+				expect((aliceAfter.result as { content: { text: string }[] }).content[0]!.text).not.toContain("[reactions:");
 			} finally {
 				await alice.close();
 				await bob.close();

@@ -229,6 +229,14 @@ export interface BusStats {
 	pending_scheduled?: number;
 }
 
+export interface ReactionRow {
+	message_id: number;
+	session_id: string;
+	session_name: string;
+	reaction: string;
+	ts: string;
+}
+
 export interface BusStore {
 	readonly kind: BackendKind;
 	migrate(): Promise<void>;
@@ -253,6 +261,9 @@ export interface BusStore {
 	getMessage(id: number): Promise<MessageRow | null>;
 	getThread(messageId: number): Promise<MessageRow[]>;
 	listChannels(): Promise<ChannelSummary[]>;
+	addReaction(messageId: number, me: { id: string; name: string }, reaction: string): Promise<ReactionRow>;
+	removeReaction(messageId: number, sessionId: string, reaction: string): Promise<boolean>;
+	listReactions(messageIds: number[]): Promise<Record<number, ReactionRow[]>>;
 	scheduleMessage(me: { id: string; name: string }, options: ScheduleMessageOptions): Promise<ScheduledMessageRow>;
 	listScheduled(options?: ListScheduledOptions): Promise<ScheduledMessageRow[]>;
 	cancelScheduled(
@@ -314,6 +325,21 @@ export const MIN_LEASE_SECONDS = 30;
 export const MAX_LEASE_SECONDS = 86_400;
 export const MIN_SCHEDULE_DELAY_SECONDS = 1;
 export const MAX_SCHEDULE_DELAY_SECONDS = 30 * 86_400;
+export const MAX_REACTION_CHARS = 24;
+
+export function normalizeReaction(raw: string): string {
+	if (typeof raw !== "string") {
+		throw new BusError("validation_error", "reaction must be a string");
+	}
+	const trimmed = raw.trim();
+	if (!trimmed || trimmed.length > MAX_REACTION_CHARS) {
+		throw new BusError("validation_error", `reaction must be 1..${MAX_REACTION_CHARS} characters`);
+	}
+	if (/[\x00-\x1f\x7f]/.test(trimmed)) {
+		throw new BusError("validation_error", "reaction must not contain newlines or control characters");
+	}
+	return trimmed;
+}
 
 export function resolveDeliverAtIso(options: {
 	deliverInSeconds?: number | null;

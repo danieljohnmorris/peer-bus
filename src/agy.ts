@@ -627,7 +627,7 @@ export async function handleAgyHookPayload(
 				injectSteps: [
 					{
 						systemMessage: {
-							systemMessage: `[peer-bus] Live as ${me.name} (${me.id}). Incoming peer messages are delivered automatically; use peer-bus MCP tools (peer_sessions, peer_send with #channel/labels/reply_to/deliver_in_seconds, peer_ask, peer_receive with channel/thread_id/labels/search, peer_label for task/channel subscriptions, peer_tasks, peer_schedule) to coordinate with other coding agents.`,
+							systemMessage: `[peer-bus] Live as ${me.name} (${me.id}). Incoming peer messages are delivered automatically; use peer-bus MCP tools (peer_sessions, peer_send with #channel/labels/reply_to/deliver_in_seconds, peer_ask, peer_receive with channel/thread_id/labels/search, peer_label for task/channel subscriptions, peer_tasks, peer_schedule, peer_react for non-waking acks) to coordinate with other coding agents.`,
 						},
 					},
 				],

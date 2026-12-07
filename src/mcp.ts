@@ -47,7 +47,7 @@ const DEFAULT_PROTOCOL_VERSION = "2024-11-05";
 const SERVER_INFO = { name: "peer-bus", version: "1.3.0" };
 const SERVER_INSTRUCTIONS =
 	"You are connected to peer-bus, a shared message bus, live roster, and claimable task queue for coding agent sessions (Claude Code, Codex, Cursor, OpenCode, Antigravity/agy, VS Code, Claude Desktop, omp, Hermes, T3 Code). " +
-	"Use peer_sessions to see who is online, peer_label to advertise your task and/or subscribe to channels, peer_send/peer_ask (supporting '#channel', labels, reply_to threads, and deliver_in_seconds) to coordinate, peer_receive (supporting channel/thread_id/labels/search filters) to read traffic, peer_tasks to create/claim/renew/complete/fail shared tasks with leases and dependencies, and peer_schedule to create/list/cancel deferred messages. " +
+	"Use peer_sessions to see who is online, peer_label to advertise your task and/or subscribe to channels, peer_send/peer_ask (supporting '#channel', labels, reply_to threads, and deliver_in_seconds) to coordinate, peer_receive (supporting channel/thread_id/labels/search filters) to read traffic, peer_tasks to create/claim/renew/complete/fail shared tasks with leases and dependencies, peer_schedule to create/list/cancel deferred messages, and peer_react for lightweight non-waking acknowledgments (ack, eyes, done, emoji) that do not wake idle peers. " +
 	"Never send secrets or credentials over the bus.";
 
 const TOOLS = [
@@ -217,6 +217,20 @@ const TOOLS = [
 					description: "Status filter for list (default 'pending')",
 				},
 				limit: { type: "number", description: "Max rows to return (default 50)" },
+			},
+		},
+	},
+	{
+		name: "peer_react",
+		description:
+			"Add or remove a lightweight, strictly non-waking reaction (e.g. 'ack', 'eyes', 'done', 'blocked', emoji) on a peer-bus message without waking idle peers.",
+		inputSchema: {
+			type: "object",
+			required: ["message_id", "reaction"],
+			properties: {
+				message_id: { type: "number", description: "Message id to react to" },
+				reaction: { type: "string", description: "Reaction token or emoji (1..24 chars, no newlines/control chars)" },
+				remove: { type: "boolean", description: "Set true to remove your reaction instead of adding it" },
 			},
 		},
 	},
@@ -468,7 +482,8 @@ export function runMcpServer(argv: string[]): Promise<number> {
 						if (!row || !viewerId) {
 							return { content: [{ type: "text", text: `no message #${args.id}` }], isError: true };
 						}
-						return { content: [{ type: "text", text: formatMessage(row, viewerId) }] };
+						const rxMap = await store.listReactions([row.id]);
+						return { content: [{ type: "text", text: formatMessage(row, viewerId, { reactions: rxMap[row.id] }) }] };
 					}
 
 					const channel = typeof args.channel === "string" ? args.channel : undefined;
@@ -500,8 +515,16 @@ export function runMcpServer(argv: string[]): Promise<number> {
 						if (visible.length === 0) {
 							return { content: [{ type: "text", text: `no thread #${threadId}` }], isError: true };
 						}
+						const rxMap = await store.listReactions(visible.map((v) => v.row.id));
 						return {
-							content: [{ type: "text", text: visible.map((v) => formatMessage(v.row, v.viewerId)).join("\n\n") }],
+							content: [
+								{
+									type: "text",
+									text: visible
+										.map((v) => formatMessage(v.row, v.viewerId, { reactions: rxMap[v.row.id] }))
+										.join("\n\n"),
+								},
+							],
 						};
 					}
 
@@ -509,12 +532,17 @@ export function runMcpServer(argv: string[]): Promise<number> {
 					if (args.unread_only) {
 						await store.initCursor(reader, me.id);
 						const rows = await store.poll(reader, me.id, limit);
-						const text = rows.length ? rows.map((r) => formatMessage(r, me.id)).join("\n\n") : "(no unread messages)";
+						const rxMap = await store.listReactions(rows.map((r) => r.id));
+						const text = rows.length
+							? rows.map((r) => formatMessage(r, me.id, { reactions: rxMap[r.id] })).join("\n\n")
+							: "(no unread messages)";
 						return { content: [{ type: "text", text }] };
 					}
 					const rows = await store.recent(me.id, limit, { channel, labels, search });
-					const text = rows.length
-						? rows.reverse().map((r) => formatMessage(r, me.id)).join("\n\n")
+					const ordered = rows.reverse();
+					const rxMap = await store.listReactions(ordered.map((r) => r.id));
+					const text = ordered.length
+						? ordered.map((r) => formatMessage(r, me.id, { reactions: rxMap[r.id] })).join("\n\n")
 						: "(no traffic yet)";
 					return { content: [{ type: "text", text }] };
 				}
@@ -704,6 +732,49 @@ export function runMcpServer(argv: string[]): Promise<number> {
 						default:
 							throw new BusError("validation_error", `unknown peer_schedule action '${action}'`);
 					}
+				}
+				case "peer_react": {
+					const messageId = typeof args.message_id === "number" ? args.message_id : Number(args.message_id);
+					const reaction = String(args.reaction ?? "");
+					const remove = Boolean(args.remove);
+					if (!Number.isInteger(messageId) || messageId <= 0) {
+						throw new BusError("validation_error", "peer_react requires a positive integer message_id");
+					}
+					const row = await store.getMessage(messageId);
+					let actor = me;
+					let allowed = Boolean(row && canAccessMessage(row));
+					if (!allowed && row && agent === "agy" && row.to_id) {
+						const localTarget = resolveLocalAgySessionById(row.to_id);
+						if (localTarget) {
+							actor = localTarget;
+							allowed = true;
+						}
+					}
+					if (!row || !allowed) {
+						return { content: [{ type: "text", text: `no message #${messageId}` }], isError: true };
+					}
+					if (remove) {
+						const removed = await store.removeReaction(messageId, actor.id, reaction);
+						return {
+							content: [
+								{
+									type: "text",
+									text: removed
+										? `removed reaction '${reaction.trim()}' from #${messageId}`
+										: `no matching reaction '${reaction.trim()}' on #${messageId}`,
+								},
+							],
+						};
+					}
+					const saved = await store.addReaction(messageId, actor, reaction);
+					return {
+						content: [
+							{
+								type: "text",
+								text: `reacted '${saved.reaction}' on #${saved.message_id} (non-waking)`,
+							},
+						],
+					};
 				}
 				default:
 					return { content: [{ type: "text", text: `unknown tool '${name}'` }], isError: true };

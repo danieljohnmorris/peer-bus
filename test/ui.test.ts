@@ -466,6 +466,9 @@ describe("Local Web Inspector (peer-bus ui, FR-18..FR-21)", () => {
 			const m1 = await store.send(omp, "#auth/api", "note", "Root <script>window.__xss=1</script>", {
 				labels: { kind: "bug" },
 			});
+			await store.addReaction(m1.id, omp, "ack");
+			await store.addReaction(m1.id, agy, "ack");
+			await store.addReaction(m1.id, agy, "eyes");
 			const m2 = await store.send(agy, "#auth/api", "reply", "Investigating", { replyTo: m1.id });
 			await store.send(omp, "#auth/api", "reply", "Done", { replyTo: m2.id });
 			await store.send(omp, "#dev", "note", "Dev note");
@@ -583,6 +586,8 @@ describe("Local Web Inspector (peer-bus ui, FR-18..FR-21)", () => {
 				expect(byId.get("channel-list")!.textContent).toContain("#auth/api");
 				expect(byId.get("channel-list")!.textContent).toContain("#dev");
 				expect(byId.get("message-list")!.textContent).toContain("<script>window.__xss=1</script>");
+				expect(byId.get("message-list")!.textContent).toContain("ack 2");
+				expect(byId.get("message-list")!.textContent).toContain("eyes 1");
 				expect(byId.get("scheduled-count")!.textContent).toBe("1");
 
 				// 4 disjoint task buckets rendered

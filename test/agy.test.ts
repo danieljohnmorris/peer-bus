@@ -367,6 +367,18 @@ describe("Antigravity (agy) hooks & push helpers", () => {
 			expect(pushed).toContain(convId);
 			expect(pushed).toContain("Are the auth tests green?");
 			expect(pushed).toContain("reply_to:");
+
+			// Reacting to a message MUST NOT wake the idle agy session (0 additional agentapi/agy calls)
+			const logBeforeReact = readFileSync(logPath, "utf8");
+			const reactStore = createStore({ backend: "sqlite", path: dbPath });
+			try {
+				await reactStore.addReaction(2, { id: "codex:mac:99:beef", name: "codex@mac#beef" }, "ack");
+				await reactStore.addReaction(2, { id: "codex:mac:99:beef", name: "codex@mac#beef" }, "eyes");
+			} finally {
+				await reactStore.close();
+			}
+			await new Promise((r) => setTimeout(r, 700));
+			expect(readFileSync(logPath, "utf8")).toBe(logBeforeReact);
 		} finally {
 			watcher.kill("SIGTERM");
 		}

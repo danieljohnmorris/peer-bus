@@ -22,6 +22,7 @@ import {
 	normalizeChannel,
 	normalizeChannelList,
 	normalizeLabels,
+	normalizeReaction,
 	parseChannelRef,
 	resolveDeliverAtIso,
 	sleep,
@@ -45,6 +46,7 @@ import {
 	type MessageRow,
 	type PollOptions,
 	type PruneReport,
+	type ReactionRow,
 	type ScheduleMessageOptions,
 	type ScheduledMessageRow,
 	type ScheduledStatus,
@@ -656,6 +658,85 @@ export class PostgresBusStore implements BusStore {
 			last_ts: normalizePgTimestamp(r.last_ts),
 			last_id: Number(r.last_id),
 		}));
+	}
+
+	async addReaction(messageId: number, me: { id: string; name: string }, reaction: string): Promise<ReactionRow> {
+		if (!Number.isInteger(messageId) || messageId <= 0) {
+			throw new BusError("validation_error", `invalid message_id '${messageId}'`);
+		}
+		const clean = normalizeReaction(reaction);
+		const exists = await this.query<{ id: string }>("select id from bus.messages where id = $1", [messageId]);
+		if (exists.length === 0) {
+			throw new BusError("validation_error", `message #${messageId} does not exist`);
+		}
+		const rows = await this.query<{
+			message_id: string | number;
+			session_id: string;
+			session_name: string;
+			reaction: string;
+			ts: unknown;
+		}>(
+			`insert into bus.reactions (message_id, session_id, session_name, reaction, ts)
+			 values ($1, $2, $3, $4, now())
+			 on conflict (message_id, session_id, reaction) do update
+			   set session_name = excluded.session_name, ts = excluded.ts
+			 returning message_id, session_id, session_name, reaction, ts`,
+			[messageId, me.id, me.name, clean],
+		);
+		const row = rows[0];
+		return {
+			message_id: Number(row?.message_id ?? messageId),
+			session_id: row?.session_id ?? me.id,
+			session_name: row?.session_name ?? me.name,
+			reaction: row?.reaction ?? clean,
+			ts: row ? normalizePgTimestamp(row.ts) : canonicalIso(),
+		};
+	}
+
+	async removeReaction(messageId: number, sessionId: string, reaction: string): Promise<boolean> {
+		if (!Number.isInteger(messageId) || messageId <= 0) {
+			throw new BusError("validation_error", `invalid message_id '${messageId}'`);
+		}
+		const clean = normalizeReaction(reaction);
+		const rows = await this.query<{ message_id: string | number }>(
+			`delete from bus.reactions
+			  where message_id = $1 and session_id = $2 and reaction = $3
+			  returning message_id`,
+			[messageId, sessionId, clean],
+		);
+		return rows.length > 0;
+	}
+
+	async listReactions(messageIds: number[]): Promise<Record<number, ReactionRow[]>> {
+		const ids = [...new Set(messageIds.filter((id) => Number.isInteger(id) && id > 0))];
+		const out: Record<number, ReactionRow[]> = {};
+		if (ids.length === 0) return out;
+		const rows = await this.query<{
+			message_id: string | number;
+			session_id: string;
+			session_name: string;
+			reaction: string;
+			ts: unknown;
+		}>(
+			`select message_id, session_id, session_name, reaction, ts
+			   from bus.reactions
+			  where message_id = any(array(select (elem)::bigint from jsonb_array_elements_text($1::text::jsonb) as elem))
+			  order by message_id asc, ts asc, session_id asc`,
+			[JSON.stringify(ids.map(String))],
+		);
+		for (const row of rows) {
+			const mid = Number(row.message_id);
+			const bucket = out[mid] ?? [];
+			bucket.push({
+				message_id: mid,
+				session_id: row.session_id,
+				session_name: row.session_name,
+				reaction: row.reaction,
+				ts: normalizePgTimestamp(row.ts),
+			});
+			out[mid] = bucket;
+		}
+		return out;
 	}
 
 	async awaitReply(

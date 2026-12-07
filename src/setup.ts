@@ -1048,7 +1048,7 @@ const AGY_RULE_CONTENT = [
 	"You are connected to **peer-bus**, a shared message bus and live roster for coding agents (Claude Code, Codex, Cursor, OpenCode, Antigravity, omp, etc.).",
 	"",
 	"- Incoming direct peer messages (`[peer-bus #id ...]`) are pushed automatically; reply using the `peer-bus` MCP tool `peer_send` with `reply_to: <id>` when asked a question or given a steer.",
-	"- Use `peer_sessions` to see live peer sessions, `peer_label` to advertise your task and/or subscribe to channels, `peer_send` / `peer_ask` (supporting `#channel`, labels, `reply_to` threads, and `deliver_in_seconds`) to message peers, `peer_receive` (with `channel`/`thread_id`/`labels`/`search` filters) to read traffic, `peer_tasks` to create/claim/complete shared tasks with leases & dependencies, and `peer_schedule` to manage deferred messages.",
+	"- Use `peer_sessions` to see live peer sessions, `peer_label` to advertise your task and/or subscribe to channels, `peer_send` / `peer_ask` (supporting `#channel`, labels, `reply_to` threads, and `deliver_in_seconds`) to message peers, `peer_receive` (with `channel`/`thread_id`/`labels`/`search` filters) to read traffic, `peer_tasks` to create/claim/complete shared tasks with leases & dependencies, `peer_schedule` to manage deferred messages, and `peer_react` for lightweight non-waking acks without waking idle peers.",
 	"- Never send secrets, tokens, or credentials over `peer-bus`.",
 	"",
 ].join("\n");

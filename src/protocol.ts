@@ -8,7 +8,7 @@
  */
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { ScheduledMessageRow, ScheduledStatus, TaskFilterStatus, TaskRow } from "./store/types.ts";
+import type { ReactionRow, ScheduledMessageRow, ScheduledStatus, TaskFilterStatus, TaskRow } from "./store/types.ts";
 
 const env = (primary: string, fallback?: string): string | undefined =>
 	process.env[primary]?.trim() || (fallback ? process.env[fallback]?.trim() : undefined);
@@ -141,6 +141,14 @@ export interface ScheduleRequest {
 	limit?: number;
 }
 
+export interface ReactRequest {
+	t: "react";
+	n: number;
+	messageId: number;
+	reaction: string;
+	remove?: boolean;
+}
+
 /** Everything a session asks for and waits on, as opposed to fire-and-forget. */
 export type RequestMessage =
 	| SendRequest
@@ -148,7 +156,8 @@ export type RequestMessage =
 	| SessionsRequest
 	| WatchRequest
 	| TasksRequest
-	| ScheduleRequest;
+	| ScheduleRequest
+	| ReactRequest;
 
 export type ToDaemon = HelloMessage | BeatMessage | RequestMessage;
 
@@ -217,6 +226,9 @@ export interface DaemonReply {
 	/** Scheduled rows returned by `schedule` requests. */
 	scheduled?: ScheduledMessageRow;
 	scheduledList?: ScheduledMessageRow[];
+	/** Reaction result returned by `react` requests. */
+	reaction?: ReactionRow;
+	removed?: boolean;
 	error?: string;
 	errorCode?: string;
 }

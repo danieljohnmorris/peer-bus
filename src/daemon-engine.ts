@@ -15,6 +15,7 @@ import {
 	type FromDaemon,
 	type HelloMessage,
 	type PeerPush,
+	type ReactRequest,
 	type ScheduleRequest,
 	type SessionIdentity,
 	type TasksRequest,
@@ -258,12 +259,13 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 			if (!row || !canAccess(row)) {
 				return { t: "reply", n: message.n, ok: false, error: `no peer-bus message #${message.msgId}` };
 			}
+			const rxMap = await bus.listReactions([row.id]);
 			return {
 				t: "reply",
 				n: message.n,
 				ok: true,
 				body: row.text,
-				text: formatMessage(row, conn.session.id),
+				text: formatMessage(row, conn.session.id, { reactions: rxMap[row.id] }),
 				message: wireMessage(row),
 			};
 		}
@@ -272,11 +274,12 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 			if (thread.length === 0) {
 				return { t: "reply", n: message.n, ok: false, error: `no peer-bus thread #${message.threadId}` };
 			}
+			const rxMap = await bus.listReactions(thread.map((r) => r.id));
 			return {
 				t: "reply",
 				n: message.n,
 				ok: true,
-				text: thread.map((row) => formatMessage(row, conn.session.id)).join("\n\n"),
+				text: thread.map((row) => formatMessage(row, conn.session.id, { reactions: rxMap[row.id] })).join("\n\n"),
 				message: thread[thread.length - 1] ? wireMessage(thread[thread.length - 1]!) : undefined,
 			};
 		}
@@ -287,12 +290,42 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 		});
 		if (rows.length === 0) return { t: "reply", n: message.n, ok: true, text: "peer-bus: no traffic yet" };
 		const ordered = rows.reverse();
+		const rxMap = await bus.listReactions(ordered.map((r) => r.id));
 		return {
 			t: "reply",
 			n: message.n,
 			ok: true,
-			text: ordered.map((row) => formatMessage(row, conn.session.id)).join("\n\n"),
+			text: ordered.map((row) => formatMessage(row, conn.session.id, { reactions: rxMap[row.id] })).join("\n\n"),
 			message: ordered[ordered.length - 1] ? wireMessage(ordered[ordered.length - 1]!) : undefined,
+		};
+	}
+
+	async function handleReact(conn: AttachedSession, message: ReactRequest): Promise<DaemonReply> {
+		const me = { id: conn.session.id, name: conn.session.name };
+		const row = await bus.getMessage(message.messageId);
+		const canAccess = row && (row.from_id === me.id || row.to_id === me.id || row.to_id === null);
+		if (!canAccess) {
+			return { t: "reply", n: message.n, ok: false, error: `no peer-bus message #${message.messageId}` };
+		}
+		if (message.remove) {
+			const removed = await bus.removeReaction(message.messageId, me.id, message.reaction);
+			return {
+				t: "reply",
+				n: message.n,
+				ok: true,
+				removed,
+				text: removed
+					? `removed reaction '${message.reaction.trim()}' from #${message.messageId}`
+					: `no matching reaction '${message.reaction.trim()}' on #${message.messageId}`,
+			};
+		}
+		const reaction = await bus.addReaction(message.messageId, me, message.reaction);
+		return {
+			t: "reply",
+			n: message.n,
+			ok: true,
+			reaction,
+			text: `reacted '${reaction.reaction}' on #${reaction.message_id} (non-waking)`,
 		};
 	}
 
@@ -459,6 +492,8 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 				return { conn, out: await handleTasks(requireSession(conn), message) };
 			case "schedule":
 				return { conn, out: await handleSchedule(requireSession(conn), message) };
+			case "react":
+				return { conn, out: await handleReact(requireSession(conn), message) };
 		}
 	}
 

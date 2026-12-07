@@ -382,6 +382,7 @@ const USAGE = [
 	"  scheduled [list [--status pending|all]] | scheduled cancel <id>",
 	"  ask  <to> <text|-> [--wait seconds]",
 	"  reply <id> <text|->",
+	"  react <message-id> <reaction> [--remove] [--as <session>] [--json]",
 	"  inbox [--limit n] [--channel <ch>] [--thread <id>] [--label k=v] [--search <q>] [--as <session>]",
 	"  tail [--channel <ch>] [--label k=v] [--search <q>] [--as <session>] [--interval seconds]",
 	"  channels [--json]",
@@ -581,8 +582,13 @@ async function main(argv: string[]): Promise<number> {
 			const threadFlag = flagString(args, "thread");
 			if (threadFlag) {
 				const rows = await bus.getThread(Number(threadFlag));
+				const rxMap = await bus.listReactions(rows.map((r) => r.id));
 				if (args.flags.json) console.log(JSON.stringify(rows, null, 2));
-				else console.log(rows.map((row) => formatMessage(row, me.id)).join("\n\n") || "(no traffic)");
+				else {
+					console.log(
+						rows.map((row) => formatMessage(row, me.id, { reactions: rxMap[row.id] })).join("\n\n") || "(no traffic)",
+					);
+				}
 				return 0;
 			}
 			const rawLabels = flagList(args, "label");
@@ -591,9 +597,38 @@ async function main(argv: string[]): Promise<number> {
 				labels: rawLabels.length > 0 ? parseLabelPairs(rawLabels) : undefined,
 				search: flagString(args, "search"),
 			};
-			const rows = await bus.recent(me.id, Number(flagString(args, "limit") ?? 20), filter);
-			if (args.flags.json) console.log(JSON.stringify(rows.reverse(), null, 2));
-			else console.log(rows.reverse().map((row) => formatMessage(row, me.id)).join("\n\n") || "(no traffic)");
+			const rows = (await bus.recent(me.id, Number(flagString(args, "limit") ?? 20), filter)).reverse();
+			const rxMap = await bus.listReactions(rows.map((r) => r.id));
+			if (args.flags.json) console.log(JSON.stringify(rows, null, 2));
+			else {
+				console.log(
+					rows.map((row) => formatMessage(row, me.id, { reactions: rxMap[row.id] })).join("\n\n") || "(no traffic)",
+				);
+			}
+			return 0;
+		}
+		case "react": {
+			const msgId = Number(args.positional.shift() ?? 0);
+			const reaction = args.positional.shift() ?? "";
+			if (!msgId || !reaction) {
+				throw new Error("react needs message id and reaction: `peer-bus react <message-id> <reaction> [--remove]`");
+			}
+			const me = await resolveIdentity(bus, args);
+			if (args.flags.remove) {
+				const removed = await bus.removeReaction(msgId, me.id, reaction);
+				if (args.flags.json) console.log(JSON.stringify({ message_id: msgId, reaction: reaction.trim(), removed }, null, 2));
+				else {
+					console.log(
+						removed
+							? `removed reaction '${reaction.trim()}' from #${msgId}`
+							: `no matching reaction '${reaction.trim()}' on #${msgId}`,
+					);
+				}
+				return 0;
+			}
+			const saved = await bus.addReaction(msgId, me, reaction);
+			if (args.flags.json) console.log(JSON.stringify(saved, null, 2));
+			else console.log(`reacted '${saved.reaction}' on #${saved.message_id} (non-waking)`);
 			return 0;
 		}
 		case "channels": {
@@ -606,8 +641,14 @@ async function main(argv: string[]): Promise<number> {
 			const id = Number(args.positional.shift() ?? 0);
 			if (!id) throw new Error("thread needs a message id: `peer-bus thread <id>`");
 			const rows = await bus.getThread(id);
+			const rxMap = await bus.listReactions(rows.map((r) => r.id));
 			if (args.flags.json) console.log(JSON.stringify(rows, null, 2));
-			else console.log(rows.map((row) => formatMessage(row)).join("\n\n") || `peer-bus: no thread #${id}`);
+			else {
+				console.log(
+					rows.map((row) => formatMessage(row, undefined, { reactions: rxMap[row.id] })).join("\n\n") ||
+						`peer-bus: no thread #${id}`,
+				);
+			}
 			return 0;
 		}
 		case "subscribe": {

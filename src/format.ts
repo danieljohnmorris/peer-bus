@@ -6,6 +6,7 @@ import {
 	taskEffectiveState,
 	type ChannelSummary,
 	type MessageRow,
+	type ReactionRow,
 	type ScheduledMessageRow,
 	type SessionRow,
 	type TaskRow,
@@ -50,7 +51,11 @@ const wrapIndent = (text: string, indent = "  ", width = 100): string =>
 		.map((line) => (line.length > width ? line.match(new RegExp(`.{1,${width}}`, "g"))!.join(`\n${indent}`) : line))
 		.join(`\n${indent}`);
 
-export function formatMessage(row: MessageRow, meId?: string): string {
+export interface FormatMessageOptions {
+	reactions?: ReactionRow[];
+}
+
+export function formatMessage(row: MessageRow, meId?: string, options?: FormatMessageOptions): string {
 	const when = new Date(row.ts).toISOString().replace("T", " ").slice(0, 19);
 	const dest =
 		row.to_id === null
@@ -66,7 +71,20 @@ export function formatMessage(row: MessageRow, meId?: string): string {
 	const thread = row.thread_id && row.thread_id !== row.reply_to ? ` (thread #${row.thread_id})` : "";
 	const labelEntries = Object.entries(row.labels ?? {});
 	const labelTag = labelEntries.length > 0 ? ` [${labelEntries.map(([k, v]) => `${k}=${v}`).join(", ")}]` : "";
-	return `#${row.id} ${when} ${row.kind} ${direction}${chTag}${reply}${thread}${labelTag}\n${wrapIndent(row.text)}`;
+	let out = `#${row.id} ${when} ${row.kind} ${direction}${chTag}${reply}${thread}${labelTag}\n${wrapIndent(row.text)}`;
+	const reactions = options?.reactions;
+	if (reactions && reactions.length > 0) {
+		const counts = new Map<string, number>();
+		for (const r of reactions) {
+			counts.set(r.reaction, (counts.get(r.reaction) ?? 0) + 1);
+		}
+		const summary = [...counts.entries()]
+			.sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+			.map(([sym, n]) => `${sym}(${n})`)
+			.join(", ");
+		out += `\n  [reactions: ${summary}]`;
+	}
+	return out;
 }
 
 export function formatChannels(rows: ChannelSummary[]): string {
