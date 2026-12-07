@@ -249,6 +249,7 @@ export interface BusStore {
 	poll(reader: string, sessionId: string, limit?: number, options?: PollOptions): Promise<MessageRow[]>;
 	initCursor(reader: string, sessionId: string): Promise<void>;
 	recent(sessionId: string, limit?: number, filter?: MessageFilter): Promise<MessageRow[]>;
+	listMessages(limit?: number, filter?: MessageFilter): Promise<MessageRow[]>;
 	getMessage(id: number): Promise<MessageRow | null>;
 	getThread(messageId: number): Promise<MessageRow[]>;
 	listChannels(): Promise<ChannelSummary[]>;

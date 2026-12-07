@@ -735,6 +735,27 @@ export class SqliteBusStore implements BusStore {
 		return rows.filter((row) => messageMatchesFilter(row, filter)).slice(0, limit);
 	}
 
+	async listMessages(limit = 100, filter?: MessageFilter): Promise<MessageRow[]> {
+		const hasFilter = Boolean(
+			filter &&
+				(filter.channel ||
+					filter.threadId !== undefined ||
+					(filter.labels && Object.keys(filter.labels).length > 0) ||
+					filter.search?.trim()),
+		);
+		const fetchLimit = hasFilter ? Math.max(limit * 20, 500) : limit;
+		const rows = this.db
+			.prepare<RawMessageRow>(
+				`SELECT id, ts, from_id, from_name, to_id, kind, text, reply_to, channel, thread_id, labels, meta
+				   FROM messages
+				  ORDER BY id DESC LIMIT ?1`,
+			)
+			.all(fetchLimit)
+			.map(toMessageRow);
+		if (!hasFilter) return rows;
+		return rows.filter((row) => messageMatchesFilter(row, filter)).slice(0, limit);
+	}
+
 	async getMessage(id: number): Promise<MessageRow | null> {
 		const row = this.db
 			.prepare<RawMessageRow>(

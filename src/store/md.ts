@@ -872,6 +872,13 @@ export class MarkdownBusStore implements BusStore {
 			.slice(0, limit);
 	}
 
+	async listMessages(limit = 100, filter?: MessageFilter): Promise<MessageRow[]> {
+		return this.readMessages()
+			.filter((m) => messageMatchesFilter(m, filter))
+			.sort((a, b) => b.id - a.id)
+			.slice(0, limit);
+	}
+
 	async getMessage(id: number): Promise<MessageRow | null> {
 		return this.readMessages().find((m) => m.id === id) ?? null;
 	}

@@ -26,6 +26,7 @@ import {
 	formatTasks,
 } from "../src/format.ts";
 import { runMcpServer } from "../src/mcp.ts";
+import { startUiServer } from "../src/ui.ts";
 import {
 	formatDoctorReport,
 	formatSetupReport,
@@ -394,6 +395,7 @@ const USAGE = [
 	"  tasks claim [<id>] [--channel <ch>] [--label k=v] [--lease 15m] [--wait 10m]",
 	"  tasks renew|complete|fail|release <id> --epoch <n> [<text|->]",
 	"  tasks run [<id>] [--channel <ch>] [--label k=v] [--lease 15m] -- <command...>",
+	"  ui [--port 4173] [--host 127.0.0.1] [--allow-remote] [--open]",
 	"  migrate | stats",
 	"  prune [--days n]         old messages, unreferenced terminal tasks, and gone sessions",
 	"",
@@ -703,6 +705,37 @@ async function main(argv: string[]): Promise<number> {
 		case "tasks":
 		case "task": {
 			return await runTasksCommand(bus, args);
+		}
+		case "ui":
+		case "inspect": {
+			const portFlag = flagString(args, "port");
+			const port = portFlag !== undefined ? Number(portFlag) : 4173;
+			if (!Number.isInteger(port) || port < 0 || port > 65535) {
+				throw new BusError("validation_error", `invalid port '${portFlag}'`);
+			}
+			const host = flagString(args, "host") ?? "127.0.0.1";
+			const allowRemote = Boolean(args.flags["allow-remote"]);
+			const handle = await startUiServer(bus, { host, port, allowRemote });
+			const stopped = new Promise<void>((resolveStop) => {
+				const shutdown = () => {
+					void handle.close().finally(resolveStop);
+				};
+				process.once("SIGINT", shutdown);
+				process.once("SIGTERM", shutdown);
+			});
+			console.log(`peer-bus ui listening at ${handle.url} (backend: ${bus.kind}; ctrl-c to stop)`);
+			if (args.flags.open) {
+				const openCmd = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
+				const openArgs = process.platform === "win32" ? ["/c", "start", "", handle.url] : [handle.url];
+				try {
+					const child = spawn(openCmd, openArgs, { detached: true, stdio: "ignore" });
+					child.unref();
+				} catch {
+					// best effort
+				}
+			}
+			await stopped;
+			return 0;
 		}
 		case "migrate": {
 			await bus.migrate();

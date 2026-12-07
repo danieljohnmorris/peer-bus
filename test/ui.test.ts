@@ -1,0 +1,749 @@
+import { afterEach, describe, expect, test } from "vitest";
+import { spawn, spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import vm from "node:vm";
+import { BusError, MarkdownBusStore, PostgresBusStore, SqliteBusStore, localHost, type DbClient } from "../src/store/index.ts";
+import { createUiHandler, startUiServer, type UiRequestHandler } from "../src/ui.ts";
+
+const DIST_BUS_BIN = fileURLToPath(new URL("../dist/bus.js", import.meta.url));
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix = "peer-bus-ui-test-"): string {
+	const dir = mkdtempSync(join(tmpdir(), prefix));
+	tempDirs.push(dir);
+	return dir;
+}
+
+afterEach(() => {
+	while (tempDirs.length > 0) {
+		rmSync(tempDirs.pop()!, { recursive: true, force: true });
+	}
+});
+
+interface MockHttpResult {
+	status: number;
+	headers: Record<string, string>;
+	body: string;
+	bodyBuffer: Buffer;
+}
+
+async function invokeUi(
+	handler: UiRequestHandler,
+	path: string,
+	options: { method?: string; headers?: Record<string, string> } = {},
+): Promise<MockHttpResult> {
+	const req = new EventEmitter() as unknown as IncomingMessage;
+	req.method = options.method ?? "GET";
+	req.url = path;
+	req.headers = { host: "127.0.0.1:4173", ...normalizeHeaders(options.headers ?? {}) };
+
+	let status = 200;
+	const headers: Record<string, string> = {};
+	const chunks: Buffer[] = [];
+	const res = new EventEmitter() as unknown as ServerResponse & {
+		writeHead: (code: number, hdrs?: Record<string, string>) => unknown;
+		write: (chunk: string | Buffer) => boolean;
+		end: (chunk?: string | Buffer) => void;
+	};
+	let resolveDone!: () => void;
+	const done = new Promise<void>((r) => {
+		resolveDone = r;
+	});
+
+	res.writeHead = (code: number, hdrs?: Record<string, string>) => {
+		status = code;
+		if (hdrs) {
+			for (const [k, v] of Object.entries(hdrs)) headers[k.toLowerCase()] = String(v);
+		}
+		return res;
+	};
+	res.write = (chunk: string | Buffer) => {
+		chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
+		return true;
+	};
+	res.end = (chunk?: string | Buffer) => {
+		if (chunk !== undefined) {
+			chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
+		}
+		resolveDone();
+	};
+
+	await handler.handleRequest(req, res);
+	await done;
+	const bodyBuffer = Buffer.concat(chunks);
+	return { status, headers, body: bodyBuffer.toString("utf8"), bodyBuffer };
+}
+
+function openMockSse(handler: UiRequestHandler, path = "/api/events") {
+	const req = new EventEmitter() as unknown as IncomingMessage;
+	req.method = "GET";
+	req.url = path;
+	req.headers = { host: "127.0.0.1:4173" };
+
+	let status = 200;
+	const headers: Record<string, string> = {};
+	const events: string[] = [];
+	let closed = false;
+	const res = new EventEmitter() as unknown as ServerResponse & {
+		writeHead: (code: number, hdrs?: Record<string, string>) => unknown;
+		write: (chunk: string | Buffer) => boolean;
+		end: () => void;
+	};
+	res.writeHead = (code: number, hdrs?: Record<string, string>) => {
+		status = code;
+		if (hdrs) {
+			for (const [k, v] of Object.entries(hdrs)) headers[k.toLowerCase()] = String(v);
+		}
+		return res;
+	};
+	res.write = (chunk: string | Buffer) => {
+		if (closed) throw new Error("stream closed");
+		events.push(typeof chunk === "string" ? chunk : chunk.toString("utf8"));
+		return true;
+	};
+	res.end = () => {
+		closed = true;
+	};
+
+	const started = handler.handleRequest(req, res);
+	return {
+		started,
+		events,
+		get status() {
+			return status;
+		},
+		headers,
+		disconnect() {
+			closed = true;
+			(req as unknown as EventEmitter).emit("close");
+		},
+	};
+}
+
+function normalizeHeaders(hdrs: Record<string, string>): Record<string, string> {
+	const out: Record<string, string> = {};
+	for (const [k, v] of Object.entries(hdrs)) out[k.toLowerCase()] = v;
+	return out;
+}
+
+class FakeClassList {
+	private classes = new Set<string>();
+	constructor(initial = "") {
+		this.setFromString(initial);
+	}
+	setFromString(val: string) {
+		this.classes.clear();
+		for (const c of val.split(/\s+/).filter(Boolean)) this.classes.add(c);
+	}
+	toString() {
+		return [...this.classes].join(" ");
+	}
+	add(...names: string[]) {
+		for (const n of names) this.classes.add(n);
+	}
+	remove(...names: string[]) {
+		for (const n of names) this.classes.delete(n);
+	}
+	contains(name: string) {
+		return this.classes.has(name);
+	}
+	toggle(name: string, force?: boolean) {
+		if (force === undefined) {
+			if (this.classes.has(name)) {
+				this.classes.delete(name);
+				return false;
+			}
+			this.classes.add(name);
+			return true;
+		}
+		if (force) this.classes.add(name);
+		else this.classes.delete(name);
+		return force;
+	}
+}
+
+class FakeElement {
+	tagName: string;
+	id = "";
+	dataset: Record<string, string> = {};
+	value = "";
+	type = "";
+	href = "";
+	src = "";
+	alt = "";
+	target = "";
+	rel = "";
+	childNodes: FakeElement[] = [];
+	classList: FakeClassList;
+	private _text = "";
+	private listeners = new Map<string, ((ev: unknown) => void)[]>();
+
+	constructor(tag: string, className = "") {
+		this.tagName = tag.toUpperCase();
+		this.classList = new FakeClassList(className);
+	}
+
+	get className(): string {
+		return this.classList.toString();
+	}
+	set className(val: string) {
+		this.classList.setFromString(val);
+	}
+	get textContent(): string {
+		if (this.childNodes.length === 0) return this._text;
+		return this._text + this.childNodes.map((c) => c.textContent).join("");
+	}
+	set textContent(val: string) {
+		this._text = String(val);
+		this.childNodes = [];
+	}
+	get innerHTML(): string {
+		throw new Error("innerHTML access forbidden");
+	}
+	set innerHTML(_val: string) {
+		throw new Error("innerHTML mutation forbidden");
+	}
+	setAttribute(name: string, _val: string) {
+		if (name.toLowerCase() === "style") {
+			throw new Error("inline style attribute forbidden under strict CSP");
+		}
+	}
+	appendChild(child: FakeElement): FakeElement {
+		this.childNodes.push(child);
+		return child;
+	}
+	replaceChildren(...nodes: FakeElement[]): void {
+		this._text = "";
+		this.childNodes = [...nodes];
+	}
+	addEventListener(type: string, fn: (ev: unknown) => void): void {
+		const arr = this.listeners.get(type) ?? [];
+		arr.push(fn);
+		this.listeners.set(type, arr);
+	}
+	dispatch(type: string, ev: unknown = { preventDefault() {} }): void {
+		for (const fn of this.listeners.get(type) ?? []) fn(ev);
+	}
+	querySelectorAll(selector: string): FakeElement[] {
+		const out: FakeElement[] = [];
+		const cls = selector.startsWith(".") ? selector.slice(1) : "";
+		const walk = (node: FakeElement) => {
+			if (cls && node.classList.contains(cls)) out.push(node);
+			for (const c of node.childNodes) walk(c);
+		};
+		for (const c of this.childNodes) walk(c);
+		return out;
+	}
+	querySelector(selector: string): FakeElement | null {
+		return this.querySelectorAll(selector)[0] ?? null;
+	}
+}
+
+describe("Local Web Inspector (peer-bus ui, FR-18..FR-21)", () => {
+	test("enforces loopback binding, DNS-rebinding Host 403, read-only 405, strict CSP, and zero inline script/style", async () => {
+		const dir = makeTempDir();
+		const store = new SqliteBusStore(join(dir, "bus.sqlite"));
+		try {
+			await store.migrate();
+
+			// Refuses non-loopback host without allowRemote
+			await expect(startUiServer(store, { host: "0.0.0.0", port: 0 })).rejects.toThrow(BusError);
+
+			// Real loopback listen works and closes cleanly
+			const serverHandle = await startUiServer(store, { host: "127.0.0.1", port: 0 });
+			expect(serverHandle.host).toBe("127.0.0.1");
+			expect(serverHandle.port).toBeGreaterThan(0);
+			expect(serverHandle.url).toBe(`http://127.0.0.1:${serverHandle.port}`);
+			await serverHandle.close();
+
+			const handler = createUiHandler(store, { host: "127.0.0.1", pollIntervalMs: 80 });
+			try {
+				const html = await invokeUi(handler, "/");
+				expect(html.status).toBe(200);
+				expect(html.headers["x-content-type-options"]).toBe("nosniff");
+				expect(html.headers["x-frame-options"]).toBe("DENY");
+				expect(html.headers["referrer-policy"]).toBe("no-referrer");
+				expect(html.headers["content-security-policy"]).toContain("script-src 'self'");
+				expect(html.headers["content-security-policy"]).toContain("style-src 'self'");
+				expect(html.body).not.toMatch(/https?:\/\//i);
+				expect(html.body).not.toMatch(/\sstyle=/i);
+				expect(html.body).not.toMatch(/<script>[^<]/i);
+
+				const headRes = await invokeUi(handler, "/", { method: "HEAD" });
+				expect(headRes.status).toBe(200);
+				expect(headRes.body).toBe("");
+
+				const css = await invokeUi(handler, "/app.css");
+				expect(css.status).toBe(200);
+				expect(css.headers["content-type"]).toContain("text/css");
+				expect(css.body).not.toMatch(/https?:\/\//i);
+				// Responsive desktop + mobile breakpoints and overflow protection
+				expect(css.body).toContain("overflow-x: hidden");
+				expect(css.body).toContain("@media (max-width: 760px)");
+				expect(css.body).toContain(".mobile-only");
+
+				const js = await invokeUi(handler, "/app.js");
+				expect(js.status).toBe(200);
+				expect(js.headers["content-type"]).toContain("javascript");
+				expect(js.body).not.toContain("innerHTML");
+				expect(js.body).not.toMatch(/https?:\/\//i);
+
+				// DNS-rebinding defense: evil Host header -> 403
+				const rebind = await invokeUi(handler, "/api/snapshot", {
+					headers: { Host: "evil.example:4173" },
+				});
+				expect(rebind.status).toBe(403);
+
+				// Localhost & IPv6 loopback Host headers accepted
+				expect((await invokeUi(handler, "/api/snapshot", { headers: { Host: "localhost:4173" } })).status).toBe(200);
+				expect((await invokeUi(handler, "/api/snapshot", { headers: { Host: "[::1]:4173" } })).status).toBe(200);
+
+				// Read-only: POST/PUT/DELETE -> 405 with Allow header
+				for (const method of ["POST", "PUT", "DELETE", "PATCH"]) {
+					const res = await invokeUi(handler, "/api/snapshot", { method });
+					expect(res.status).toBe(405);
+					expect(res.headers.allow).toBe("GET, HEAD");
+				}
+			} finally {
+				handler.close();
+			}
+
+			// allowRemote allows non-loopback Host headers
+			const remoteHandler = createUiHandler(store, { host: "0.0.0.0", allowRemote: true });
+			try {
+				const ok = await invokeUi(remoteHandler, "/api/snapshot", { headers: { Host: "10.0.0.5:4173" } });
+				expect(ok.status).toBe(200);
+			} finally {
+				remoteHandler.close();
+			}
+		} finally {
+			await store.close();
+		}
+	});
+
+	test("serves seeded snapshot filters, threads, disjoint task buckets, XSS-literal payloads, SSE live updates, and pauses polling with 0 clients", async () => {
+		const dir = makeTempDir();
+		const store = new SqliteBusStore(join(dir, "bus.sqlite"));
+		try {
+			await store.migrate();
+			const host = localHost();
+			const omp = { id: "omp-1", name: "app@h#1111", host, agent: "omp", model: "claude", pid: process.pid };
+			const agy = { id: "agy:2222-aaaa", name: "api@h#2222", host, agent: "agy", model: "gemini", pid: process.pid };
+			await store.heartbeat(omp, { status: "working", label: "building auth" });
+			await store.heartbeat(agy, { status: "idle", label: "reviewing PR" });
+
+			// Seed 2 channels + 3-message thread + XSS payload
+			const m1 = await store.send(omp, "#auth/api", "note", "Root <script>window.__xss=1</script>", {
+				labels: { kind: "bug" },
+			});
+			const m2 = await store.send(agy, "#auth/api", "reply", "Investigating token race", { replyTo: m1.id });
+			const m3 = await store.send(omp, "#auth/api", "reply", "Fix ready", { replyTo: m2.id });
+			await store.send(omp, "#dev", "note", "General dev update");
+
+			// Seed 4 tasks: completed, ready, claimed, blocked
+			const tDone = await store.createTask(omp, { title: "Completed task", channel: "dev" });
+			await store.claimTask(omp, { id: tDone.id });
+			await store.completeTask(tDone.id, 1, omp, "done");
+
+			const tClaimed = await store.createTask(omp, { title: "Claimed task", channel: "auth" });
+			await store.claimTask(agy, { id: tClaimed.id, leaseSeconds: 300 });
+
+			const tReady = await store.createTask(omp, { title: "Ready task", channel: "auth" });
+			const tBlocked = await store.createTask(omp, {
+				title: "Blocked task",
+				channel: "auth",
+				needs: [tClaimed.id],
+			});
+
+			// Seed 1 pending scheduled message
+			await store.scheduleMessage(omp, { to: "#dev", text: "Check CI later", deliverInSeconds: 600 });
+
+			// Spy on store.stats() to prove 0 polling when 0 SSE clients are connected
+			let statsCalls = 0;
+			const origStats = store.stats.bind(store);
+			store.stats = async () => {
+				statsCalls++;
+				return await origStats();
+			};
+
+			const handler = createUiHandler(store, { host: "127.0.0.1", pollIntervalMs: 60 });
+			try {
+				// 0 SSE clients -> wait 220ms -> 0 stats calls
+				await new Promise((r) => setTimeout(r, 220));
+				expect(statsCalls).toBe(0);
+
+				// Snapshot unfiltered
+				const snapRes = await invokeUi(handler, "/api/snapshot");
+				expect(snapRes.status).toBe(200);
+				const snap = JSON.parse(snapRes.body) as {
+					backend: string;
+					sessions: { id: string }[];
+					channels: { channel: string }[];
+					messages: { id: number; text: string }[];
+					tasks: { id: number; effective_state: string }[];
+					scheduled: { id: number }[];
+				};
+				expect(snap.backend).toBe("sqlite");
+				expect(snap.sessions).toHaveLength(2);
+				expect(snap.channels.map((c) => c.channel).sort()).toEqual(["auth/api", "dev"]);
+				expect(snap.messages.some((m) => m.text.includes("<script>window.__xss=1</script>"))).toBe(true);
+				expect(snap.scheduled).toHaveLength(1);
+				expect(snap.tasks.find((t) => t.id === tDone.id)?.effective_state).toBe("completed");
+				expect(snap.tasks.find((t) => t.id === tClaimed.id)?.effective_state).toBe("claimed");
+				expect(snap.tasks.find((t) => t.id === tReady.id)?.effective_state).toBe("ready");
+				expect(snap.tasks.find((t) => t.id === tBlocked.id)?.effective_state).toBe("blocked");
+
+				// Filtered snapshot (messages by channel + label + search; tasks by channel + task_status)
+				const filtered = JSON.parse(
+					(await invokeUi(handler, "/api/snapshot?channel=auth&label=kind%3Dbug&search=xss")).body,
+				) as { messages: { id: number }[] };
+				expect(filtered.messages.map((m) => m.id)).toEqual([m1.id]);
+
+				const readyTasks = JSON.parse(
+					(await invokeUi(handler, "/api/snapshot?channel=auth&task_status=ready")).body,
+				) as { tasks: { id: number }[] };
+				expect(readyTasks.tasks.map((t) => t.id)).toEqual([tReady.id]);
+
+				// Thread endpoint: 200, 400, 404
+				const thRes = await invokeUi(handler, `/api/thread/${m3.id}`);
+				expect(thRes.status).toBe(200);
+				const thJson = JSON.parse(thRes.body) as { root_id: number; messages: { id: number }[] };
+				expect(thJson.root_id).toBe(m1.id);
+				expect(thJson.messages.map((m) => m.id)).toEqual([m1.id, m2.id, m3.id]);
+				expect((await invokeUi(handler, "/api/thread/abc")).status).toBe(400);
+				expect((await invokeUi(handler, "/api/thread/99999")).status).toBe(404);
+
+				// SSE stream emits `ready`, then `changed` on due schedule materialization,
+				// then stops polling once client disconnects
+				const sse = openMockSse(handler);
+				await sse.started;
+				expect(sse.status).toBe(200);
+				expect(sse.headers["content-type"]).toContain("text/event-stream");
+				expect(sse.events.some((e) => e.includes("event: ready"))).toBe(true);
+				expect(handler.activeClientCount()).toBe(1);
+
+				await store.scheduleMessage(omp, {
+					to: "#dev",
+					text: "due in SSE",
+					deliverInSeconds: 1,
+					nowMs: Date.now() - 2000,
+				});
+				for (let i = 0; i < 30 && !sse.events.some((e) => e.includes("event: changed")); i++) {
+					await new Promise((r) => setTimeout(r, 40));
+				}
+				expect(sse.events.some((e) => e.includes("event: changed"))).toBe(true);
+
+				// Disconnect SSE client -> poll loop MUST stop (0 further stats calls)
+				sse.disconnect();
+				expect(handler.activeClientCount()).toBe(0);
+				await new Promise((r) => setTimeout(r, 120));
+				const countAfterClose = statsCalls;
+				await new Promise((r) => setTimeout(r, 250));
+				expect(statsCalls).toBe(countAfterClose);
+			} finally {
+				handler.close();
+			}
+		} finally {
+			await store.close();
+		}
+	});
+
+	test("embedded /app.js renders seeded UI DOM safely with XSS literal, preserved SSE filters, 4 disjoint task buckets, and ticking lease countdown", async () => {
+		const dir = makeTempDir("peer-bus-ui-dom-");
+		const store = new SqliteBusStore(join(dir, "bus.sqlite"));
+		try {
+			await store.migrate();
+			const host = localHost();
+			const omp = { id: "omp-1", name: "app@h#1111", host, agent: "omp", model: "claude", pid: process.pid };
+			const agy = { id: "agy:2222-aaaa", name: "api@h#2222", host, agent: "agy", model: "gemini", pid: process.pid };
+			await store.heartbeat(omp, { status: "working", label: "building auth" });
+			await store.heartbeat(agy, { status: "idle", label: "reviewing PR" });
+			const m1 = await store.send(omp, "#auth/api", "note", "Root <script>window.__xss=1</script>", {
+				labels: { kind: "bug" },
+			});
+			const m2 = await store.send(agy, "#auth/api", "reply", "Investigating", { replyTo: m1.id });
+			await store.send(omp, "#auth/api", "reply", "Done", { replyTo: m2.id });
+			await store.send(omp, "#dev", "note", "Dev note");
+
+			const tDone = await store.createTask(omp, { title: "Completed task", channel: "dev" });
+			await store.claimTask(omp, { id: tDone.id });
+			await store.completeTask(tDone.id, 1, omp, "ok");
+			const tClaimed = await store.createTask(omp, { title: "Claimed task", channel: "auth" });
+			await store.claimTask(agy, { id: tClaimed.id, leaseSeconds: 180 });
+			await store.createTask(omp, { title: "Ready task", channel: "auth" });
+			await store.createTask(omp, { title: "Blocked task", channel: "auth", needs: [tClaimed.id] });
+			await store.scheduleMessage(omp, { to: "#dev", text: "Check later", deliverInSeconds: 600 });
+
+			const handler = createUiHandler(store, { host: "127.0.0.1" });
+			try {
+				const htmlRes = await invokeUi(handler, "/");
+				const jsRes = await invokeUi(handler, "/app.js");
+
+				// Build a strict FakeDOM matching every id and class referenced by INDEX_HTML
+				const root = new FakeElement("body");
+				const byId = new Map<string, FakeElement>();
+				const idMatches = [...htmlRes.body.matchAll(/id="([^"]+)"/g)];
+				for (const m of idMatches) {
+					const el = new FakeElement("div");
+					el.id = m[1]!;
+					byId.set(el.id, el);
+					root.appendChild(el);
+				}
+				const messagesGrid = new FakeElement("div", "messages-grid");
+				root.appendChild(messagesGrid);
+				for (const tab of ["messages", "tasks", "scheduled", "roster"]) {
+					const btn = new FakeElement("button", tab === "messages" ? "tab-btn active" : "tab-btn");
+					btn.dataset.tab = tab;
+					root.appendChild(btn);
+				}
+
+				const fetchedUrls: string[] = [];
+				const consoleErrors: unknown[] = [];
+				const intervals: (() => void)[] = [];
+				let sseInstance: {
+					onopen?: () => void;
+					listeners: Map<string, (() => void)[]>;
+				} | null = null;
+				const storage = new Map<string, string>();
+				const docEl = new FakeElement("html");
+
+				const sandbox: Record<string, unknown> = {
+					URLSearchParams,
+					Date,
+					Math,
+					Map,
+					Set,
+					Array,
+					Object,
+					String,
+					Number,
+					RegExp,
+					JSON,
+					encodeURIComponent,
+					console: {
+						error: (...a: unknown[]) => consoleErrors.push(a),
+						warn: (...a: unknown[]) => consoleErrors.push(a),
+						log: () => {},
+					},
+					localStorage: {
+						getItem: (k: string) => storage.get(k) ?? null,
+						setItem: (k: string, v: string) => storage.set(k, v),
+					},
+					setInterval: (fn: () => void) => {
+						intervals.push(fn);
+						return intervals.length;
+					},
+					document: {
+						documentElement: docEl,
+						getElementById: (id: string) => byId.get(id) ?? null,
+						createElement: (tag: string) => new FakeElement(tag),
+						querySelector: (sel: string) => root.querySelector(sel),
+						querySelectorAll: (sel: string) => root.querySelectorAll(sel),
+					},
+					fetch: async (url: string) => {
+						fetchedUrls.push(url);
+						const res = await invokeUi(handler, url);
+						return {
+							ok: res.status >= 200 && res.status < 300,
+							status: res.status,
+							json: async () => JSON.parse(res.body),
+						};
+					},
+					EventSource: class FakeEventSource {
+						listeners = new Map<string, (() => void)[]>();
+						onopen?: () => void;
+						onerror?: () => void;
+						constructor(_url: string) {
+							sseInstance = this;
+						}
+						addEventListener(type: string, fn: () => void) {
+							const arr = this.listeners.get(type) ?? [];
+							arr.push(fn);
+							this.listeners.set(type, arr);
+						}
+					},
+				};
+				sandbox.window = sandbox;
+
+				vm.runInNewContext(jsRes.body, sandbox);
+				// Allow initial async loadSnapshot() to settle
+				await new Promise((r) => setTimeout(r, 30));
+
+				expect(consoleErrors).toEqual([]);
+				expect(sandbox.__xss).toBeUndefined();
+				expect(byId.get("backend-badge")!.textContent).toBe("sqlite");
+				expect(byId.get("roster-count")!.textContent).toBe("2");
+				expect(byId.get("roster-list")!.childNodes).toHaveLength(2);
+				expect(byId.get("mobile-roster-list")!.childNodes).toHaveLength(2);
+				expect(byId.get("channel-list")!.textContent).toContain("#auth/api");
+				expect(byId.get("channel-list")!.textContent).toContain("#dev");
+				expect(byId.get("message-list")!.textContent).toContain("<script>window.__xss=1</script>");
+				expect(byId.get("scheduled-count")!.textContent).toBe("1");
+
+				// 4 disjoint task buckets rendered
+				const taskCols = byId.get("task-board")!.childNodes;
+				expect(taskCols).toHaveLength(4);
+				expect(taskCols.map((c) => c.childNodes[0]!.textContent)).toEqual([
+					"Ready (1)",
+					"Claimed (1)",
+					"Blocked (1)",
+					"Completed / Failed / Cancelled (1)",
+				]);
+				// Live lease timer updates cleanly on interval tick
+				const leaseTimers = byId.get("task-board")!.querySelectorAll(".lease-timer");
+				expect(leaseTimers).toHaveLength(1);
+				expect(leaseTimers[0]!.textContent).toMatch(/left$/);
+				for (const tick of intervals) tick();
+				expect(leaseTimers[0]!.textContent).toMatch(/left$/);
+
+				// Open thread drawer by clicking the "View thread" button for the 3-message thread
+				const threadBtns = byId.get("message-list")!.querySelectorAll(".btn-link");
+				const targetBtn = threadBtns.find((b) => b.textContent.includes(`#${m1.id}`));
+				expect(targetBtn).toBeDefined();
+				targetBtn!.dispatch("click");
+				await new Promise((r) => setTimeout(r, 30));
+				expect(byId.get("thread-drawer")!.classList.contains("hidden")).toBe(false);
+				expect(byId.get("thread-messages")!.childNodes).toHaveLength(3);
+
+				// Apply filter, trigger SSE `changed`, verify active filter query params are preserved!
+				byId.get("filter-channel")!.value = "auth";
+				byId.get("filter-label")!.value = "kind=bug";
+				byId.get("filter-search")!.value = "xss";
+				byId.get("filter-form")!.dispatch("submit", { preventDefault() {} });
+				await new Promise((r) => setTimeout(r, 30));
+				expect(byId.get("message-list")!.childNodes).toHaveLength(1);
+
+				fetchedUrls.length = 0;
+				sseInstance!.onopen?.();
+				expect(byId.get("sse-dot")!.textContent).toBe("live");
+				for (const fn of sseInstance!.listeners.get("changed") ?? []) fn();
+				await new Promise((r) => setTimeout(r, 30));
+				expect(fetchedUrls.some((u) => u.includes("channel=auth") && u.includes("label=kind%3Dbug") && u.includes("search=xss"))).toBe(true);
+
+				// Theme toggle works via CSS class (no inline style)
+				byId.get("theme-toggle")!.dispatch("click");
+				expect(docEl.classList.contains("light")).toBe(true);
+				expect(consoleErrors).toEqual([]);
+			} finally {
+				handler.close();
+			}
+		} finally {
+			await store.close();
+		}
+	});
+
+	test("serves snapshots on Markdown backend and generates valid Postgres listMessages SQL", async () => {
+		const dir = makeTempDir("peer-bus-ui-md-");
+		const md = new MarkdownBusStore(join(dir, "bus.md"));
+		try {
+			await md.migrate();
+			const host = localHost();
+			const omp = { id: "omp-md", name: "md@h#1", host, agent: "omp", pid: process.pid };
+			await md.heartbeat(omp, { status: "idle", label: "md test" });
+			await md.send(omp, "#dev/ui", "note", "hello md", { labels: { env: "local" } });
+
+			const handler = createUiHandler(md, { host: "127.0.0.1" });
+			try {
+				const res = await invokeUi(handler, "/api/snapshot?channel=dev&label=env%3Dlocal&search=hello");
+				expect(res.status).toBe(200);
+				const snap = JSON.parse(res.body) as { backend: string; messages: { text: string }[] };
+				expect(snap.backend).toBe("md");
+				expect(snap.messages.map((m) => m.text)).toEqual(["hello md"]);
+			} finally {
+				handler.close();
+			}
+		} finally {
+			await md.close();
+		}
+
+		// Postgres mock verifies listMessages SQL + channel/label/search filtering
+		const queries: { sql: string; params: unknown[] }[] = [];
+		const mockClient: DbClient = {
+			async unsafe<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> {
+				queries.push({ sql: sql.replace(/\s+/g, " ").trim(), params });
+				return [
+					{
+						id: 1,
+						ts: "2026-01-01T00:00:00.000Z",
+						from_id: "s1",
+						from_name: "app@h#1",
+						to_id: null,
+						kind: "note",
+						text: "db timeout on auth",
+						reply_to: null,
+						channel: "auth/api",
+						thread_id: 1,
+						labels: { sev: "p0" },
+						meta: null,
+					},
+					{
+						id: 2,
+						ts: "2026-01-01T00:01:00.000Z",
+						from_id: "s1",
+						from_name: "app@h#1",
+						to_id: null,
+						kind: "note",
+						text: "unrelated dev note",
+						reply_to: null,
+						channel: "dev",
+						thread_id: 2,
+						labels: null,
+						meta: null,
+					},
+				] as T[];
+			},
+			async close() {},
+		};
+		const pg = new PostgresBusStore("postgres://mock/test", undefined, mockClient);
+		const pgRows = await pg.listMessages(25, { channel: "auth", labels: { sev: "p0" }, search: "timeout" });
+		expect(queries[0]!.sql).toContain("from bus.messages");
+		expect(pgRows.map((r) => r.id)).toEqual([1]);
+	});
+
+	test.skipIf(!existsSync(DIST_BUS_BIN))("built dist/bus.js ui enforces loopback guard, runs standalone under Node, and shuts down on SIGTERM", async () => {
+		const dir = makeTempDir("peer-bus-dist-ui-");
+		const dbPath = join(dir, "bus.sqlite");
+
+		// Refuses non-loopback host without --allow-remote
+		const refused = spawnSync(
+			process.execPath,
+			[DIST_BUS_BIN, "ui", "--host", "0.0.0.0", "--port", "0", "--backend", "sqlite", "--path", dbPath],
+			{ encoding: "utf8" },
+		);
+		expect(refused.status).toBe(1);
+		expect(refused.stderr).toContain("--allow-remote");
+
+		// Starts on loopback port 0 and exits cleanly on SIGTERM
+		const child = spawn(process.execPath, [DIST_BUS_BIN, "ui", "--port", "0", "--backend", "sqlite", "--path", dbPath], {
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		let out = "";
+		try {
+			const port = await new Promise<number>((resolve, reject) => {
+				const timer = setTimeout(() => reject(new Error(`timed out starting dist ui: ${out}`)), 5000);
+				child.stdout.on("data", (chunk: Buffer) => {
+					out += chunk.toString();
+					const match = /http:\/\/127\.0\.0\.1:(\d+)/.exec(out);
+					if (match) {
+						clearTimeout(timer);
+						resolve(Number(match[1]));
+					}
+				});
+				child.once("exit", (code) => {
+					clearTimeout(timer);
+					reject(new Error(`dist ui exited early (${code}): ${out}`));
+				});
+			});
+			expect(port).toBeGreaterThan(0);
+		} finally {
+			child.kill("SIGTERM");
+			const exitCode = await new Promise<number | null>((resolve) => child.once("exit", (code) => resolve(code)));
+			expect(exitCode).toBe(0);
+		}
+	});
+});
