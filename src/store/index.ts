@@ -15,7 +15,7 @@ import { STATE_DIR } from "../protocol.ts";
 import { MarkdownBusStore } from "./md.ts";
 import { PostgresBusStore, hasEnvFileUrl } from "./postgres.ts";
 import { SqliteBusStore } from "./sqlite.ts";
-import type { BackendKind, BusStore } from "./types.ts";
+import type { ApprovalPolicy, BackendKind, BusStore } from "./types.ts";
 
 export * from "./types.ts";
 export { MarkdownBusStore } from "./md.ts";
@@ -54,7 +54,17 @@ export function storeConfigFilePath(homeDir?: string): string {
 	return join(homeDir ?? homedir(), ".config", "peer-bus", "config.json");
 }
 
-export function readPersistedStoreConfig(homeDir?: string): { backend?: BackendKind; path?: string } | null {
+function normalizeApprovalPolicy(value?: string): ApprovalPolicy | undefined {
+	const v = value?.trim().toLowerCase();
+	if (!v) return undefined;
+	if (v === "any_peer" || v === "any-peer" || v === "allow") return "any_peer";
+	if (v === "human_only" || v === "human-only" || v === "cli_only" || v === "cli-only") return "human_only";
+	return undefined;
+}
+
+export function readPersistedStoreConfig(
+	homeDir?: string,
+): { backend?: BackendKind; path?: string; approvalPolicy?: ApprovalPolicy } | null {
 	const file = storeConfigFilePath(homeDir);
 	if (!existsSync(file)) return null;
 	try {
@@ -63,11 +73,19 @@ export function readPersistedStoreConfig(homeDir?: string): { backend?: BackendK
 		const obj = parsed as Record<string, unknown>;
 		const backend = typeof obj.backend === "string" ? normalizeBackend(obj.backend) : undefined;
 		const path = typeof obj.path === "string" && obj.path.trim() ? obj.path.trim() : undefined;
-		if (!backend && !path) return null;
-		return { backend, path };
+		const approvalPolicy =
+			typeof obj.approvalPolicy === "string" ? normalizeApprovalPolicy(obj.approvalPolicy) : undefined;
+		if (!backend && !path && !approvalPolicy) return null;
+		return { backend, path, approvalPolicy };
 	} catch {
 		return null;
 	}
+}
+
+export function resolveApprovalPolicy(homeDir?: string): ApprovalPolicy {
+	const fromEnv = normalizeApprovalPolicy(env("PEER_BUS_APPROVAL_POLICY", "OMP_PEER_BUS_APPROVAL_POLICY"));
+	if (fromEnv) return fromEnv;
+	return readPersistedStoreConfig(homeDir)?.approvalPolicy ?? "any_peer";
 }
 
 export function resolveStoreConfig(config: StoreConfig = {}, homeDir?: string): ResolvedStoreConfig {

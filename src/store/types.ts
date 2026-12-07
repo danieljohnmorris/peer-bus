@@ -15,8 +15,14 @@ export type BusErrorCode =
 	| "task_not_ready"
 	| "task_already_claimed"
 	| "invalid_dependency"
+	| "invalid_state"
+	| "permission_denied"
+	| "conflict"
+	| "not_found"
 	| "sensitive_attachment_blocked"
 	| "validation_error";
+
+export type ApprovalPolicy = "any_peer" | "human_only";
 
 export class BusError extends Error {
 	readonly code: BusErrorCode;
@@ -168,12 +174,20 @@ export interface SendResult {
 	recipients: { id: string; name: string; host: string }[];
 }
 
-export type TaskStatus = "open" | "claimed" | "completed" | "failed" | "cancelled";
-export const TASK_STATUSES: readonly TaskStatus[] = ["open", "claimed", "completed", "failed", "cancelled"];
+export type TaskStatus = "open" | "claimed" | "waiting_human" | "completed" | "failed" | "cancelled";
+export const TASK_STATUSES: readonly TaskStatus[] = [
+	"open",
+	"claimed",
+	"waiting_human",
+	"completed",
+	"failed",
+	"cancelled",
+];
 export type TaskFilterStatus = TaskStatus | "ready" | "blocked" | "all";
 export const TASK_FILTER_STATUSES: readonly TaskFilterStatus[] = [
 	"open",
 	"claimed",
+	"waiting_human",
 	"ready",
 	"blocked",
 	"completed",
@@ -181,6 +195,33 @@ export const TASK_FILTER_STATUSES: readonly TaskFilterStatus[] = [
 	"cancelled",
 	"all",
 ];
+
+export interface TaskApprovalMeta {
+	prompt: string;
+	requested_at: string;
+	requested_by_id: string;
+	requested_by_name: string;
+	decision?: "approved" | "rejected";
+	decided_at?: string;
+	decided_by_id?: string;
+	decided_by_name?: string;
+	decided_by_agent?: string | null;
+	note?: string | null;
+}
+
+export interface ApproveTaskOptions {
+	note?: string | null;
+	leaseSeconds?: number | null;
+	force?: boolean;
+	nowMs?: number;
+}
+
+export interface RejectTaskOptions {
+	note?: string | null;
+	reopen?: boolean;
+	force?: boolean;
+	nowMs?: number;
+}
 
 export interface TaskRow {
 	id: number;
@@ -242,6 +283,7 @@ export interface BusStats {
 	tasks?: number;
 	open_tasks?: number;
 	claimed_tasks?: number;
+	waiting_human_tasks?: number;
 	pending_scheduled?: number;
 }
 
@@ -322,6 +364,23 @@ export interface BusStore {
 		nowMs?: number,
 	): Promise<TaskRow>;
 	releaseTask(id: number, epoch: number, me: { id: string; name: string }, nowMs?: number): Promise<TaskRow>;
+	holdTask(
+		id: number,
+		epoch: number,
+		me: { id: string; name: string },
+		reason: string,
+		nowMs?: number,
+	): Promise<TaskRow>;
+	approveTask(
+		id: number,
+		me: { id: string; name: string; agent?: string | null },
+		options?: ApproveTaskOptions,
+	): Promise<TaskRow>;
+	rejectTask(
+		id: number,
+		me: { id: string; name: string; agent?: string | null },
+		options?: RejectTaskOptions,
+	): Promise<TaskRow>;
 	cancelTask(id: number, me: { id: string; name: string }): Promise<TaskRow>;
 	prune(days?: number): Promise<number>;
 	pruneAll(days?: number): Promise<PruneReport>;
@@ -646,12 +705,45 @@ export function isLeaseActive(task: Pick<TaskRow, "status" | "lease_expires_at">
 	return Number.isFinite(exp) && exp > nowMs;
 }
 
+export function validateApprovalReason(reason: string): string {
+	const cleaned = (reason ?? "").trim();
+	if (!cleaned) throw new BusError("validation_error", "hold reason cannot be empty");
+	if (cleaned.length > 1000) throw new BusError("validation_error", "hold reason exceeds 1000 characters");
+	return cleaned;
+}
+
+export function extractTaskApproval(meta: unknown): TaskApprovalMeta | null {
+	if (!meta || typeof meta !== "object" || Array.isArray(meta)) return null;
+	const raw = (meta as Record<string, unknown>).approval;
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+	const obj = raw as Record<string, unknown>;
+	if (typeof obj.prompt !== "string") return null;
+	return {
+		prompt: obj.prompt,
+		requested_at: typeof obj.requested_at === "string" ? obj.requested_at : "",
+		requested_by_id: typeof obj.requested_by_id === "string" ? obj.requested_by_id : "",
+		requested_by_name: typeof obj.requested_by_name === "string" ? obj.requested_by_name : "",
+		decision: obj.decision === "approved" || obj.decision === "rejected" ? obj.decision : undefined,
+		decided_at: typeof obj.decided_at === "string" ? obj.decided_at : undefined,
+		decided_by_id: typeof obj.decided_by_id === "string" ? obj.decided_by_id : undefined,
+		decided_by_name: typeof obj.decided_by_name === "string" ? obj.decided_by_name : undefined,
+		decided_by_agent:
+			typeof obj.decided_by_agent === "string" || obj.decided_by_agent === null ? obj.decided_by_agent : undefined,
+		note: typeof obj.note === "string" || obj.note === null ? obj.note : undefined,
+	};
+}
+
 export function taskEffectiveState(
 	task: TaskRow,
 	allById: Map<number, Pick<TaskRow, "status">>,
 	nowMs = Date.now(),
-): "ready" | "blocked" | "claimed" | "completed" | "failed" | "cancelled" {
-	if (task.status === "completed" || task.status === "failed" || task.status === "cancelled") {
+): "ready" | "blocked" | "claimed" | "waiting_human" | "completed" | "failed" | "cancelled" {
+	if (
+		task.status === "waiting_human" ||
+		task.status === "completed" ||
+		task.status === "failed" ||
+		task.status === "cancelled"
+	) {
 		return task.status;
 	}
 	if (isLeaseActive(task, nowMs)) return "claimed";
@@ -660,6 +752,39 @@ export function taskEffectiveState(
 		if (!dep || dep.status !== "completed") return "blocked";
 	}
 	return "ready";
+}
+
+/**
+ * Post-commit best-effort notification to the task owner when a waiting_human gate is decided.
+ * Returns the created MessageRow if sent, or null if the owner is offline/unreachable (never throws).
+ */
+export async function notifyTaskApprovalDecision(
+	store: BusStore,
+	decider: { id: string; name: string },
+	task: TaskRow,
+	decision: "approved" | "rejected",
+	note?: string | null,
+): Promise<MessageRow | null> {
+	const approval = extractTaskApproval(task.meta);
+	const ownerId = approval?.requested_by_id || task.claimed_by_id;
+	if (!ownerId || ownerId === decider.id) return null;
+	const detail = note?.trim() ? ` — ${note.trim()}` : "";
+	const suffix =
+		decision === "approved"
+			? ` (epoch ${task.epoch}, lease until ${task.lease_expires_at ?? "active"})`
+			: task.status === "open"
+				? " (reopened to queue)"
+				: " (marked failed)";
+	const text = `[task #${task.id} ${decision}] ${task.title}${suffix}${detail}`;
+	try {
+		const sent = await store.send(decider, ownerId, "steer", text, {
+			channel: task.channel ?? undefined,
+		});
+		return await store.getMessage(sent.id);
+	} catch {
+		// Owner may have gone offline since holding the task; never fail the committed approval decision
+		return null;
+	}
 }
 
 export function taskMatchesFilter(

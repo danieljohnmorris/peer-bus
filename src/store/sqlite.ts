@@ -20,6 +20,7 @@ import {
 	channelMatchesSubscription,
 	clampLeaseSeconds,
 	extractSessionChannels,
+	extractTaskApproval,
 	isLeaseActive,
 	labelsMatch,
 	messageMatchesFilter,
@@ -32,9 +33,11 @@ import {
 	sleep,
 	taskEffectiveState,
 	taskMatchesFilter,
+	validateApprovalReason,
 	validateNeedsInput,
 	validateTaskResult,
 	validateTaskTitle,
+	type ApproveTaskOptions,
 	type AttachmentData,
 	type BusStats,
 	type BusStore,
@@ -51,12 +54,14 @@ import {
 	type PollOptions,
 	type PruneReport,
 	type ReactionRow,
+	type RejectTaskOptions,
 	type ScheduleMessageOptions,
 	type ScheduledMessageRow,
 	type ScheduledStatus,
 	type SendOptions,
 	type SendResult,
 	type SessionRow,
+	type TaskApprovalMeta,
 	type TaskRow,
 	type TaskStatus,
 } from "./types.ts";
@@ -1070,6 +1075,9 @@ export class SqliteBusStore implements BusStore {
 					throw new BusError("task_not_found", `task #${options.id} not found`);
 				}
 				const eff = taskEffectiveState(candidate, byId, nowMs);
+				if (eff === "waiting_human") {
+					throw new BusError("invalid_state", `task #${candidate.id} is waiting_human for approval`);
+				}
 				if (eff === "completed" || eff === "failed" || eff === "cancelled") {
 					throw new BusError("validation_error", `task #${candidate.id} is already ${eff}`);
 				}
@@ -1081,6 +1089,9 @@ export class SqliteBusStore implements BusStore {
 				}
 				if (eff === "blocked") {
 					throw new BusError("task_not_ready", `task #${candidate.id} is blocked by incomplete dependencies`);
+				}
+				if (eff !== "ready") {
+					throw new BusError("invalid_state", `task #${candidate.id} cannot be claimed in state ${eff}`);
 				}
 			} else {
 				candidate = all.find(
@@ -1126,6 +1137,9 @@ export class SqliteBusStore implements BusStore {
 		return this.runImmediateSync(() => {
 			const task = this.getTaskSync(id);
 			if (!task) throw new BusError("task_not_found", `task #${id} not found`);
+			if (task.status === "waiting_human") {
+				throw new BusError("invalid_state", `task #${id} is waiting_human and cannot be updated until decided`);
+			}
 			if (
 				task.status !== "claimed" ||
 				task.claimed_by_id !== me.id ||
@@ -1203,6 +1217,138 @@ export class SqliteBusStore implements BusStore {
 					  WHERE id = ?1`,
 				)
 				.run(id, nowIso);
+		});
+	}
+
+	async holdTask(
+		id: number,
+		epoch: number,
+		me: { id: string; name: string },
+		reason: string,
+		nowMs = Date.now(),
+	): Promise<TaskRow> {
+		const prompt = validateApprovalReason(reason);
+		return this.updateClaimedTaskSync(id, epoch, me, nowMs, (task, nowIso) => {
+			const approval: TaskApprovalMeta = {
+				prompt,
+				requested_at: nowIso,
+				requested_by_id: me.id,
+				requested_by_name: me.name,
+			};
+			const nextMeta = { ...task.meta, approval };
+			this.db
+				.prepare(
+					`UPDATE tasks
+					    SET status = 'waiting_human', lease_expires_at = NULL,
+					        epoch = epoch + 1, meta = ?2, updated_at = ?3
+					  WHERE id = ?1`,
+				)
+				.run(id, JSON.stringify(nextMeta), nowIso);
+		});
+	}
+
+	async approveTask(
+		id: number,
+		me: { id: string; name: string; agent?: string | null },
+		options: ApproveTaskOptions = {},
+	): Promise<TaskRow> {
+		const nowMs = options.nowMs ?? Date.now();
+		const nowIso = canonicalIso(nowMs);
+		const leaseSec = clampLeaseSeconds(options.leaseSeconds);
+		const expiresIso = canonicalIso(nowMs + leaseSec * 1000);
+		const note = options.note?.trim() || null;
+		return this.runImmediateSync(() => {
+			const task = this.getTaskSync(id);
+			if (!task) throw new BusError("task_not_found", `task #${id} not found`);
+			if (task.status !== "waiting_human") {
+				throw new BusError("invalid_state", `task #${id} is ${task.status}, not waiting_human`);
+			}
+			const prev = extractTaskApproval(task.meta);
+			const ownerId = task.claimed_by_id ?? prev?.requested_by_id ?? null;
+			const ownerName = task.claimed_by_name ?? prev?.requested_by_name ?? null;
+			if (ownerId && me.id === ownerId && !options.force) {
+				throw new BusError("permission_denied", `task #${id} cannot be self-approved by ${me.name}`);
+			}
+			const approval: TaskApprovalMeta = {
+				prompt: prev?.prompt ?? "",
+				requested_at: prev?.requested_at ?? task.updated_at,
+				requested_by_id: prev?.requested_by_id ?? ownerId ?? "",
+				requested_by_name: prev?.requested_by_name ?? ownerName ?? "",
+				decision: "approved",
+				decided_at: nowIso,
+				decided_by_id: me.id,
+				decided_by_name: me.name,
+				decided_by_agent: me.agent ?? null,
+				note,
+			};
+			const nextMeta = { ...task.meta, approval };
+			this.db
+				.prepare(
+					`UPDATE tasks
+					    SET status = 'claimed', claimed_by_id = ?2, claimed_by_name = ?3,
+					        lease_expires_at = ?4, epoch = epoch + 1, meta = ?5, updated_at = ?6
+					  WHERE id = ?1 AND status = 'waiting_human'`,
+				)
+				.run(id, ownerId, ownerName, expiresIso, JSON.stringify(nextMeta), nowIso);
+			return this.getTaskSync(id)!;
+		});
+	}
+
+	async rejectTask(
+		id: number,
+		me: { id: string; name: string; agent?: string | null },
+		options: RejectTaskOptions = {},
+	): Promise<TaskRow> {
+		const nowMs = options.nowMs ?? Date.now();
+		const nowIso = canonicalIso(nowMs);
+		const note = options.note?.trim() || null;
+		const reopen = Boolean(options.reopen);
+		return this.runImmediateSync(() => {
+			const task = this.getTaskSync(id);
+			if (!task) throw new BusError("task_not_found", `task #${id} not found`);
+			if (task.status !== "waiting_human") {
+				throw new BusError("invalid_state", `task #${id} is ${task.status}, not waiting_human`);
+			}
+			const prev = extractTaskApproval(task.meta);
+			const ownerId = task.claimed_by_id ?? prev?.requested_by_id ?? null;
+			const ownerName = task.claimed_by_name ?? prev?.requested_by_name ?? null;
+			if (ownerId && me.id === ownerId && !options.force) {
+				throw new BusError("permission_denied", `task #${id} cannot be self-rejected by ${me.name}`);
+			}
+			const approval: TaskApprovalMeta = {
+				prompt: prev?.prompt ?? "",
+				requested_at: prev?.requested_at ?? task.updated_at,
+				requested_by_id: prev?.requested_by_id ?? ownerId ?? "",
+				requested_by_name: prev?.requested_by_name ?? ownerName ?? "",
+				decision: "rejected",
+				decided_at: nowIso,
+				decided_by_id: me.id,
+				decided_by_name: me.name,
+				decided_by_agent: me.agent ?? null,
+				note,
+			};
+			const nextMeta = { ...task.meta, approval };
+			if (reopen) {
+				this.db
+					.prepare(
+						`UPDATE tasks
+						    SET status = 'open', claimed_by_id = NULL, claimed_by_name = NULL,
+						        lease_expires_at = NULL, epoch = epoch + 1, meta = ?2, updated_at = ?3
+						  WHERE id = ?1 AND status = 'waiting_human'`,
+					)
+					.run(id, JSON.stringify(nextMeta), nowIso);
+			} else {
+				const cleanResult = validateTaskResult(note ?? "rejected by human");
+				this.db
+					.prepare(
+						`UPDATE tasks
+						    SET status = 'failed', lease_expires_at = NULL, result = ?2,
+						        epoch = epoch + 1, meta = ?3, updated_at = ?4
+						  WHERE id = ?1 AND status = 'waiting_human'`,
+					)
+					.run(id, cleanResult, JSON.stringify(nextMeta), nowIso);
+			}
+			return this.getTaskSync(id)!;
 		});
 	}
 
@@ -1554,10 +1700,12 @@ export class SqliteBusStore implements BusStore {
 		const nowMs = Date.now();
 		let openTasks = 0;
 		let claimedTasks = 0;
+		let waitingHumanTasks = 0;
 		for (const t of allTasks) {
 			const eff = taskEffectiveState(t, byId, nowMs);
 			if (eff === "ready" || eff === "blocked") openTasks++;
 			else if (eff === "claimed") claimedTasks++;
+			else if (eff === "waiting_human") waitingHumanTasks++;
 		}
 		const pendingScheduled = Number(
 			this.db
@@ -1571,6 +1719,7 @@ export class SqliteBusStore implements BusStore {
 			tasks: allTasks.length,
 			open_tasks: openTasks,
 			claimed_tasks: claimedTasks,
+			waiting_human_tasks: waitingHumanTasks,
 			pending_scheduled: pendingScheduled,
 		};
 	}

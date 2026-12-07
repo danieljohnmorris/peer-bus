@@ -27,6 +27,8 @@ import {
 	BusError,
 	channelMatchesSubscription,
 	normalizeChannelList,
+	notifyTaskApprovalDecision,
+	resolveApprovalPolicy,
 	type BusStore,
 	type Identity,
 	type MessageRow,
@@ -452,6 +454,71 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 				}
 				const task = await bus.releaseTask(message.id, message.epoch, me);
 				return { t: "reply", n: message.n, ok: true, task, text: `released #${task.id}: ${task.title}` };
+			}
+			case "hold": {
+				if (message.id === undefined || message.epoch === undefined) {
+					throw new BusError("validation_error", "hold requires id and epoch");
+				}
+				const task = await bus.holdTask(message.id, message.epoch, me, message.reason ?? message.result ?? "");
+				return {
+					t: "reply",
+					n: message.n,
+					ok: true,
+					task,
+					text: `held #${task.id} (waiting_human, epoch ${task.epoch}): ${task.title}`,
+				};
+			}
+			case "approve": {
+				if (resolveApprovalPolicy() === "human_only") {
+					throw new BusError(
+						"permission_denied",
+						"task approval is restricted to CLI/human (approvalPolicy=human_only)",
+					);
+				}
+				if (message.id === undefined) throw new BusError("validation_error", "approve requires id");
+				const decider = { id: conn.session.id, name: conn.session.name, agent: conn.session.agent ?? "omp" };
+				const task = await bus.approveTask(message.id, decider, {
+					note: message.note ?? message.result,
+					leaseSeconds: message.leaseSeconds,
+				});
+				const notified = await notifyTaskApprovalDecision(bus, decider, task, "approved", message.note ?? message.result);
+				if (notified && notified.to_id) {
+					const local = attached.get(notified.to_id);
+					if (local) push(local, notified);
+				}
+				return {
+					t: "reply",
+					n: message.n,
+					ok: true,
+					task,
+					text: `approved #${task.id} (epoch ${task.epoch}, lease until ${task.lease_expires_at}): ${task.title}`,
+				};
+			}
+			case "reject": {
+				if (resolveApprovalPolicy() === "human_only") {
+					throw new BusError(
+						"permission_denied",
+						"task rejection is restricted to CLI/human (approvalPolicy=human_only)",
+					);
+				}
+				if (message.id === undefined) throw new BusError("validation_error", "reject requires id");
+				const decider = { id: conn.session.id, name: conn.session.name, agent: conn.session.agent ?? "omp" };
+				const task = await bus.rejectTask(message.id, decider, {
+					note: message.note ?? message.result,
+					reopen: message.reopen,
+				});
+				const notified = await notifyTaskApprovalDecision(bus, decider, task, "rejected", message.note ?? message.result);
+				if (notified && notified.to_id) {
+					const local = attached.get(notified.to_id);
+					if (local) push(local, notified);
+				}
+				return {
+					t: "reply",
+					n: message.n,
+					ok: true,
+					task,
+					text: `rejected #${task.id} (${task.status}): ${task.title}`,
+				};
 			}
 			case "cancel": {
 				if (message.id === undefined) throw new BusError("validation_error", "cancel requires id");

@@ -4,6 +4,7 @@
  */
 import { extractAttachmentsFromMeta, formatAttachmentSummary } from "./attachments.ts";
 import {
+	extractTaskApproval,
 	taskEffectiveState,
 	type ChannelSummary,
 	type MessageRow,
@@ -139,8 +140,8 @@ export function formatTasks(rows: TaskRow[], allTasks?: TaskRow[], nowMs = Date.
 				`#${t.id}`,
 				eff,
 				String(t.epoch),
-				eff === "claimed" ? (t.claimed_by_name ?? t.claimed_by_id ?? "-") : "-",
-				eff === "claimed" ? formatLeaseRemaining(t, nowMs) : "-",
+				eff === "claimed" || eff === "waiting_human" ? (t.claimed_by_name ?? t.claimed_by_id ?? "-") : "-",
+				eff === "claimed" ? formatLeaseRemaining(t, nowMs) : eff === "waiting_human" ? "paused" : "-",
 				t.channel ? `#${t.channel}` : "-",
 				t.needs.length ? t.needs.map((n) => `#${n}`).join(",") : "-",
 				t.title,
@@ -165,9 +166,17 @@ export function formatTaskDetail(task: TaskRow, allTasks?: TaskRow[], nowMs = Da
 		lines.push(`  needs: ${task.needs.map((n) => `#${n}`).join(", ")}`);
 	}
 	if (task.claimed_by_id) {
-		lines.push(
-			`  claimed_by: ${task.claimed_by_name ?? task.claimed_by_id} (${formatLeaseRemaining(task, nowMs)})`,
-		);
+		const leaseLabel = eff === "waiting_human" ? "paused — waiting_human" : formatLeaseRemaining(task, nowMs);
+		lines.push(`  claimed_by: ${task.claimed_by_name ?? task.claimed_by_id} (${leaseLabel})`);
+	}
+	const approval = extractTaskApproval(task.meta);
+	if (approval) {
+		lines.push(`  approval_prompt: ${approval.prompt}`);
+		if (approval.decision) {
+			const by = approval.decided_by_name ?? approval.decided_by_id ?? "unknown";
+			const noteSuffix = approval.note ? ` — ${approval.note}` : "";
+			lines.push(`  approval_decision: ${approval.decision} by ${by}${noteSuffix}`);
+		}
 	}
 	if (task.body) {
 		lines.push(`  body:\n${wrapIndent(task.body, "    ")}`);

@@ -112,4 +112,34 @@ describeLivePg("Real Postgres integration suite (PEER_BUS_TEST_PG_URL)", () => {
 		const second = await store.claimTask({ id: "worker-extra", name: "extra@ci#9999" });
 		expect(second?.id).toBe(extra.id);
 	});
+
+	test("human approval gates (hold -> waiting_human -> approve/reject) work atomically on real Postgres", async () => {
+		const worker = { id: "pg-w", name: "w@ci#1", agent: "agy" };
+		const reviewer = { id: "pg-rev", name: "rev@ci#2", agent: "cli" };
+		const t = await store.createTask(worker, { title: "Drop legacy PG table" });
+		const c = await store.claimTask(worker, { id: t.id });
+		const held = await store.holdTask(t.id, c!.epoch, worker, "Approve DROP TABLE?");
+		expect(held.status).toBe("waiting_human");
+		expect(held.epoch).toBe(2);
+
+		await expect(store.claimTask(reviewer, { id: t.id })).rejects.toMatchObject({ code: "invalid_state" });
+		await expect(store.completeTask(t.id, held.epoch, worker, "nope")).rejects.toMatchObject({ code: "invalid_state" });
+		await expect(store.approveTask(t.id, worker)).rejects.toMatchObject({ code: "permission_denied" });
+
+		// 2 concurrent reviewers try to approve simultaneously -> strictly 1 succeeds, 1 gets invalid_state
+		const c1 = new PostgresBusStore(pgUrl, undefined, undefined, { maxConnections: 1 });
+		const c2 = new PostgresBusStore(pgUrl, undefined, undefined, { maxConnections: 1 });
+		try {
+			const settled = await Promise.allSettled([
+				c1.approveTask(t.id, reviewer, { note: "r1" }),
+				c2.approveTask(t.id, { id: "pg-rev-2", name: "rev2@ci#3", agent: "cli" }, { note: "r2" }),
+			]);
+			const ok = settled.filter((r) => r.status === "fulfilled");
+			const err = settled.filter((r) => r.status === "rejected");
+			expect(ok).toHaveLength(1);
+			expect(err).toHaveLength(1);
+		} finally {
+			await Promise.all([c1.close(), c2.close()]);
+		}
+	});
 });

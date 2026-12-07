@@ -18,6 +18,7 @@ import {
 	channelMatchesSubscription,
 	clampLeaseSeconds,
 	extractSessionChannels,
+	extractTaskApproval,
 	isLeaseActive,
 	labelsMatch,
 	messageMatchesFilter,
@@ -30,9 +31,11 @@ import {
 	sleep,
 	taskEffectiveState,
 	taskMatchesFilter,
+	validateApprovalReason,
 	validateNeedsInput,
 	validateTaskResult,
 	validateTaskTitle,
+	type ApproveTaskOptions,
 	type AttachmentData,
 	type BusStats,
 	type BusStore,
@@ -50,12 +53,14 @@ import {
 	type PollOptions,
 	type PruneReport,
 	type ReactionRow,
+	type RejectTaskOptions,
 	type ScheduleMessageOptions,
 	type ScheduledMessageRow,
 	type ScheduledStatus,
 	type SendOptions,
 	type SendResult,
 	type SessionRow,
+	type TaskApprovalMeta,
 	type TaskRow,
 	type TaskStatus,
 } from "./types.ts";
@@ -885,6 +890,9 @@ export class PostgresBusStore implements BusStore {
 				}
 				depMap.set(candidate.id, candidate);
 				const eff = taskEffectiveState(candidate, depMap, nowMs);
+				if (eff === "waiting_human") {
+					throw new BusError("invalid_state", `task #${candidate.id} is waiting_human for approval`);
+				}
 				if (eff === "completed" || eff === "failed" || eff === "cancelled") {
 					throw new BusError("validation_error", `task #${candidate.id} is already ${eff}`);
 				}
@@ -896,6 +904,9 @@ export class PostgresBusStore implements BusStore {
 				}
 				if (eff === "blocked") {
 					throw new BusError("task_not_ready", `task #${candidate.id} is blocked by incomplete dependencies`);
+				}
+				if (eff !== "ready") {
+					throw new BusError("invalid_state", `task #${candidate.id} cannot be claimed in state ${eff}`);
 				}
 			} else {
 				// Lock ONLY claimable candidate rows (open or lease-expired claimed)
@@ -954,6 +965,9 @@ export class PostgresBusStore implements BusStore {
 		if (updated[0]) return normalizePgTaskRow(updated[0]);
 		const existing = await this.getTask(id);
 		if (!existing) throw new BusError("task_not_found", `task #${id} not found`);
+		if (existing.status === "waiting_human") {
+			throw new BusError("invalid_state", `task #${id} is waiting_human and cannot be updated until decided`);
+		}
 		throw new BusError(
 			"claim_lost",
 			`claim lost on task #${id} (expected epoch=${epoch} by ${me.id}; current status=${existing.status}, owner=${existing.claimed_by_id ?? "none"}, epoch=${existing.epoch})`,
@@ -1046,6 +1060,160 @@ export class PostgresBusStore implements BusStore {
 			  returning *`,
 			[id, me.id, epoch, nowIso],
 		);
+	}
+
+	async holdTask(
+		id: number,
+		epoch: number,
+		me: { id: string; name: string },
+		reason: string,
+		nowMs = Date.now(),
+	): Promise<TaskRow> {
+		const prompt = validateApprovalReason(reason);
+		const nowIso = canonicalIso(nowMs);
+		const approval: TaskApprovalMeta = {
+			prompt,
+			requested_at: nowIso,
+			requested_by_id: me.id,
+			requested_by_name: me.name,
+		};
+		return await this.fencedTaskUpdate(
+			id,
+			epoch,
+			me,
+			nowMs,
+			`update bus.tasks
+			    set status = 'waiting_human',
+			        lease_expires_at = null,
+			        epoch = epoch + 1,
+			        meta = jsonb_set(coalesce(meta, '{}'::jsonb), '{approval}', $5::text::jsonb, true),
+			        updated_at = $4::timestamptz
+			  where id = $1 and status = 'claimed' and claimed_by_id = $2 and epoch = $3 and lease_expires_at > $4::timestamptz
+			  returning *`,
+			[id, me.id, epoch, nowIso, JSON.stringify(approval)],
+		);
+	}
+
+	async approveTask(
+		id: number,
+		me: { id: string; name: string; agent?: string | null },
+		options: ApproveTaskOptions = {},
+	): Promise<TaskRow> {
+		const nowMs = options.nowMs ?? Date.now();
+		const nowIso = canonicalIso(nowMs);
+		const leaseSec = clampLeaseSeconds(options.leaseSeconds);
+		const expiresIso = canonicalIso(nowMs + leaseSec * 1000);
+		const note = options.note?.trim() || null;
+		return await this.withTx(async (tx) => {
+			const locked = (
+				await tx.unsafe<Record<string, unknown>>("select * from bus.tasks where id = $1 for update", [id])
+			).map(normalizePgTaskRow);
+			const task = locked[0];
+			if (!task) throw new BusError("task_not_found", `task #${id} not found`);
+			if (task.status !== "waiting_human") {
+				throw new BusError("invalid_state", `task #${id} is ${task.status}, not waiting_human`);
+			}
+			const prev = extractTaskApproval(task.meta);
+			const ownerId = task.claimed_by_id ?? prev?.requested_by_id ?? null;
+			const ownerName = task.claimed_by_name ?? prev?.requested_by_name ?? null;
+			if (ownerId && me.id === ownerId && !options.force) {
+				throw new BusError("permission_denied", `task #${id} cannot be self-approved by ${me.name}`);
+			}
+			const approval: TaskApprovalMeta = {
+				prompt: prev?.prompt ?? "",
+				requested_at: prev?.requested_at ?? task.updated_at,
+				requested_by_id: prev?.requested_by_id ?? ownerId ?? "",
+				requested_by_name: prev?.requested_by_name ?? ownerName ?? "",
+				decision: "approved",
+				decided_at: nowIso,
+				decided_by_id: me.id,
+				decided_by_name: me.name,
+				decided_by_agent: me.agent ?? null,
+				note,
+			};
+			const updated = await tx.unsafe<Record<string, unknown>>(
+				`update bus.tasks
+				    set status = 'claimed',
+				        claimed_by_id = $2,
+				        claimed_by_name = $3,
+				        lease_expires_at = $4::timestamptz,
+				        epoch = epoch + 1,
+				        meta = jsonb_set(coalesce(meta, '{}'::jsonb), '{approval}', $5::text::jsonb, true),
+				        updated_at = $6::timestamptz
+				  where id = $1 and status = 'waiting_human'
+				  returning *`,
+				[id, ownerId, ownerName, expiresIso, JSON.stringify(approval), nowIso],
+			);
+			if (!updated[0]) throw new BusError("invalid_state", `task #${id} was decided concurrently`);
+			return normalizePgTaskRow(updated[0]);
+		});
+	}
+
+	async rejectTask(
+		id: number,
+		me: { id: string; name: string; agent?: string | null },
+		options: RejectTaskOptions = {},
+	): Promise<TaskRow> {
+		const nowMs = options.nowMs ?? Date.now();
+		const nowIso = canonicalIso(nowMs);
+		const note = options.note?.trim() || null;
+		const reopen = Boolean(options.reopen);
+		return await this.withTx(async (tx) => {
+			const locked = (
+				await tx.unsafe<Record<string, unknown>>("select * from bus.tasks where id = $1 for update", [id])
+			).map(normalizePgTaskRow);
+			const task = locked[0];
+			if (!task) throw new BusError("task_not_found", `task #${id} not found`);
+			if (task.status !== "waiting_human") {
+				throw new BusError("invalid_state", `task #${id} is ${task.status}, not waiting_human`);
+			}
+			const prev = extractTaskApproval(task.meta);
+			const ownerId = task.claimed_by_id ?? prev?.requested_by_id ?? null;
+			const ownerName = task.claimed_by_name ?? prev?.requested_by_name ?? null;
+			if (ownerId && me.id === ownerId && !options.force) {
+				throw new BusError("permission_denied", `task #${id} cannot be self-rejected by ${me.name}`);
+			}
+			const approval: TaskApprovalMeta = {
+				prompt: prev?.prompt ?? "",
+				requested_at: prev?.requested_at ?? task.updated_at,
+				requested_by_id: prev?.requested_by_id ?? ownerId ?? "",
+				requested_by_name: prev?.requested_by_name ?? ownerName ?? "",
+				decision: "rejected",
+				decided_at: nowIso,
+				decided_by_id: me.id,
+				decided_by_name: me.name,
+				decided_by_agent: me.agent ?? null,
+				note,
+			};
+			const updated = reopen
+				? await tx.unsafe<Record<string, unknown>>(
+						`update bus.tasks
+						    set status = 'open',
+						        claimed_by_id = null,
+						        claimed_by_name = null,
+						        lease_expires_at = null,
+						        epoch = epoch + 1,
+						        meta = jsonb_set(coalesce(meta, '{}'::jsonb), '{approval}', $2::text::jsonb, true),
+						        updated_at = $3::timestamptz
+						  where id = $1 and status = 'waiting_human'
+						  returning *`,
+						[id, JSON.stringify(approval), nowIso],
+					)
+				: await tx.unsafe<Record<string, unknown>>(
+						`update bus.tasks
+						    set status = 'failed',
+						        lease_expires_at = null,
+						        result = $2,
+						        epoch = epoch + 1,
+						        meta = jsonb_set(coalesce(meta, '{}'::jsonb), '{approval}', $3::text::jsonb, true),
+						        updated_at = $4::timestamptz
+						  where id = $1 and status = 'waiting_human'
+						  returning *`,
+						[id, validateTaskResult(note ?? "rejected by human"), JSON.stringify(approval), nowIso],
+					);
+			if (!updated[0]) throw new BusError("invalid_state", `task #${id} was decided concurrently`);
+			return normalizePgTaskRow(updated[0]);
+		});
 	}
 
 	async cancelTask(id: number, _me: { id: string; name: string }): Promise<TaskRow> {
@@ -1347,10 +1515,17 @@ export class PostgresBusStore implements BusStore {
 	}
 
 	async stats(): Promise<BusStats> {
-		const rows = await this.query<{ sessions: string; messages: string; tasks?: string; pending_scheduled?: string }>(
+		const rows = await this.query<{
+			sessions: string;
+			messages: string;
+			tasks?: string;
+			waiting_human_tasks?: string;
+			pending_scheduled?: string;
+		}>(
 			`select (select count(*) from bus.sessions) as sessions,
 			        (select count(*) from bus.messages) as messages,
 			        (select count(*) from bus.tasks) as tasks,
+			        (select count(*) from bus.tasks where status = 'waiting_human') as waiting_human_tasks,
 			        (select count(*) from bus.scheduled_messages where status = 'pending') as pending_scheduled`,
 		);
 		const row = rows[0];
@@ -1360,6 +1535,8 @@ export class PostgresBusStore implements BusStore {
 			live,
 			messages: Number(row?.messages ?? 0),
 			tasks: row?.tasks !== undefined ? Number(row.tasks) : undefined,
+			waiting_human_tasks:
+				row?.waiting_human_tasks !== undefined ? Number(row.waiting_human_tasks) : undefined,
 			pending_scheduled: row?.pending_scheduled !== undefined ? Number(row.pending_scheduled) : undefined,
 		};
 	}

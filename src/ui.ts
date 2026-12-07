@@ -128,6 +128,7 @@ const INDEX_HTML = `<!doctype html>
           <h2>Task Board</h2>
           <span id="task-summary" class="muted">0 tasks</span>
         </div>
+        <div id="approval-strip" class="approval-strip hidden"></div>
         <div id="task-board" class="task-board"></div>
       </section>
 
@@ -328,6 +329,15 @@ html, body {
   min-width: 0;
 }
 .task-col h3 { margin: 0 0 8px 0; font-size: 12px; text-transform: uppercase; color: var(--muted); }
+.approval-strip {
+  background: rgba(245, 158, 11, 0.08);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+}
+.approval-strip h3 { margin: 0 0 8px 0; font-size: 12px; text-transform: uppercase; color: #f59e0b; letter-spacing: 0.04em; }
+.state-waiting_human { border-color: rgba(245, 158, 11, 0.65); color: #f59e0b; }
 .attach-preview { max-width: 240px; max-height: 160px; border-radius: 4px; margin-top: 6px; display: block; border: 1px solid var(--border); }
 .attach-link { color: var(--accent); font-family: var(--mono); font-size: 12px; text-decoration: none; }
 .attach-link:hover { text-decoration: underline; }
@@ -544,9 +554,12 @@ const APP_JS = String.raw`(() => {
 
   function renderTasks(tasks) {
     const board = el("task-board");
+    const strip = el("approval-strip");
     board.replaceChildren();
+    if (strip) strip.replaceChildren();
     const list = tasks || [];
     el("task-summary").textContent = list.length + " task(s)";
+    const waitingHuman = [];
     const buckets = [
       { key: "ready", title: "Ready", items: [] },
       { key: "claimed", title: "Claimed", items: [] },
@@ -555,10 +568,38 @@ const APP_JS = String.raw`(() => {
     ];
     for (const t of list) {
       const eff = t.effective_state || t.status;
-      if (eff === "ready") buckets[0].items.push(t);
+      if (eff === "waiting_human") waitingHuman.push(t);
+      else if (eff === "ready") buckets[0].items.push(t);
       else if (eff === "claimed") buckets[1].items.push(t);
       else if (eff === "blocked") buckets[2].items.push(t);
       else buckets[3].items.push(t);
+    }
+    if (strip) {
+      if (waitingHuman.length === 0) {
+        strip.classList.add("hidden");
+      } else {
+        strip.classList.remove("hidden");
+        strip.appendChild(mk("h3", "", "Awaiting Human Approval (" + waitingHuman.length + ")"));
+        const wStack = mk("div", "stack");
+        for (const t of waitingHuman) {
+          const card = mk("div", "card");
+          const head = mk("div", "card-head");
+          head.appendChild(mk("span", "card-title", "#" + t.id + " " + t.title));
+          head.appendChild(mk("span", "pill state-waiting_human", "waiting_human"));
+          card.appendChild(head);
+          const pills = mk("div", "pill-row");
+          pills.appendChild(mk("span", "pill", "ep:" + t.epoch));
+          if (t.claimed_by_name || t.claimed_by_id) {
+            pills.appendChild(mk("span", "pill", "by " + (t.claimed_by_name || t.claimed_by_id)));
+          }
+          if (t.channel) pills.appendChild(mk("span", "pill", "#" + t.channel));
+          card.appendChild(pills);
+          const prompt = t.meta && t.meta.approval && typeof t.meta.approval.prompt === "string" ? t.meta.approval.prompt : "";
+          if (prompt) card.appendChild(mk("pre", "card-body", prompt));
+          wStack.appendChild(card);
+        }
+        strip.appendChild(wStack);
+      }
     }
     for (const b of buckets) {
       const col = mk("div", "task-col");

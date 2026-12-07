@@ -119,7 +119,19 @@ export interface WatchRequest {
 export interface TasksRequest {
 	t: "tasks";
 	n: number;
-	action: "create" | "list" | "get" | "claim" | "renew" | "complete" | "fail" | "release" | "cancel";
+	action:
+		| "create"
+		| "list"
+		| "get"
+		| "claim"
+		| "renew"
+		| "complete"
+		| "fail"
+		| "release"
+		| "hold"
+		| "approve"
+		| "reject"
+		| "cancel";
 	id?: number;
 	title?: string;
 	body?: string;
@@ -131,6 +143,9 @@ export interface TasksRequest {
 	leaseSeconds?: number;
 	epoch?: number;
 	result?: string;
+	reason?: string;
+	note?: string;
+	reopen?: boolean;
 }
 
 export interface ScheduleRequest {

@@ -5,9 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { flagList, flagString, parseCliArgs } from "../src/cli-args.ts";
-import { createDaemonEngine, type AttachedSession } from "../src/daemon-engine.ts";
+import { createDaemonEngine, type AttachedSession, type DaemonSocketLike } from "../src/daemon-engine.ts";
 import { formatTaskDetail, formatTasks } from "../src/format.ts";
-import { type DaemonReply } from "../src/protocol.ts";
+import { type DaemonReply, type FromDaemon } from "../src/protocol.ts";
 import {
 	BusError,
 	MarkdownBusStore,
@@ -617,4 +617,209 @@ describe("Daemon tasks protocol & CLI tasks run (FR-6, FR-7)", () => {
 			}
 		},
 	);
+
+	test("human approval gates (waiting_human): hold, approve, reject, --reopen, self-approval block, invalid_state, approvalPolicy, and CLI flags", async () => {
+		// 1. CLI parser handles --reopen and --force as boolean flags without swallowing task id
+		const parsedRej = parseCliArgs(["tasks", "reject", "--reopen", "--force", "42", "--note", "needs tests"]);
+		expect(parsedRej.positional).toEqual(["reject", "42"]);
+		expect(parsedRej.flags.reopen).toBe(true);
+		expect(parsedRej.flags.force).toBe(true);
+		expect(parsedRej.flags.note).toBe("needs tests");
+
+		// 2. Full state machine parity across SQLite and Markdown
+		const backends: Array<{ label: string; make: () => BusStore }> = [
+			{ label: "sqlite", make: () => new SqliteBusStore(join(makeTempDir(), "appr.sqlite")) },
+			{ label: "md", make: () => new MarkdownBusStore(join(makeTempDir(), "appr-md")) },
+		];
+		const worker = { id: "w1", name: "worker@h#1", host: "h", agent: "agy" };
+		const reviewer = { id: "rev1", name: "reviewer@h#2", host: "h", agent: "cli" };
+
+		for (const { make } of backends) {
+			const store = make();
+			await store.migrate();
+			try {
+				await store.heartbeat(worker, { status: "working" });
+				const t1 = await store.createTask(worker, { title: "Drop legacy table", channel: "db" });
+				const c1 = await store.claimTask(worker, { id: t1.id, leaseSeconds: 60 });
+				expect(c1?.epoch).toBe(1);
+
+				// Empty reason rejected
+				await expect(store.holdTask(t1.id, 1, worker, "   ")).rejects.toMatchObject({ code: "validation_error" });
+				// Wrong epoch rejected
+				await expect(store.holdTask(t1.id, 99, worker, "Drop?")).rejects.toMatchObject({ code: "claim_lost" });
+
+				// Hold transitions claimed -> waiting_human, pauses lease, bumps epoch
+				const held = await store.holdTask(t1.id, 1, worker, "Drop legacy_sessions table?");
+				expect(held.status).toBe("waiting_human");
+				expect(held.lease_expires_at).toBeNull();
+				expect(held.epoch).toBe(2);
+
+				// waiting_human cannot be claimed, renewed, completed, failed, or released
+				await expect(store.claimTask(reviewer, { id: t1.id })).rejects.toMatchObject({ code: "invalid_state" });
+				expect(await store.claimTask(reviewer)).toBeNull();
+				await expect(store.renewTask(t1.id, held.epoch, worker)).rejects.toMatchObject({ code: "invalid_state" });
+				await expect(store.completeTask(t1.id, held.epoch, worker, "nope")).rejects.toMatchObject({
+					code: "invalid_state",
+				});
+				await expect(store.failTask(t1.id, held.epoch, worker, "nope")).rejects.toMatchObject({
+					code: "invalid_state",
+				});
+				await expect(store.releaseTask(t1.id, held.epoch, worker)).rejects.toMatchObject({ code: "invalid_state" });
+
+				// List filter and stats reflect waiting_human
+				const whList = await store.listTasks({ status: "waiting_human" });
+				expect(whList.map((t) => t.id)).toEqual([t1.id]);
+				expect((await store.stats()).waiting_human_tasks).toBe(1);
+
+				// Self-approval blocked without force; allowed with force
+				await expect(store.approveTask(t1.id, worker)).rejects.toMatchObject({ code: "permission_denied" });
+
+				// Reviewer approves -> claimed by original worker, bumped epoch, fresh lease
+				const approved = await store.approveTask(t1.id, reviewer, { note: "Backup verified", leaseSeconds: 120 });
+				expect(approved.status).toBe("claimed");
+				expect(approved.claimed_by_id).toBe(worker.id);
+				expect(approved.epoch).toBe(3);
+				expect(approved.lease_expires_at).not.toBeNull();
+				expect((approved.meta.approval as Record<string, unknown>).decision).toBe("approved");
+				expect((approved.meta.approval as Record<string, unknown>).decided_by_agent).toBe("cli");
+
+				// Worker completes with new epoch
+				const done = await store.completeTask(t1.id, approved.epoch, worker, "Dropped cleanly");
+				expect(done.status).toBe("completed");
+
+				// Reject default -> failed; Reject with reopen -> open
+				const t2 = await store.createTask(worker, { title: "Risky deploy" });
+				const c2 = await store.claimTask(worker, { id: t2.id });
+				await store.holdTask(t2.id, c2!.epoch, worker, "Deploy on Friday?");
+				const rejFail = await store.rejectTask(t2.id, reviewer, { note: "Wait till Monday" });
+				expect(rejFail.status).toBe("failed");
+				expect(rejFail.result).toBe("Wait till Monday");
+
+				const t3 = await store.createTask(worker, { title: "Reopenable task" });
+				const c3 = await store.claimTask(worker, { id: t3.id });
+				await store.holdTask(t3.id, c3!.epoch, worker, "Need schema review");
+				const rejOpen = await store.rejectTask(t3.id, reviewer, { note: "Reassign", reopen: true });
+				expect(rejOpen.status).toBe("open");
+				expect(rejOpen.claimed_by_id).toBeNull();
+				expect((rejOpen.meta.approval as Record<string, unknown>).requested_by_id).toBe(worker.id);
+			} finally {
+				await store.close();
+			}
+		}
+
+		// 3. Daemon engine enforces PEER_BUS_APPROVAL_POLICY=human_only and pushes wakeup when allowed
+		const dDir = makeTempDir();
+		const dStore = new SqliteBusStore(join(dDir, "daemon-appr.sqlite"));
+		await dStore.migrate();
+		try {
+			const engine = createDaemonEngine(dStore);
+			const makeSock = () => {
+				const frames: FromDaemon[] = [];
+				const sock: DaemonSocketLike = {
+					write(chunk: string) {
+						for (const line of chunk.split("\n").filter(Boolean)) frames.push(JSON.parse(line) as FromDaemon);
+						return true;
+					},
+					end() {},
+					destroy() {},
+				};
+				return { sock, frames };
+			};
+			const wSock = makeSock();
+			const rSock = makeSock();
+			const wH = (
+				await engine.dispatchFrame(wSock.sock, null, {
+					t: "hello",
+					session: { id: "da-w", name: "da-w@h#1", host: "h", agent: "omp" },
+				})
+			).conn;
+			const rH = (
+				await engine.dispatchFrame(rSock.sock, null, {
+					t: "hello",
+					session: { id: "da-r", name: "da-r@h#2", host: "h", agent: "omp" },
+				})
+			).conn;
+
+			const created = await dStore.createTask({ id: "da-w", name: "da-w@h#1" }, { title: "Daemon gate" });
+			const claimed = await dStore.claimTask({ id: "da-w", name: "da-w@h#1" }, { id: created.id });
+			await engine.dispatchFrame(wSock.sock, wH, {
+				t: "tasks",
+				n: 1,
+				action: "hold",
+				id: created.id,
+				epoch: claimed!.epoch,
+				reason: "Proceed?",
+			});
+
+			// Restrict to human_only -> daemon peer approve rejected with permission_denied
+			const prevPolicy = process.env.PEER_BUS_APPROVAL_POLICY;
+			process.env.PEER_BUS_APPROVAL_POLICY = "human_only";
+			try {
+				rSock.frames.length = 0;
+				await engine.dispatchFrame(rSock.sock, rH, { t: "tasks", n: 2, action: "approve", id: created.id });
+				const denied = rSock.frames.find((f) => f.t === "reply" && f.n === 2);
+				expect(denied && denied.t === "reply" && denied.errorCode).toBe("permission_denied");
+			} finally {
+				if (prevPolicy === undefined) delete process.env.PEER_BUS_APPROVAL_POLICY;
+				else process.env.PEER_BUS_APPROVAL_POLICY = prevPolicy;
+			}
+
+			// Default any_peer -> reviewer approves and worker immediately receives steer push!
+			wSock.frames.length = 0;
+			await engine.dispatchFrame(rSock.sock, rH, {
+				t: "tasks",
+				n: 3,
+				action: "approve",
+				id: created.id,
+				note: "LGTM",
+			});
+			const pushFrame = wSock.frames.find((f) => f.t === "msg");
+			expect(pushFrame && pushFrame.t === "msg" && pushFrame.kind).toBe("steer");
+			expect(pushFrame && pushFrame.t === "msg" && pushFrame.excerpt).toContain("approved");
+		} finally {
+			await dStore.close();
+		}
+
+		// 4. Built CLI end-to-end (including offline owner non-fatal approve)
+		if (existsSync(DIST_BUS_BIN)) {
+			const cDir = makeTempDir();
+			const cDb = join(cDir, "cli-appr.sqlite");
+			const base = [DIST_BUS_BIN, "--backend", "sqlite", "--path", cDb];
+			const cr = JSON.parse(
+				spawnSync(process.execPath, [...base, "tasks", "create", "CLI Gate", "--json"], { encoding: "utf8" }).stdout,
+			) as { id: number };
+			const cl = JSON.parse(
+				spawnSync(process.execPath, [...base, "tasks", "claim", String(cr.id), "--name", "worker-cli", "--json"], {
+					encoding: "utf8",
+				}).stdout,
+			) as { epoch: number };
+			const hl = spawnSync(
+				process.execPath,
+				[...base, "tasks", "hold", String(cr.id), "--epoch", String(cl.epoch), "--reason", "Drop table?", "--as", "worker-cli", "--json"],
+				{ encoding: "utf8" },
+			);
+			// worker-cli wasn't heartbeated as a session, so test direct store + CLI approve with offline owner!
+			const st = new SqliteBusStore(cDb);
+			await st.migrate();
+			try {
+				const w = { id: "offline-worker", name: "offline@h#1" };
+				const t = await st.createTask(w, { title: "Offline gate" });
+				const c = await st.claimTask(w, { id: t.id });
+				await st.holdTask(t.id, c!.epoch, w, "Ship while I sleep?");
+				// Approve from CLI while owner is offline -> must succeed (exit 0)
+				const ap = spawnSync(
+					process.execPath,
+					[...base, "tasks", "approve", String(t.id), "--note", "Approved offline", "--json"],
+					{ encoding: "utf8" },
+				);
+				expect(ap.status).toBe(0);
+				const apJson = JSON.parse(ap.stdout) as { status: string; epoch: number };
+				expect(apJson.status).toBe("claimed");
+				expect(apJson.epoch).toBe(3);
+			} finally {
+				await st.close();
+			}
+			expect(hl.status).not.toBe(0); // --as unknown session cleanly fails
+		}
+	});
 });

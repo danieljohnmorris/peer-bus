@@ -875,9 +875,22 @@ export default function peerBus(pi: ExtensionAPI, options: PeerBusExtensionOptio
 		name: "peer_tasks",
 		label: "Shared task queue",
 		description:
-			"Create, list, inspect, claim (with TTL lease and fencing epoch), renew, complete, fail, release, or cancel shared peer-bus tasks with `needs` dependencies.",
+			"Create, list, inspect, claim (with TTL lease and fencing epoch), renew, hold (for human approval), approve, reject, complete, fail, release, or cancel shared peer-bus tasks with `needs` dependencies.",
 		parameters: pi.zod.object({
-			action: pi.zod.enum(["create", "list", "get", "claim", "renew", "complete", "fail", "release", "cancel"]),
+			action: pi.zod.enum([
+				"create",
+				"list",
+				"get",
+				"claim",
+				"renew",
+				"complete",
+				"fail",
+				"release",
+				"hold",
+				"approve",
+				"reject",
+				"cancel",
+			]),
 			id: pi.zod.number().optional().describe("task id"),
 			title: pi.zod.string().optional().describe("short task title (for create)"),
 			body: pi.zod.string().optional().describe("task details (for create)"),
@@ -885,13 +898,16 @@ export default function peerBus(pi: ExtensionAPI, options: PeerBusExtensionOptio
 			labels: pi.zod.record(pi.zod.string()).optional().describe("key-value labels"),
 			needs: pi.zod.array(pi.zod.number()).optional().describe("prerequisite task ids (for create)"),
 			status: pi.zod
-				.enum(["open", "claimed", "ready", "blocked", "completed", "failed", "cancelled", "all"])
+				.enum(["open", "claimed", "waiting_human", "ready", "blocked", "completed", "failed", "cancelled", "all"])
 				.optional()
 				.describe("status filter for list"),
 			limit: pi.zod.number().optional().describe("max tasks to list"),
 			lease_seconds: pi.zod.number().optional().describe("lease duration in seconds (default 900)"),
-			epoch: pi.zod.number().optional().describe("fencing epoch returned by claim (required for renew/complete/fail/release)"),
-			result: pi.zod.string().optional().describe("completion summary or failure reason"),
+			epoch: pi.zod.number().optional().describe("fencing epoch returned by claim (required for renew/complete/fail/release/hold)"),
+			result: pi.zod.string().optional().describe("completion summary, failure reason, or decision note"),
+			reason: pi.zod.string().optional().describe("approval prompt / reason (for hold)"),
+			note: pi.zod.string().optional().describe("optional decision note (for approve/reject)"),
+			reopen: pi.zod.boolean().optional().describe("reopen task instead of failing (for reject)"),
 		}),
 		async execute(
 			_id,
@@ -908,6 +924,9 @@ export default function peerBus(pi: ExtensionAPI, options: PeerBusExtensionOptio
 				lease_seconds?: number;
 				epoch?: number;
 				result?: string;
+				reason?: string;
+				note?: string;
+				reopen?: boolean;
 			},
 		) {
 			const reply = expect(
@@ -926,6 +945,9 @@ export default function peerBus(pi: ExtensionAPI, options: PeerBusExtensionOptio
 					leaseSeconds: params.lease_seconds,
 					epoch: params.epoch,
 					result: params.result,
+					reason: params.reason,
+					note: params.note,
+					reopen: params.reopen,
 				}),
 			);
 			return {

@@ -49,6 +49,7 @@ import {
 	createStore,
 	messageMatchesFilter,
 	normalizeChannelList,
+	notifyTaskApprovalDecision,
 	parseDurationSeconds,
 	parseLabelPairs,
 	sleep,
@@ -224,6 +225,51 @@ async function runTasksCommand(bus: BusStore, args: ParsedCliArgs): Promise<numb
 			else console.log(`released task #${task.id}: ${task.title}`);
 			return 0;
 		}
+		case "hold": {
+			const id = Number(args.positional.shift() ?? 0);
+			const epoch = Number(flagString(args, "epoch") ?? NaN);
+			const reason = flagString(args, "reason") ?? (await messageText(args));
+			if (!id || !Number.isInteger(epoch)) {
+				throw new Error(
+					'tasks hold needs id and --epoch: `peer-bus tasks hold <id> --epoch <n> --reason "<prompt>"`',
+				);
+			}
+			const me = await resolveIdentity(bus, args);
+			const task = await bus.holdTask(id, epoch, me, reason);
+			if (args.flags.json) console.log(JSON.stringify(task, null, 2));
+			else console.log(`held task #${task.id} (waiting_human, epoch ${task.epoch}): ${task.title}`);
+			return 0;
+		}
+		case "approve": {
+			const id = Number(args.positional.shift() ?? 0);
+			if (!id) throw new Error('tasks approve needs a task id: `peer-bus tasks approve <id> [--note "<text>"]`');
+			const me = await resolveIdentity(bus, args);
+			const note = flagString(args, "note") ?? (await messageText(args)) ?? undefined;
+			const task = await bus.approveTask(id, me, {
+				note: note || undefined,
+				leaseSeconds,
+				force: Boolean(args.flags.force),
+			});
+			await notifyTaskApprovalDecision(bus, me, task, "approved", note || undefined);
+			if (args.flags.json) console.log(JSON.stringify(task, null, 2));
+			else console.log(`approved task #${task.id} (epoch ${task.epoch}, lease until ${task.lease_expires_at}): ${task.title}`);
+			return 0;
+		}
+		case "reject": {
+			const id = Number(args.positional.shift() ?? 0);
+			if (!id) throw new Error('tasks reject needs a task id: `peer-bus tasks reject <id> [--note "<text>"] [--reopen]`');
+			const me = await resolveIdentity(bus, args);
+			const note = flagString(args, "note") ?? (await messageText(args)) ?? undefined;
+			const task = await bus.rejectTask(id, me, {
+				note: note || undefined,
+				reopen: Boolean(args.flags.reopen),
+				force: Boolean(args.flags.force),
+			});
+			await notifyTaskApprovalDecision(bus, me, task, "rejected", note || undefined);
+			if (args.flags.json) console.log(JSON.stringify(task, null, 2));
+			else console.log(`rejected task #${task.id} (${task.status}): ${task.title}`);
+			return 0;
+		}
 		case "cancel": {
 			const id = Number(args.positional.shift() ?? 0);
 			if (!id) throw new Error("tasks cancel needs a task id: `peer-bus tasks cancel <id>`");
@@ -397,10 +443,11 @@ const USAGE = [
 	"  label <text> --as <session>",
 	"  whoami --as <session>",
 	"  tasks create <title> [--body <text|->] [--channel <ch>] [--label k=v] [--needs 1,2]",
-	"  tasks list [--status ready|open|claimed|blocked|completed|failed|cancelled|all] [--channel <ch>] [--label k=v]",
+	"  tasks list [--status ready|open|claimed|waiting_human|blocked|completed|failed|cancelled|all] [--channel <ch>] [--label k=v]",
 	"  tasks get <id> | tasks cancel <id>",
 	"  tasks claim [<id>] [--channel <ch>] [--label k=v] [--lease 15m] [--wait 10m]",
 	"  tasks renew|complete|fail|release <id> --epoch <n> [<text|->]",
+	"  tasks hold <id> --epoch <n> --reason <text> | tasks approve|reject <id> [--note <text>] [--reopen] [--force]",
 	"  tasks run [<id>] [--channel <ch>] [--label k=v] [--lease 15m] -- <command...>",
 	"  ui [--port 4173] [--host 127.0.0.1] [--allow-remote] [--open]",
 	"  migrate | stats",

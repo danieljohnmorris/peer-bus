@@ -829,4 +829,36 @@ describe("Local Web Inspector (peer-bus ui, FR-18..FR-21)", () => {
 			expect(exitCode).toBe(0);
 		}
 	});
+
+	test("snapshot exposes waiting_human effective_state & approval prompt while UI HTML/JS keep 4 disjoint task columns", async () => {
+		const dir = makeTempDir("peer-bus-ui-appr-");
+		const store = new SqliteBusStore(join(dir, "bus.sqlite"));
+		await store.migrate();
+		const handler = createUiHandler(store);
+		try {
+			const w = { id: "ui-w", name: "worker@h#1", host: "h", agent: "agy" };
+			await store.heartbeat(w, { status: "working" });
+			const t = await store.createTask(w, { title: "Destructive drop" });
+			const c = await store.claimTask(w, { id: t.id });
+			await store.holdTask(t.id, c!.epoch, w, "Drop legacy_sessions?");
+
+			const snapRes = await invokeUi(handler, "/api/snapshot");
+			expect(snapRes.status).toBe(200);
+			const snap = JSON.parse(snapRes.body) as {
+				tasks: Array<{ id: number; effective_state: string; meta: { approval?: { prompt?: string } } }>;
+			};
+			expect(snap.tasks).toHaveLength(1);
+			expect(snap.tasks[0]!.effective_state).toBe("waiting_human");
+			expect(snap.tasks[0]!.meta.approval?.prompt).toBe("Drop legacy_sessions?");
+
+			const html = await invokeUi(handler, "/");
+			expect(html.body).toContain('id="approval-strip"');
+			const js = await invokeUi(handler, "/app.js");
+			expect(js.body).toContain("Awaiting Human Approval");
+			expect(js.body).toContain("state-waiting_human");
+		} finally {
+			handler.close();
+			await store.close();
+		}
+	});
 });

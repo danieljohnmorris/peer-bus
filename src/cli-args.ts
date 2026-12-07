@@ -28,9 +28,12 @@ export const CLI_BOOLEAN_FLAGS = new Set([
 	"open",
 	"remove",
 	"allow-sensitive",
+	"reopen",
+	"force",
+	"once",
 ]);
 
-export const CLI_MULTI_FLAGS = new Set(["label", "attach"]);
+export const CLI_MULTI_FLAGS = new Set(["label", "attach", "unset", "if-label"]);
 
 export function parseCliArgs(argv: string[]): ParsedCliArgs {
 	const positional: string[] = [];

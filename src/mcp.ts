@@ -30,6 +30,8 @@ import {
 	createStore,
 	localHost,
 	normalizeChannelList,
+	notifyTaskApprovalDecision,
+	resolveApprovalPolicy,
 	type Identity,
 	type Kind,
 	type ScheduledStatus,
@@ -182,10 +184,23 @@ const TOOLS = [
 			properties: {
 				action: {
 					type: "string",
-					enum: ["create", "list", "get", "claim", "renew", "complete", "fail", "release", "cancel"],
+					enum: [
+						"create",
+						"list",
+						"get",
+						"claim",
+						"renew",
+						"complete",
+						"fail",
+						"release",
+						"hold",
+						"approve",
+						"reject",
+						"cancel",
+					],
 					description: "Task operation to perform",
 				},
-				id: { type: "number", description: "Task id (for get/claim/renew/complete/fail/release/cancel)" },
+				id: { type: "number", description: "Task id (for get/claim/renew/complete/fail/release/hold/approve/reject/cancel)" },
 				title: { type: "string", description: "Short task title (for create)" },
 				body: { type: "string", description: "Detailed task description (for create)" },
 				channel: { type: "string", description: "Optional channel scope (for create/list/claim)" },
@@ -201,16 +216,19 @@ const TOOLS = [
 				},
 				status: {
 					type: "string",
-					enum: ["open", "claimed", "ready", "blocked", "completed", "failed", "cancelled", "all"],
+					enum: ["open", "claimed", "waiting_human", "ready", "blocked", "completed", "failed", "cancelled", "all"],
 					description: "Status filter for list (default 'all')",
 				},
 				limit: { type: "number", description: "Max tasks to list (default 50)" },
 				lease_seconds: { type: "number", description: "Lease duration in seconds (default 900, range 30..86400)" },
 				epoch: {
 					type: "number",
-					description: "Fencing epoch returned by claim (required for renew/complete/fail/release)",
+					description: "Fencing epoch returned by claim (required for renew/complete/fail/release/hold)",
 				},
-				result: { type: "string", description: "Completion summary or failure reason (for complete/fail)" },
+				result: { type: "string", description: "Completion summary, failure reason, or decision note" },
+				reason: { type: "string", description: "Approval prompt / reason explaining what decision is needed (for hold)" },
+				note: { type: "string", description: "Optional decision note (for approve/reject)" },
+				reopen: { type: "boolean", description: "Reopen task to open queue instead of failing (for reject)" },
 			},
 		},
 	},
@@ -702,6 +720,79 @@ export function runMcpServer(argv: string[]): Promise<number> {
 							}
 							const task = await store.releaseTask(id, epoch, me);
 							return { content: [{ type: "text", text: `released #${task.id}: ${task.title}` }] };
+						}
+						case "hold": {
+							if (id === undefined || epoch === undefined) {
+								throw new BusError("validation_error", "hold requires id and epoch");
+							}
+							const reason =
+								typeof args.reason === "string"
+									? args.reason
+									: typeof args.result === "string"
+										? args.result
+										: "";
+							const task = await store.holdTask(id, epoch, me, reason);
+							return {
+								content: [
+									{
+										type: "text",
+										text: `held #${task.id} (waiting_human, epoch ${task.epoch}): ${task.title}`,
+									},
+								],
+							};
+						}
+						case "approve": {
+							if (resolveApprovalPolicy() === "human_only") {
+								throw new BusError(
+									"permission_denied",
+									"task approval is restricted to CLI/human (approvalPolicy=human_only)",
+								);
+							}
+							if (id === undefined) throw new BusError("validation_error", "approve requires id");
+							const note =
+								typeof args.note === "string"
+									? args.note
+									: typeof args.result === "string"
+										? args.result
+										: undefined;
+							const leaseSeconds = typeof args.lease_seconds === "number" ? args.lease_seconds : undefined;
+							const task = await store.approveTask(id, { id: me.id, name: me.name, agent: me.agent ?? agent }, {
+								note,
+								leaseSeconds,
+							});
+							await notifyTaskApprovalDecision(store, me, task, "approved", note);
+							return {
+								content: [
+									{
+										type: "text",
+										text: `approved #${task.id} (epoch ${task.epoch}, lease until ${task.lease_expires_at}): ${task.title}`,
+									},
+								],
+							};
+						}
+						case "reject": {
+							if (resolveApprovalPolicy() === "human_only") {
+								throw new BusError(
+									"permission_denied",
+									"task rejection is restricted to CLI/human (approvalPolicy=human_only)",
+								);
+							}
+							if (id === undefined) throw new BusError("validation_error", "reject requires id");
+							const note =
+								typeof args.note === "string"
+									? args.note
+									: typeof args.result === "string"
+										? args.result
+										: undefined;
+							const reopen = Boolean(args.reopen);
+							const task = await store.rejectTask(id, { id: me.id, name: me.name, agent: me.agent ?? agent }, {
+								note,
+								reopen,
+							});
+							await notifyTaskApprovalDecision(store, me, task, "rejected", note);
+							return {
+								content: [{ type: "text", text: `rejected #${task.id} (${task.status}): ${task.title}` }],
+							};
 						}
 						case "cancel": {
 							if (id === undefined) throw new BusError("validation_error", "cancel requires id");
