@@ -887,6 +887,11 @@ export function createUiHandler(store: BusStore, options: UiServerOptions = {}):
 				sendResponse(res, 200, "text/html; charset=utf-8", INDEX_HTML, { "Cache-Control": "no-store" }, headOnly);
 				return;
 			}
+			if (pathname === "/favicon.ico") {
+				res.writeHead(204, { ...SECURITY_HEADERS, "Cache-Control": "public, max-age=86400" });
+				res.end();
+				return;
+			}
 			if (pathname === "/app.css") {
 				sendResponse(res, 200, "text/css; charset=utf-8", APP_CSS, { "Cache-Control": "no-store" }, headOnly);
 				return;

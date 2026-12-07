@@ -279,6 +279,9 @@ describe("Local Web Inspector (peer-bus ui, FR-18..FR-21)", () => {
 				expect(headRes.status).toBe(200);
 				expect(headRes.body).toBe("");
 
+				const fav = await invokeUi(handler, "/favicon.ico");
+				expect(fav.status).toBe(204);
+
 				const css = await invokeUi(handler, "/app.css");
 				expect(css.status).toBe(200);
 				expect(css.headers["content-type"]).toContain("text/css");
