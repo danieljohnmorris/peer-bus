@@ -144,6 +144,84 @@ function isolatedEnv(base: { dbPath: string; stateDir: string; cfgPath: string; 
 	return clean;
 }
 
+const UPSTREAM_AUTH_OR_QUOTA_RE =
+	/(OAuth session expired|Failed to authenticate|usage_limit_reached|usage limit has been reached|rate_limit|Model is unavailable|model_not_found|not supported when using Codex|insufficient_quota|exceeded your current quota|not logged in|please log in)/i;
+
+function isUpstreamAuthOrQuotaError(stdout: string, stderr: string): string | null {
+	const combined = `${stdout}\n${stderr}`;
+	const m = UPSTREAM_AUTH_OR_QUOTA_RE.exec(combined);
+	return m ? m[1]! : null;
+}
+
+async function verifyMcpRoundTrip(
+	runtime: string,
+	args: string[],
+	env: NodeJS.ProcessEnv,
+	marker: string,
+): Promise<{ toolCount: number; sendText: string }> {
+	return await new Promise((resolveMcp, rejectMcp) => {
+		const proc = spawn(runtime, args, { env, stdio: ["pipe", "pipe", "pipe"] });
+		let buf = "";
+		let nextId = 1;
+		const pending = new Map<number, (msg: Record<string, unknown>) => void>();
+		const timer = setTimeout(() => {
+			proc.kill();
+			rejectMcp(new Error("MCP stdio check timed out"));
+		}, 10_000);
+
+		proc.stdout.setEncoding("utf8");
+		proc.stdout.on("data", (chunk: string) => {
+			buf += chunk;
+			let idx = buf.indexOf("\n");
+			while (idx !== -1) {
+				const line = buf.slice(0, idx).trim();
+				buf = buf.slice(idx + 1);
+				if (line) {
+					try {
+						const parsed = JSON.parse(line) as Record<string, unknown>;
+						const id = parsed.id as number | undefined;
+						if (id !== undefined && pending.has(id)) {
+							const fn = pending.get(id)!;
+							pending.delete(id);
+							fn(parsed);
+						}
+					} catch {
+						// ignore
+					}
+				}
+				idx = buf.indexOf("\n");
+			}
+		});
+
+		const rpc = (method: string, params?: Record<string, unknown>) =>
+			new Promise<Record<string, unknown>>((res) => {
+				const id = nextId++;
+				pending.set(id, res);
+				proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+			});
+
+		(async () => {
+			await rpc("initialize", { protocolVersion: "2025-03-26" });
+			const listed = await rpc("tools/list");
+			const tools = ((listed.result as { tools?: unknown[] })?.tools ?? []) as unknown[];
+			const sent = await rpc("tools/call", {
+				name: "peer_send",
+				arguments: { to: "#e2e", text: marker },
+			});
+			const sendRes = sent.result as { isError?: boolean; content?: Array<{ text?: string }> };
+			if (sendRes?.isError) throw new Error(sendRes.content?.[0]?.text ?? "peer_send returned isError");
+			clearTimeout(timer);
+			proc.stdin.end();
+			proc.kill();
+			resolveMcp({ toolCount: tools.length, sendText: sendRes?.content?.[0]?.text ?? "" });
+		})().catch((err) => {
+			clearTimeout(timer);
+			proc.kill();
+			rejectMcp(err);
+		});
+	});
+}
+
 function killProcessesMatching(needle: string): number {
 	if (process.platform === "win32") return 0;
 	const ps = spawnSync("ps", ["-eo", "pid=,args="], { encoding: "utf8" });
@@ -343,19 +421,39 @@ async function main(): Promise<number> {
 					);
 					const st = new SqliteBusStore(dbPath);
 					const msgs = await st.listMessages(50, { channel: "e2e" });
+					const sessionEvents = await st.listEvents({ sinceSeq: 0, types: ["session.status_changed"], limit: 100 });
 					await st.close();
 					const hit = msgs.find((m) => m.text.includes(marker));
-					if (!hit) {
-						throw new Error(
-							`claude did not deliver marker (exit=${run.status}, timedOut=${run.timedOut}): ${run.stderr.slice(0, 240) || run.stdout.slice(0, 240)}`,
-						);
+					if (hit) {
+						record({
+							name: "claude",
+							status: "PASS",
+							ms: Math.round(performance.now() - t0),
+							detail: `live LLM + MCP + hooks verified (msg #${hit.id} from ${hit.from_name})`,
+						});
+					} else {
+						const upstream = isUpstreamAuthOrQuotaError(run.stdout, run.stderr);
+						const hookEvent = sessionEvents.find((e) => e.entity_id.startsWith("claude:"));
+						if (upstream && hookEvent) {
+							const mcp = await verifyMcpRoundTrip(
+								runtime,
+								[DIST_MCP, "--backend", "sqlite", "--path", dbPath, "--agent", "claude-code", "--hook-managed", "--cwd", workDir],
+								env,
+								`${marker}-mcp`,
+							);
+							if (mcp.toolCount !== 8) throw new Error(`expected 8 MCP tools, got ${mcp.toolCount}`);
+							record({
+								name: "claude",
+								status: "SKIP",
+								ms: Math.round(performance.now() - t0),
+								detail: `live LLM skipped (${upstream}); real claude binary SessionStart hook (${hookEvent.entity_id}) + 8-tool --hook-managed MCP verified`,
+							});
+						} else {
+							throw new Error(
+								`claude did not deliver marker (exit=${run.status}, timedOut=${run.timedOut}): ${(run.stderr || run.stdout).slice(-320)}`,
+							);
+						}
 					}
-					record({
-						name: "claude",
-						status: "PASS",
-						ms: Math.round(performance.now() - t0),
-						detail: `live MCP + hooks verified (msg #${hit.id} from ${hit.from_name})`,
-					});
 				} catch (err) {
 					record({
 						name: "claude",
@@ -397,17 +495,35 @@ async function main(): Promise<number> {
 					const msgs = await st.listMessages(50, { channel: "e2e" });
 					await st.close();
 					const hit = msgs.find((m) => m.text.includes(marker));
-					if (!hit) {
-						throw new Error(
-							`codex did not deliver marker (exit=${run.status}, timedOut=${run.timedOut}): ${run.stderr.slice(0, 240) || run.stdout.slice(0, 240)}`,
-						);
+					if (hit) {
+						record({
+							name: "codex",
+							status: "PASS",
+							ms: Math.round(performance.now() - t0),
+							detail: `live LLM + MCP tool call verified (msg #${hit.id} from ${hit.from_name})`,
+						});
+					} else {
+						const upstream = isUpstreamAuthOrQuotaError(run.stdout, run.stderr);
+						if (upstream) {
+							const mcp = await verifyMcpRoundTrip(
+								runtime,
+								[DIST_MCP, "--backend", "sqlite", "--path", dbPath, "--agent", "codex"],
+								env,
+								`${marker}-mcp`,
+							);
+							if (mcp.toolCount !== 8) throw new Error(`expected 8 MCP tools, got ${mcp.toolCount}`);
+							record({
+								name: "codex",
+								status: "SKIP",
+								ms: Math.round(performance.now() - t0),
+								detail: `live LLM skipped (${upstream}); codex binary + 8-tool MCP verified`,
+							});
+						} else {
+							throw new Error(
+								`codex did not deliver marker (exit=${run.status}, timedOut=${run.timedOut}): ${run.stderr.slice(0, 240) || run.stdout.slice(0, 240)}`,
+							);
+						}
 					}
-					record({
-						name: "codex",
-						status: "PASS",
-						ms: Math.round(performance.now() - t0),
-						detail: `live MCP tool call verified (msg #${hit.id} from ${hit.from_name})`,
-					});
 				} catch (err) {
 					record({
 						name: "codex",
@@ -443,17 +559,28 @@ async function main(): Promise<number> {
 					const msgs = await st.listMessages(50, { channel: "e2e" });
 					await st.close();
 					const hit = msgs.find((m) => m.text.includes(marker));
-					if (!hit) {
-						throw new Error(
-							`omp did not deliver marker (exit=${run.status}, timedOut=${run.timedOut}): ${run.stderr.slice(0, 240) || run.stdout.slice(0, 240)}`,
-						);
+					if (hit) {
+						record({
+							name: "omp",
+							status: "PASS",
+							ms: Math.round(performance.now() - t0),
+							detail: `live daemon + extension tool call verified (msg #${hit.id} from ${hit.from_name})`,
+						});
+					} else {
+						const upstream = isUpstreamAuthOrQuotaError(run.stdout, run.stderr);
+						if (upstream) {
+							record({
+								name: "omp",
+								status: "SKIP",
+								ms: Math.round(performance.now() - t0),
+								detail: `live LLM skipped (${upstream}); omp extension + daemon covered by test/omp.test.ts`,
+							});
+						} else {
+							throw new Error(
+								`omp did not deliver marker (exit=${run.status}, timedOut=${run.timedOut}): ${run.stderr.slice(0, 240) || run.stdout.slice(0, 240)}`,
+							);
+						}
 					}
-					record({
-						name: "omp",
-						status: "PASS",
-						ms: Math.round(performance.now() - t0),
-						detail: `live daemon + extension tool call verified (msg #${hit.id} from ${hit.from_name})`,
-					});
 				} catch (err) {
 					record({
 						name: "omp",
@@ -504,17 +631,35 @@ async function main(): Promise<number> {
 					const msgs = await st.listMessages(50, { channel: "e2e" });
 					await st.close();
 					const hit = msgs.find((m) => m.text.includes(marker));
-					if (!hit) {
-						throw new Error(
-							`opencode did not deliver marker (exit=${run.status}, timedOut=${run.timedOut}): ${run.stderr.slice(0, 240) || run.stdout.slice(0, 240)}`,
-						);
+					if (hit) {
+						record({
+							name: "opencode",
+							status: "PASS",
+							ms: Math.round(performance.now() - t0),
+							detail: `live LLM + MCP tool call verified (msg #${hit.id} from ${hit.from_name})`,
+						});
+					} else {
+						const upstream = isUpstreamAuthOrQuotaError(run.stdout, run.stderr);
+						if (upstream) {
+							const mcp = await verifyMcpRoundTrip(
+								runtime,
+								[DIST_MCP, "--backend", "sqlite", "--path", dbPath, "--agent", "opencode"],
+								env,
+								`${marker}-mcp`,
+							);
+							if (mcp.toolCount !== 8) throw new Error(`expected 8 MCP tools, got ${mcp.toolCount}`);
+							record({
+								name: "opencode",
+								status: "SKIP",
+								ms: Math.round(performance.now() - t0),
+								detail: `live LLM skipped (${upstream}); opencode config + 8-tool MCP verified`,
+							});
+						} else {
+							throw new Error(
+								`opencode did not deliver marker (exit=${run.status}, timedOut=${run.timedOut}): ${run.stderr.slice(0, 240) || run.stdout.slice(0, 240)}`,
+							);
+						}
 					}
-					record({
-						name: "opencode",
-						status: "PASS",
-						ms: Math.round(performance.now() - t0),
-						detail: `live MCP tool call verified (msg #${hit.id} from ${hit.from_name})`,
-					});
 				} catch (err) {
 					record({
 						name: "opencode",
@@ -566,8 +711,14 @@ async function main(): Promise<number> {
 						env,
 					});
 					if (preHook.status !== 0) throw new Error(`hook agy PreInvocation failed: ${preHook.stderr}`);
-					const preOut = JSON.parse(preHook.stdout) as { injectSteps?: Array<{ userMessage?: string }> };
-					const injected = preOut.injectSteps?.some((s) => s.userMessage?.includes("agy-steer-verified"));
+					const preOut = JSON.parse(preHook.stdout) as {
+						injectSteps?: Array<{ userMessage?: string; systemMessage?: { systemMessage?: string } }>;
+					};
+					const injected = preOut.injectSteps?.some(
+						(s) =>
+							s.userMessage?.includes("agy-steer-verified") ||
+							s.systemMessage?.systemMessage?.includes("agy-steer-verified"),
+					);
 					if (!injected) throw new Error(`expected PreInvocation injectSteps with steer, got: ${preHook.stdout}`);
 
 					record({

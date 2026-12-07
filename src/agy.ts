@@ -771,9 +771,6 @@ export async function handleAgyHookPayload(
 	try {
 		await store.migrate();
 
-		const watchPid = readPidFile(join(agyStateDir(stateDir), `watch-${safeId(conversationId)}.pid`));
-		const watcherActive = (watchPid !== null && pidAlive(watchPid)) || isSidecarRunning(stateDir);
-
 		if (event === "Stop") {
 			const stopReason = payload.terminationReason?.trim() ?? "";
 			const canContinue =
@@ -782,25 +779,26 @@ export async function handleAgyHookPayload(
 				!NON_CONTINUABLE_STOP_REASONS.has(stopReason);
 			if (canContinue) {
 				const urgentLines: string[] = [];
+				const seenIds = new Set<number>();
 				const urgentPending = drainQueuedMessages(conversationId, stateDir, isUrgentPending);
 				for (const item of urgentPending) {
+					seenIds.add(item.id);
 					urgentLines.push(formatPendingItem(item));
 				}
-				if (!watcherActive) {
-					await store.initCursor(AGY_READER, me.id);
-					const unread = await store.poll(AGY_READER, me.id, 10);
-					const nonUrgent: MessageRow[] = [];
-					for (const row of unread) {
-						if (row.from_id === me.id) continue;
-						if (row.to_id === me.id || row.kind === "ask" || row.kind === "steer") {
-							urgentLines.push(formatMessage(row, me.id));
-						} else {
-							nonUrgent.push(row);
-						}
+				await store.initCursor(AGY_READER, me.id);
+				const unread = await store.poll(AGY_READER, me.id, 10);
+				const nonUrgent: MessageRow[] = [];
+				for (const row of unread) {
+					if (row.from_id === me.id || seenIds.has(row.id)) continue;
+					seenIds.add(row.id);
+					if (row.to_id === me.id || row.kind === "ask" || row.kind === "steer") {
+						urgentLines.push(formatMessage(row, me.id));
+					} else {
+						nonUrgent.push(row);
 					}
-					if (nonUrgent.length > 0) {
-						queuePendingMessages(conversationId, nonUrgent, stateDir, me.id);
-					}
+				}
+				if (nonUrgent.length > 0) {
+					queuePendingMessages(conversationId, nonUrgent, stateDir, me.id);
 				}
 				if (urgentLines.length > 0) {
 					await store.heartbeat(me, label !== null ? { status: "working", label } : { status: "working" });
@@ -838,20 +836,23 @@ export async function handleAgyHookPayload(
 		}
 
 		const injectLines: string[] = [];
+		const seenIds = new Set<number>();
 
-		// 1. Drain any pending messages queued by agy-watch / agy-sidecar (broadcasts + any failed push fallback)
+		// 1. Drain any pending/steer messages queued by agy-watch / agy-sidecar
 		const queued = drainQueuedMessages(conversationId, stateDir);
 		for (const item of queued) {
+			seenIds.add(item.id);
 			injectLines.push(formatPendingItem(item));
 		}
 
-		// 2. If no background watcher/sidecar is active, poll unread messages directly here
-		if (!watcherActive) {
-			await store.initCursor(AGY_READER, me.id);
-			const unread = await store.poll(AGY_READER, me.id, 10);
-			for (const row of unread) {
-				injectLines.push(formatMessage(row, me.id));
-			}
+		// 2. Always poll unread messages directly here so steers/messages arriving between
+		//    agy-watch poll ticks are injected with zero latency (cursor prevents double-delivery)
+		await store.initCursor(AGY_READER, me.id);
+		const unread = await store.poll(AGY_READER, me.id, 10);
+		for (const row of unread) {
+			if (seenIds.has(row.id)) continue;
+			seenIds.add(row.id);
+			injectLines.push(formatMessage(row, me.id));
 		}
 
 		if (injectLines.length === 0) return {};

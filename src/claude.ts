@@ -632,11 +632,9 @@ export async function handleClaudeHookEvent(
 				...drainSpoolMessages(baseDir, "steer", sessionId),
 				...drainSpoolMessages(baseDir, "pending", sessionId),
 			];
-			if (!isWatcherAlive(sessionId, stateDir)) {
-				await store.initCursor(CLAUDE_READER, identity.id);
-				const polled = await store.poll(CLAUDE_READER, identity.id, 25);
-				for (const row of polled) drained.push(toSpoolMessage(row, identity.id));
-			}
+			await store.initCursor(CLAUDE_READER, identity.id);
+			const polled = await store.poll(CLAUDE_READER, identity.id, 25);
+			for (const row of polled) drained.push(toSpoolMessage(row, identity.id));
 			const deduped = dedupeSpoolMessages(drained);
 			if (deduped.length === 0) return {};
 
@@ -659,17 +657,15 @@ export async function handleClaudeHookEvent(
 				...drainSpoolMessages(baseDir, "steer", sessionId),
 				...drainSpoolMessages(baseDir, "pending", sessionId, (m) => m.kind === "ask" || m.kind === "steer"),
 			];
-			if (!isWatcherAlive(sessionId, stateDir)) {
-				await store.initCursor(CLAUDE_READER, identity.id);
-				const polled = await store.poll(CLAUDE_READER, identity.id, 25);
-				const notes: SpoolMessage[] = [];
-				for (const row of polled) {
-					const sp = toSpoolMessage(row, identity.id);
-					if (row.kind === "ask" || row.kind === "steer") urgent.push(sp);
-					else notes.push(sp);
-				}
-				if (notes.length > 0) enqueueSpoolMessages(baseDir, "pending", sessionId, notes);
+			await store.initCursor(CLAUDE_READER, identity.id);
+			const polled = await store.poll(CLAUDE_READER, identity.id, 25);
+			const notes: SpoolMessage[] = [];
+			for (const row of polled) {
+				const sp = toSpoolMessage(row, identity.id);
+				if (row.kind === "ask" || row.kind === "steer") urgent.push(sp);
+				else notes.push(sp);
 			}
+			if (notes.length > 0) enqueueSpoolMessages(baseDir, "pending", sessionId, notes);
 
 			const deduped = dedupeSpoolMessages(urgent);
 			if (deduped.length > 0) {
