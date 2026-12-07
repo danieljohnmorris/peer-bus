@@ -78,10 +78,26 @@ export interface MessageRow {
 	meta: Record<string, unknown>;
 }
 
+export interface AttachmentMeta {
+	name: string;
+	mime: string;
+	size: number;
+	sha256: string;
+	inline: true;
+	data_base64?: string;
+	blob_ref?: string;
+}
+
+export interface AttachmentData {
+	meta: AttachmentMeta;
+	data: Buffer;
+}
+
 export interface SendOptions {
 	replyTo?: number | null;
 	channel?: string | null;
 	labels?: Record<string, string> | null;
+	attachments?: AttachmentMeta[];
 	meta?: Record<string, unknown>;
 }
 
@@ -259,6 +275,7 @@ export interface BusStore {
 	recent(sessionId: string, limit?: number, filter?: MessageFilter): Promise<MessageRow[]>;
 	listMessages(limit?: number, filter?: MessageFilter): Promise<MessageRow[]>;
 	getMessage(id: number): Promise<MessageRow | null>;
+	getAttachmentData(messageId: number, index: number): Promise<AttachmentData | null>;
 	getThread(messageId: number): Promise<MessageRow[]>;
 	listChannels(): Promise<ChannelSummary[]>;
 	addReaction(messageId: number, me: { id: string; name: string }, reaction: string): Promise<ReactionRow>;

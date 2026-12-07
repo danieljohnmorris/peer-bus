@@ -2,6 +2,7 @@
  * Roster, channel, task, schedule, and message rendering, shared by the CLI,
  * MCP server, and omp extension.
  */
+import { extractAttachmentsFromMeta, formatAttachmentSummary } from "./attachments.ts";
 import {
 	taskEffectiveState,
 	type ChannelSummary,
@@ -72,6 +73,10 @@ export function formatMessage(row: MessageRow, meId?: string, options?: FormatMe
 	const labelEntries = Object.entries(row.labels ?? {});
 	const labelTag = labelEntries.length > 0 ? ` [${labelEntries.map(([k, v]) => `${k}=${v}`).join(", ")}]` : "";
 	let out = `#${row.id} ${when} ${row.kind} ${direction}${chTag}${reply}${thread}${labelTag}\n${wrapIndent(row.text)}`;
+	const attachments = extractAttachmentsFromMeta(row.meta);
+	if (attachments.length > 0) {
+		out += `\n  ${formatAttachmentSummary(attachments)}`;
+	}
 	const reactions = options?.reactions;
 	if (reactions && reactions.length > 0) {
 		const counts = new Map<string, number>();

@@ -15,7 +15,11 @@
  *   peer-bus migrate | prune | stats
  */
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { runAgyHook, runAgySidecar, runAgyWatch } from "../src/agy.ts";
+import { formatByteSize, prepareAttachments } from "../src/attachments.ts";
 import { flagList, flagString, parseCliArgs, type ParsedCliArgs } from "../src/cli-args.ts";
 import {
 	formatChannels,
@@ -377,7 +381,8 @@ const USAGE = [
 	"  agy-watch | agy-sidecar  push incoming peer messages into Antigravity via agentapi",
 	"",
 	"  roster [--limit n] [--json]",
-	"  send <to|#ch|all|last> <text|-> [--kind note|ask|steer] [--channel <ch>] [--label k=v] [--in <dur>|--at <iso>] [--reply-to n] [--as <session>]",
+	"  send <to|#ch|all|last> <text|-> [--kind note|ask|steer] [--channel <ch>] [--label k=v] [--attach <file>] [--allow-sensitive] [--in <dur>|--at <iso>] [--reply-to n] [--as <session>]",
+	"  attach <message-id> <index> --out <dest>",
 	"  schedule <to|#ch|all|last> <text|-> (--in <dur>|--at <iso>) [--kind note|ask|steer] [--channel <ch>] [--label k=v]",
 	"  scheduled [list [--status pending|all]] | scheduled cancel <id>",
 	"  ask  <to> <text|-> [--wait seconds]",
@@ -514,6 +519,14 @@ async function main(argv: string[]): Promise<number> {
 			const channel = flagString(args, "channel");
 			const rawLabels = flagList(args, "label");
 			const labels = rawLabels.length > 0 ? parseLabelPairs(rawLabels) : undefined;
+			const rawAttaches = flagList(args, "attach");
+			const attachments =
+				rawAttaches.length > 0
+					? prepareAttachments(
+							rawAttaches.map((p) => ({ path: p })),
+							{ allowSymlinks: true, allowSensitive: Boolean(args.flags["allow-sensitive"]) },
+						)
+					: undefined;
 			const inFlag = flagString(args, "in");
 			const atFlag = flagString(args, "at");
 			if (args.command === "send" && (inFlag !== undefined || atFlag !== undefined)) {
@@ -526,6 +539,7 @@ async function main(argv: string[]): Promise<number> {
 					labels,
 					deliverInSeconds: inFlag ? parseDurationSeconds(inFlag) : undefined,
 					deliverAt: atFlag,
+					meta: attachments && attachments.length > 0 ? { attachments } : undefined,
 				});
 				if (args.flags.json) console.log(JSON.stringify(sched, null, 2));
 				else console.log(`scheduled #${sched.id} ${sched.kind} -> ${sched.to_ref} at ${sched.deliver_at}`);
@@ -535,6 +549,7 @@ async function main(argv: string[]): Promise<number> {
 				replyTo: replyTo ? Number(replyTo) : null,
 				channel,
 				labels,
+				attachments,
 			});
 			const who = result.broadcast
 				? `broadcast to ${result.recipients.length} live session(s)`
@@ -629,6 +644,45 @@ async function main(argv: string[]): Promise<number> {
 			const saved = await bus.addReaction(msgId, me, reaction);
 			if (args.flags.json) console.log(JSON.stringify(saved, null, 2));
 			else console.log(`reacted '${saved.reaction}' on #${saved.message_id} (non-waking)`);
+			return 0;
+		}
+		case "attach": {
+			const msgId = Number(args.positional.shift() ?? 0);
+			const idxRaw = args.positional.shift();
+			const idx = idxRaw !== undefined ? Number(idxRaw) : -1;
+			const outPath = flagString(args, "out");
+			if (!msgId || !Number.isInteger(idx) || idx < 0 || !outPath) {
+				throw new Error("attach usage: `peer-bus attach <message-id> <index> --out <dest>`");
+			}
+			const loaded = await bus.getAttachmentData(msgId, idx);
+			if (!loaded) throw new Error(`no attachment #${idx} on message #${msgId}`);
+			const actualHash = createHash("sha256").update(loaded.data).digest("hex");
+			if (actualHash !== loaded.meta.sha256) {
+				throw new BusError("validation_error", `attachment #${idx} sha256 mismatch`);
+			}
+			mkdirSync(dirname(outPath), { recursive: true });
+			writeFileSync(outPath, loaded.data);
+			if (args.flags.json) {
+				console.log(
+					JSON.stringify(
+						{
+							message_id: msgId,
+							index: idx,
+							name: loaded.meta.name,
+							mime: loaded.meta.mime,
+							size: loaded.data.length,
+							sha256: actualHash,
+							out: outPath,
+						},
+						null,
+						2,
+					),
+				);
+			} else {
+				console.log(
+					`extracted #${idx} (${loaded.meta.name}, ${formatByteSize(loaded.data.length)}, sha256=${actualHash.slice(0, 12)}) -> ${outPath}`,
+				);
+			}
 			return 0;
 		}
 		case "channels": {

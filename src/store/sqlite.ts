@@ -3,9 +3,14 @@
  * Uses `bun:sqlite` under Bun and built-in `node:sqlite` under Node (e.g. Vitest).
  * Zero external dependencies, WAL mode enabled for concurrent daemon + CLI access.
  */
+import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname } from "node:path";
+import {
+	extractAttachmentsFromMeta,
+	validateAttachmentMetaList,
+} from "../attachments.ts";
 import {
 	BusError,
 	KINDS,
@@ -30,6 +35,7 @@ import {
 	validateNeedsInput,
 	validateTaskResult,
 	validateTaskTitle,
+	type AttachmentData,
 	type BusStats,
 	type BusStore,
 	type ChannelSummary,
@@ -652,6 +658,13 @@ export class SqliteBusStore implements BusStore {
 			}
 		}
 
+		const meta: Record<string, unknown> = { ...(options.meta ?? {}) };
+		if (options.attachments && options.attachments.length > 0) {
+			meta.attachments = validateAttachmentMetaList(options.attachments);
+		} else if (meta.attachments !== undefined) {
+			meta.attachments = validateAttachmentMetaList(meta.attachments);
+		}
+
 		const result = this.db
 			.prepare(
 				`INSERT INTO messages (ts, from_id, from_name, to_id, kind, text, reply_to, channel, thread_id, labels, meta)
@@ -668,7 +681,7 @@ export class SqliteBusStore implements BusStore {
 				channel,
 				threadId,
 				JSON.stringify(labels),
-				JSON.stringify(options.meta ?? {}),
+				JSON.stringify(meta),
 			);
 
 		return { id: Number(result.lastInsertRowid), broadcast: target === null, recipients };
@@ -777,6 +790,24 @@ export class SqliteBusStore implements BusStore {
 			)
 			.get(id);
 		return row ? toMessageRow(row) : null;
+	}
+
+	async getAttachmentData(messageId: number, index: number): Promise<AttachmentData | null> {
+		if (!Number.isInteger(messageId) || messageId <= 0 || !Number.isInteger(index) || index < 0) return null;
+		const msg = await this.getMessage(messageId);
+		if (!msg) return null;
+		const list = extractAttachmentsFromMeta(msg.meta);
+		const att = list[index];
+		if (!att) return null;
+		if (typeof att.data_base64 !== "string") {
+			throw new BusError("validation_error", `attachment #${index} on message #${messageId} has no inline payload`);
+		}
+		const data = Buffer.from(att.data_base64, "base64");
+		const actualHash = createHash("sha256").update(data).digest("hex");
+		if (actualHash !== att.sha256) {
+			throw new BusError("validation_error", `attachment #${index} on message #${messageId} failed sha256 verification`);
+		}
+		return { meta: att, data };
 	}
 
 	async getThread(messageId: number): Promise<MessageRow[]> {

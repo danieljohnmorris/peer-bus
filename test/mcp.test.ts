@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "vitest";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -442,6 +442,94 @@ for (const backend of ["sqlite", "md"] as const) {
 					arguments: { id: 1 },
 				});
 				expect((aliceAfter.result as { content: { text: string }[] }).content[0]!.text).not.toContain("[reactions:");
+			} finally {
+				await alice.close();
+				await bob.close();
+				await charlie.close();
+			}
+		});
+
+		test("peer_send attachments & peer_receive attachment_index enforce symlink/denylist blocks, DM isolation, 16 KB text preview, and stay at 8 MCP tools", async () => {
+			const dir = makeTempDir();
+			const path = backend === "sqlite" ? join(dir, "bus.sqlite") : join(dir, "bus.md");
+			const patchPath = join(dir, "change.patch");
+			const pngPath = join(dir, "snap.png");
+			const envPath = join(dir, ".env");
+			const linkPath = join(dir, "link.patch");
+			writeFileSync(patchPath, "+fixed auth\n", "utf8");
+			writeFileSync(pngPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2]));
+			writeFileSync(envPath, "API_KEY=secret\n", "utf8");
+			symlinkSync(patchPath, linkPath);
+
+			const alice = new McpClient(process.execPath, [BUS_TS_BIN, "mcp", "--backend", backend, "--path", path, "--agent", "claude-code", "--name", "alice"]);
+			const bob = new McpClient(process.execPath, [BUS_TS_BIN, "mcp", "--backend", backend, "--path", path, "--agent", "codex", "--name", "bob"]);
+			const charlie = new McpClient(process.execPath, [BUS_TS_BIN, "mcp", "--backend", backend, "--path", path, "--agent", "cursor", "--name", "charlie"]);
+			try {
+				await alice.request("initialize", {});
+				await bob.request("initialize", {});
+				await charlie.request("initialize", {});
+				await alice.request("tools/call", { name: "peer_sessions", arguments: {} });
+				await bob.request("tools/call", { name: "peer_sessions", arguments: {} });
+				await charlie.request("tools/call", { name: "peer_sessions", arguments: {} });
+
+				// Tool count stays strictly at 8 (0 new tools in Slice 6)
+				const list = await alice.request("tools/list");
+				expect((list.result as { tools: unknown[] }).tools).toHaveLength(8);
+
+				// MCP blocks `.env` AND symlinks outright
+				const envRes = await alice.request("tools/call", {
+					name: "peer_send",
+					arguments: { to: "bob", text: "env", attachments: [{ path: envPath }] },
+				});
+				expect((envRes.result as { isError?: boolean }).isError).toBe(true);
+				expect((envRes.result as { content: { text: string }[] }).content[0]!.text).toContain("sensitive_attachment_blocked");
+
+				const linkRes = await alice.request("tools/call", {
+					name: "peer_send",
+					arguments: { to: "bob", text: "link", attachments: [{ path: linkPath }] },
+				});
+				expect((linkRes.result as { isError?: boolean }).isError).toBe(true);
+				expect((linkRes.result as { content: { text: string }[] }).content[0]!.text).toContain("sensitive_attachment_blocked");
+
+				// Send DM with 3 attachments: regular patch file, large 20 KB inline text, and binary PNG
+				const bigText = "L".repeat(20_000);
+				const okSend = await alice.request("tools/call", {
+					name: "peer_send",
+					arguments: {
+						to: "bob",
+						text: "review attachments",
+						attachments: [
+							{ path: patchPath },
+							{ text: bigText, name: "big.log" },
+							{ path: pngPath },
+						],
+					},
+				});
+				expect((okSend.result as { isError?: boolean }).isError).toBeUndefined();
+
+				// Bob reads message summary (compact metadata, no base64)
+				const bobMsg = await bob.request("tools/call", {
+					name: "peer_receive",
+					arguments: { id: 1 },
+				});
+				const bobMsgText = (bobMsg.result as { content: { text: string }[] }).content[0]!.text;
+				expect(bobMsgText).toContain("[attachments: #0 change.patch");
+				expect(bobMsgText).toContain("#1 big.log");
+				expect(bobMsgText).toContain("#2 snap.png");
+
+				// Bob previews patch (#0), truncated 16 KB text (#1), and binary PNG hint (#2)
+				const p0 = await bob.request("tools/call", { name: "peer_receive", arguments: { id: 1, attachment_index: 0 } });
+				expect((p0.result as { content: { text: string }[] }).content[0]!.text).toContain("+fixed auth");
+
+				const p1 = await bob.request("tools/call", { name: "peer_receive", arguments: { id: 1, attachment_index: 1 } });
+				expect((p1.result as { content: { text: string }[] }).content[0]!.text).toContain("truncated at 16384 bytes");
+
+				const p2 = await bob.request("tools/call", { name: "peer_receive", arguments: { id: 1, attachment_index: 2 } });
+				expect((p2.result as { content: { text: string }[] }).content[0]!.text).toContain("peer-bus attach 1 2 --out snap.png");
+
+				// Bystander Charlie cannot read Alice<->Bob DM attachment
+				const cDeny = await charlie.request("tools/call", { name: "peer_receive", arguments: { id: 1, attachment_index: 0 } });
+				expect((cDeny.result as { isError?: boolean }).isError).toBe(true);
 			} finally {
 				await alice.close();
 				await bob.close();

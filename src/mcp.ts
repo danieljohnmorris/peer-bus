@@ -22,6 +22,7 @@ import {
 	resolveLocalAgySessionById,
 	updateAgySessionLabel,
 } from "./agy.ts";
+import { formatAttachmentPreview, prepareAttachments, type AttachmentInput } from "./attachments.ts";
 import { formatMessage, formatRoster, formatScheduled, formatTaskDetail, formatTasks } from "./format.ts";
 import { lineSplitter } from "./protocol.ts";
 import {
@@ -47,7 +48,7 @@ const DEFAULT_PROTOCOL_VERSION = "2024-11-05";
 const SERVER_INFO = { name: "peer-bus", version: "1.3.0" };
 const SERVER_INSTRUCTIONS =
 	"You are connected to peer-bus, a shared message bus, live roster, and claimable task queue for coding agent sessions (Claude Code, Codex, Cursor, OpenCode, Antigravity/agy, VS Code, Claude Desktop, omp, Hermes, T3 Code). " +
-	"Use peer_sessions to see who is online, peer_label to advertise your task and/or subscribe to channels, peer_send/peer_ask (supporting '#channel', labels, reply_to threads, and deliver_in_seconds) to coordinate, peer_receive (supporting channel/thread_id/labels/search filters) to read traffic, peer_tasks to create/claim/renew/complete/fail shared tasks with leases and dependencies, peer_schedule to create/list/cancel deferred messages, and peer_react for lightweight non-waking acknowledgments (ack, eyes, done, emoji) that do not wake idle peers. " +
+	"Use peer_sessions to see who is online, peer_label to advertise your task and/or subscribe to channels, peer_send/peer_ask (supporting '#channel', labels, reply_to threads, deliver_in_seconds, and bounded attachments) to coordinate, peer_receive (supporting channel/thread_id/labels/search/attachment_index) to read traffic, peer_tasks to create/claim/renew/complete/fail shared tasks with leases and dependencies, peer_schedule to create/list/cancel deferred messages, and peer_react for lightweight non-waking acknowledgments (ack, eyes, done, emoji) that do not wake idle peers. " +
 	"Never send secrets or credentials over the bus.";
 
 const TOOLS = [
@@ -93,6 +94,21 @@ const TOOLS = [
 					type: "string",
 					description: "Optional ISO-8601 future timestamp to schedule delivery instead of sending immediately",
 				},
+				attachments: {
+					type: "array",
+					maxItems: 4,
+					description:
+						"Optional bounded attachments (max 4, <= 256 KB each). Each entry specifies exactly one of 'path' (regular non-symlink file; sensitive secrets blocked) or inline UTF-8 'text'.",
+					items: {
+						type: "object",
+						properties: {
+							path: { type: "string", description: "Local regular file path (no symlinks, no .env/keys)" },
+							text: { type: "string", description: "Inline UTF-8 text payload (<= 256 KB)" },
+							name: { type: "string", description: "Optional filename" },
+							mime: { type: "string", description: "Optional MIME type" },
+						},
+					},
+				},
 			},
 		},
 	},
@@ -119,6 +135,11 @@ const TOOLS = [
 			type: "object",
 			properties: {
 				id: { type: "number", description: "Fetch a specific message by id" },
+				attachment_index: {
+					type: "number",
+					description:
+						"Optional 0-based attachment index on message `id` to preview (UTF-8 text up to 16 KB, or metadata + CLI extract hint for binaries)",
+				},
 				thread_id: { type: "number", description: "Fetch the full ordered thread containing this message id" },
 				unread_only: {
 					type: "boolean",
@@ -396,6 +417,13 @@ export function runMcpServer(argv: string[]): Promise<number> {
 							: undefined;
 					const deliverInSeconds = typeof args.deliver_in_seconds === "number" ? args.deliver_in_seconds : undefined;
 					const deliverAt = typeof args.deliver_at === "string" ? args.deliver_at : undefined;
+					const preparedAttachments =
+						args.attachments !== undefined
+							? prepareAttachments(args.attachments as AttachmentInput[], {
+									allowSymlinks: false,
+									allowSensitive: false,
+								})
+							: undefined;
 					if (replyTo !== null) {
 						const original = await store.getMessage(replyTo);
 						let allowed = Boolean(original && canAccessMessage(original));
@@ -434,6 +462,10 @@ export function runMcpServer(argv: string[]): Promise<number> {
 							labels,
 							deliverInSeconds,
 							deliverAt,
+							meta:
+								preparedAttachments && preparedAttachments.length > 0
+									? { attachments: preparedAttachments }
+									: undefined,
 						});
 						return {
 							content: [
@@ -441,7 +473,12 @@ export function runMcpServer(argv: string[]): Promise<number> {
 							],
 						};
 					}
-					const res = await store.send(sender, to, kind, text, { replyTo, channel, labels });
+					const res = await store.send(sender, to, kind, text, {
+						replyTo,
+						channel,
+						labels,
+						attachments: preparedAttachments,
+					});
 					const destLabel =
 						res.recipients.map((r) => r.name).join(", ") ||
 						(channel ? `#${channel.replace(/^#/, "")}` : "(broadcast)");
@@ -476,11 +513,28 @@ export function runMcpServer(argv: string[]): Promise<number> {
 						return null;
 					};
 
+					if (args.attachment_index !== undefined && typeof args.id !== "number") {
+						throw new BusError("validation_error", "attachment_index requires message id");
+					}
+
 					if (typeof args.id === "number") {
 						const row = await store.getMessage(args.id);
 						const viewerId = row ? canSeeRow(row) : null;
 						if (!row || !viewerId) {
 							return { content: [{ type: "text", text: `no message #${args.id}` }], isError: true };
+						}
+						if (args.attachment_index !== undefined) {
+							const idx = Number(args.attachment_index);
+							if (!Number.isInteger(idx) || idx < 0) {
+								throw new BusError("validation_error", "attachment_index must be a non-negative integer");
+							}
+							const loaded = await store.getAttachmentData(row.id, idx);
+							if (!loaded) {
+								return { content: [{ type: "text", text: `no attachment #${idx} on message #${row.id}` }], isError: true };
+							}
+							return {
+								content: [{ type: "text", text: formatAttachmentPreview(loaded.meta, loaded.data, row.id, idx) }],
+							};
 						}
 						const rxMap = await store.listReactions([row.id]);
 						return { content: [{ type: "text", text: formatMessage(row, viewerId, { reactions: rxMap[row.id] }) }] };

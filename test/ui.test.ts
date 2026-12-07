@@ -1,12 +1,13 @@
 import { afterEach, describe, expect, test } from "vitest";
 import { spawn, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
+import { prepareAttachments } from "../src/attachments.ts";
 import { BusError, MarkdownBusStore, PostgresBusStore, SqliteBusStore, localHost, type DbClient } from "../src/store/index.ts";
 import { createUiHandler, startUiServer, type UiRequestHandler } from "../src/ui.ts";
 
@@ -708,6 +709,80 @@ describe("Local Web Inspector (peer-bus ui, FR-18..FR-21)", () => {
 		const pgRows = await pg.listMessages(25, { channel: "auth", labels: { sev: "p0" }, search: "timeout" });
 		expect(queries[0]!.sql).toContain("from bus.messages");
 		expect(pgRows.map((r) => r.id)).toEqual([1]);
+	});
+
+	test("GET /api/attachment/:msgId/:idx serves raster PNG inline, forces download on SVG/HTML, and rejects invalid blob_ref", async () => {
+		const dir = makeTempDir("peer-bus-ui-att-");
+		const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+		const pngFile = join(dir, "pic.png");
+		writeFileSync(pngFile, pngBytes);
+
+		const atts = prepareAttachments([
+			{ path: pngFile },
+			{ text: "<svg onload=alert(1)></svg>", name: "xss.svg", mime: "image/svg+xml" },
+			{ text: "<html><script>alert(1)</script></html>", name: "page.html", mime: "text/html" },
+		]);
+
+		const store = new SqliteBusStore(join(dir, "bus.sqlite"));
+		try {
+			await store.migrate();
+			const omp = { id: "omp-att", name: "app@h#1", host: localHost(), agent: "omp", pid: process.pid };
+			const msg = await store.send(omp, "#dev", "note", "with files", { attachments: atts });
+
+			const handler = createUiHandler(store, { host: "127.0.0.1" });
+			try {
+				// PNG -> inline + nosniff
+				const pngRes = await invokeUi(handler, `/api/attachment/${msg.id}/0`);
+				expect(pngRes.status).toBe(200);
+				expect(pngRes.headers["content-type"]).toBe("image/png");
+				expect(pngRes.headers["content-disposition"]).toContain("inline");
+				expect(pngRes.headers["x-content-type-options"]).toBe("nosniff");
+				expect(pngRes.bodyBuffer.equals(pngBytes)).toBe(true);
+
+				// SVG -> FORCED attachment download + nosniff (never inline!)
+				const svgRes = await invokeUi(handler, `/api/attachment/${msg.id}/1`);
+				expect(svgRes.status).toBe(200);
+				expect(svgRes.headers["content-disposition"]).toBe('attachment; filename="xss.svg"');
+				expect(svgRes.headers["x-content-type-options"]).toBe("nosniff");
+
+				// HTML -> FORCED attachment download + nosniff (never inline!)
+				const htmlRes = await invokeUi(handler, `/api/attachment/${msg.id}/2`);
+				expect(htmlRes.status).toBe(200);
+				expect(htmlRes.headers["content-disposition"]).toBe('attachment; filename="page.html"');
+				expect(htmlRes.headers["x-content-type-options"]).toBe("nosniff");
+
+				// Invalid index / missing -> 400 / 404
+				expect((await invokeUi(handler, `/api/attachment/${msg.id}/9`)).status).toBe(404);
+				expect((await invokeUi(handler, `/api/attachment/bad/0`)).status).toBe(400);
+			} finally {
+				handler.close();
+			}
+		} finally {
+			await store.close();
+		}
+
+		// Markdown tampered non-hex blob_ref (path traversal attempt) MUST be rejected with 400
+		const md = new MarkdownBusStore(join(dir, "tamper.md"));
+		try {
+			await md.migrate();
+			const omp = { id: "omp-t", name: "app@h#t", host: localHost(), agent: "omp", pid: process.pid };
+			const msg = await md.send(omp, "#dev", "note", "tamper test", { attachments: [atts[0]!] });
+			const raw = readFileSync(md.messagesFile, "utf8");
+			writeFileSync(
+				md.messagesFile,
+				raw.replace(/"blob_ref":"[0-9a-f]{64}"/, '"blob_ref":"../../etc/passwd"'),
+				"utf8",
+			);
+			const mdHandler = createUiHandler(md, { host: "127.0.0.1" });
+			try {
+				const badRes = await invokeUi(mdHandler, `/api/attachment/${msg.id}/0`);
+				expect(badRes.status).toBe(400);
+			} finally {
+				mdHandler.close();
+			}
+		} finally {
+			await md.close();
+		}
 	});
 
 	test.skipIf(!existsSync(DIST_BUS_BIN))("built dist/bus.js ui enforces loopback guard, runs standalone under Node, and shuts down on SIGTERM", async () => {

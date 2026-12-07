@@ -4,6 +4,7 @@
  * wire handler, push filter, and tick invariant can be unit-tested in-process.
  */
 import type { Socket } from "node:net";
+import { formatAttachmentPreview } from "./attachments.ts";
 import { formatMessage, formatRoster, formatScheduled, formatTaskDetail, formatTasks } from "./format.ts";
 import {
 	REQUEST_CHARS,
@@ -180,6 +181,7 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 				labels: message.labels,
 				deliverInSeconds: message.deliverInSeconds,
 				deliverAt: message.deliverAt,
+				meta: message.attachments && message.attachments.length > 0 ? { attachments: message.attachments } : undefined,
 			});
 			return {
 				t: "reply",
@@ -193,6 +195,7 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 			replyTo: message.replyTo,
 			channel: message.channel,
 			labels: message.labels,
+			attachments: message.attachments,
 		});
 		const row = await bus.getMessage(result.id);
 		for (const recipient of result.recipients) {
@@ -258,6 +261,24 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 			const row = await bus.getMessage(message.msgId);
 			if (!row || !canAccess(row)) {
 				return { t: "reply", n: message.n, ok: false, error: `no peer-bus message #${message.msgId}` };
+			}
+			if (message.attachmentIndex !== undefined) {
+				const loaded = await bus.getAttachmentData(row.id, message.attachmentIndex);
+				if (!loaded) {
+					return {
+						t: "reply",
+						n: message.n,
+						ok: false,
+						error: `no attachment #${message.attachmentIndex} on message #${row.id}`,
+					};
+				}
+				return {
+					t: "reply",
+					n: message.n,
+					ok: true,
+					text: formatAttachmentPreview(loaded.meta, loaded.data, row.id, message.attachmentIndex),
+					message: wireMessage(row),
+				};
 			}
 			const rxMap = await bus.listReactions([row.id]);
 			return {

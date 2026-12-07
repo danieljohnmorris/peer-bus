@@ -9,9 +9,24 @@
  * Uses a lockfile around read-modify-write mutations and atomic rename writes
  * so multiple local agents/CLI processes can safely share the same files.
  */
-import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	readFileSync,
+	readdirSync,
+	renameSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { basename, dirname, join } from "node:path";
+import {
+	SHA256_HEX_RE,
+	extractAttachmentsFromMeta,
+	validateAttachmentMetaList,
+} from "../attachments.ts";
 import {
 	BusError,
 	KINDS,
@@ -36,6 +51,8 @@ import {
 	validateNeedsInput,
 	validateTaskResult,
 	validateTaskTitle,
+	type AttachmentData,
+	type AttachmentMeta,
 	type BusStats,
 	type BusStore,
 	type ChannelSummary,
@@ -525,6 +542,7 @@ export class MarkdownBusStore implements BusStore {
 	readonly tasksFile: string;
 	readonly scheduledFile: string;
 	readonly reactionsFile: string;
+	readonly attachmentsDir: string;
 
 	constructor(targetPath: string) {
 		if (targetPath.toLowerCase().endsWith(".md")) {
@@ -536,6 +554,7 @@ export class MarkdownBusStore implements BusStore {
 			this.tasksFile = join(dir, `${stem}.tasks.md`);
 			this.scheduledFile = join(dir, `${stem}.scheduled.md`);
 			this.reactionsFile = join(dir, `${stem}.reactions.md`);
+			this.attachmentsDir = join(dir, `${stem}.attachments`);
 		} else {
 			this.messagesFile = join(targetPath, "messages.md");
 			this.sessionsFile = join(targetPath, "sessions.md");
@@ -543,6 +562,7 @@ export class MarkdownBusStore implements BusStore {
 			this.tasksFile = join(targetPath, "tasks.md");
 			this.scheduledFile = join(targetPath, "scheduled.md");
 			this.reactionsFile = join(targetPath, "reactions.md");
+			this.attachmentsDir = join(targetPath, "attachments");
 		}
 	}
 
@@ -635,6 +655,54 @@ export class MarkdownBusStore implements BusStore {
 
 	private writeReactions(reactions: ReactionRow[]): void {
 		atomicWrite(this.reactionsFile, serializeReactions(reactions));
+	}
+
+	private persistAttachmentBlobs(attachments: AttachmentMeta[]): AttachmentMeta[] {
+		if (attachments.length === 0) return [];
+		mkdirSync(this.attachmentsDir, { recursive: true, mode: 0o700 });
+		try {
+			chmodSync(this.attachmentsDir, 0o700);
+		} catch {
+			// best effort
+		}
+		const stored: AttachmentMeta[] = [];
+		for (const att of attachments) {
+			if (typeof att.data_base64 === "string") {
+				const buf = Buffer.from(att.data_base64, "base64");
+				const sha256 = createHash("sha256").update(buf).digest("hex");
+				const blobPath = join(this.attachmentsDir, sha256);
+				if (!existsSync(blobPath)) {
+					const tmp = `${blobPath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+					writeFileSync(tmp, buf, { mode: 0o600 });
+					try {
+						chmodSync(tmp, 0o600);
+					} catch {
+						// best effort
+					}
+					renameSync(tmp, blobPath);
+				}
+				stored.push({
+					name: att.name,
+					mime: att.mime,
+					size: buf.length,
+					sha256,
+					inline: true,
+					blob_ref: sha256,
+				});
+			} else if (typeof att.blob_ref === "string" && SHA256_HEX_RE.test(att.blob_ref)) {
+				stored.push({
+					name: att.name,
+					mime: att.mime,
+					size: att.size,
+					sha256: att.sha256,
+					inline: true,
+					blob_ref: att.blob_ref,
+				});
+			} else {
+				throw new BusError("validation_error", `attachment '${att.name}' missing valid payload`);
+			}
+		}
+		return stored;
 	}
 
 	async heartbeat(me: Identity, options: HeartbeatOptions = {}): Promise<void> {
@@ -847,6 +915,17 @@ export class MarkdownBusStore implements BusStore {
 			}
 		}
 
+		const meta: Record<string, unknown> = { ...(options.meta ?? {}) };
+		const rawAtts = options.attachments && options.attachments.length > 0 ? options.attachments : meta.attachments;
+		if (rawAtts !== undefined) {
+			const validated = validateAttachmentMetaList(rawAtts);
+			if (validated.length > 0) {
+				meta.attachments = this.persistAttachmentBlobs(validated);
+			} else {
+				delete meta.attachments;
+			}
+		}
+
 		return await withFileLock(this.messagesFile, () => {
 			const messages = this.readMessages();
 			const nextId = messages.reduce((max, m) => Math.max(max, m.id), 0) + 1;
@@ -862,7 +941,7 @@ export class MarkdownBusStore implements BusStore {
 				channel,
 				thread_id: threadId,
 				labels,
-				meta: options.meta ?? {},
+				meta,
 			};
 			messages.push(row);
 			this.writeMessages(messages);
@@ -936,6 +1015,37 @@ export class MarkdownBusStore implements BusStore {
 
 	async getMessage(id: number): Promise<MessageRow | null> {
 		return this.readMessages().find((m) => m.id === id) ?? null;
+	}
+
+	async getAttachmentData(messageId: number, index: number): Promise<AttachmentData | null> {
+		if (!Number.isInteger(messageId) || messageId <= 0 || !Number.isInteger(index) || index < 0) return null;
+		const msg = await this.getMessage(messageId);
+		if (!msg) return null;
+		const list = extractAttachmentsFromMeta(msg.meta);
+		const att = list[index];
+		if (!att) return null;
+		if (typeof att.blob_ref === "string") {
+			if (!SHA256_HEX_RE.test(att.blob_ref)) {
+				throw new BusError("validation_error", `invalid attachment blob_ref '${att.blob_ref}'`);
+			}
+			const blobPath = join(this.attachmentsDir, att.blob_ref);
+			if (!existsSync(blobPath)) return null;
+			const data = readFileSync(blobPath);
+			const actualHash = createHash("sha256").update(data).digest("hex");
+			if (actualHash !== att.sha256 || actualHash !== att.blob_ref) {
+				throw new BusError("validation_error", `attachment #${index} on message #${messageId} failed sha256 verification`);
+			}
+			return { meta: att, data };
+		}
+		if (typeof att.data_base64 === "string") {
+			const data = Buffer.from(att.data_base64, "base64");
+			const actualHash = createHash("sha256").update(data).digest("hex");
+			if (actualHash !== att.sha256) {
+				throw new BusError("validation_error", `attachment #${index} on message #${messageId} failed sha256 verification`);
+			}
+			return { meta: att, data };
+		}
+		throw new BusError("validation_error", `attachment #${index} on message #${messageId} has no valid payload`);
 	}
 
 	async getThread(messageId: number): Promise<MessageRow[]> {
@@ -1341,6 +1451,13 @@ export class MarkdownBusStore implements BusStore {
 			}
 		}
 
+		const schedMeta: Record<string, unknown> = { ...(options.meta ?? {}) };
+		if (schedMeta.attachments !== undefined) {
+			const validated = validateAttachmentMetaList(schedMeta.attachments);
+			if (validated.length > 0) schedMeta.attachments = this.persistAttachmentBlobs(validated);
+			else delete schedMeta.attachments;
+		}
+
 		return await withFileLock(this.scheduledFile, () => {
 			const items = this.readScheduled();
 			const nextId = items.reduce((max, s) => Math.max(max, s.id), 0) + 1;
@@ -1356,7 +1473,7 @@ export class MarkdownBusStore implements BusStore {
 				reply_to: replyTo,
 				channel,
 				labels,
-				meta: options.meta ?? {},
+				meta: schedMeta,
 				status: "pending",
 				delivered_message_id: null,
 				error: null,
@@ -1497,12 +1614,23 @@ export class MarkdownBusStore implements BusStore {
 
 	async pruneAll(days = 14): Promise<PruneReport> {
 		const cutoffMs = Date.now() - days * 86400 * 1000;
-		const { removedMessages, keptMessageIds } = await withFileLock(this.messagesFile, () => {
+		const { removedMessages, keptMessageIds, referencedBlobs } = await withFileLock(this.messagesFile, () => {
 			const messages = this.readMessages();
 			const kept = messages.filter((m) => Date.parse(m.ts) >= cutoffMs);
 			const removed = messages.length - kept.length;
 			if (removed > 0) this.writeMessages(kept);
-			return { removedMessages: removed, keptMessageIds: new Set(kept.map((m) => m.id)) };
+			const refs = new Set<string>();
+			for (const m of kept) {
+				for (const att of extractAttachmentsFromMeta(m.meta)) {
+					if (att.blob_ref) refs.add(att.blob_ref);
+					if (att.sha256) refs.add(att.sha256);
+				}
+			}
+			return {
+				removedMessages: removed,
+				keptMessageIds: new Set(kept.map((m) => m.id)),
+				referencedBlobs: refs,
+			};
 		});
 		const removedReactions = await withFileLock(this.reactionsFile, () => {
 			const reactions = this.readReactions();
@@ -1540,14 +1668,34 @@ export class MarkdownBusStore implements BusStore {
 			);
 			const removed = items.length - kept.length;
 			if (removed > 0) this.writeScheduled(kept);
+			for (const s of kept) {
+				for (const att of extractAttachmentsFromMeta(s.meta)) {
+					if (att.blob_ref) referencedBlobs.add(att.blob_ref);
+					if (att.sha256) referencedBlobs.add(att.sha256);
+				}
+			}
 			return removed;
 		});
+		let removedBlobs = 0;
+		if (existsSync(this.attachmentsDir)) {
+			for (const entry of readdirSync(this.attachmentsDir)) {
+				if (!SHA256_HEX_RE.test(entry)) continue;
+				if (!referencedBlobs.has(entry)) {
+					try {
+						rmSync(join(this.attachmentsDir, entry), { force: true });
+						removedBlobs++;
+					} catch {
+						// best effort
+					}
+				}
+			}
+		}
 		return {
 			messages: removedMessages,
 			tasks: removedTasks,
 			scheduled: removedScheduled,
 			reactions: removedReactions,
-			blobs: 0,
+			blobs: removedBlobs,
 		};
 	}
 

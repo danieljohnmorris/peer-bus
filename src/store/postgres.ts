@@ -2,10 +2,12 @@
  * Postgres / Neon storage backend for peer-bus, using Bun's built-in `Bun.SQL`.
  * Schema: `schema.sql`.
  */
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { extractAttachmentsFromMeta, validateAttachmentMetaList } from "../attachments.ts";
 import { DB_QUERY_MS } from "../protocol.ts";
 import {
 	BusError,
@@ -31,6 +33,7 @@ import {
 	validateNeedsInput,
 	validateTaskResult,
 	validateTaskTitle,
+	type AttachmentData,
 	type BusStats,
 	type BusStore,
 	type ChannelSummary,
@@ -509,6 +512,13 @@ export class PostgresBusStore implements BusStore {
 			}
 		}
 
+		const meta: Record<string, unknown> = { ...(options.meta ?? {}) };
+		if (options.attachments && options.attachments.length > 0) {
+			meta.attachments = validateAttachmentMetaList(options.attachments);
+		} else if (meta.attachments !== undefined) {
+			meta.attachments = validateAttachmentMetaList(meta.attachments);
+		}
+
 		const rows = await this.query<{ id: string }>(
 			`insert into bus.messages (from_id, from_name, to_id, kind, text, reply_to, channel, thread_id, labels, meta)
 			 values ($1, $2, $3, $4, $5, $6, $7, $8, $9::text::jsonb, $10::text::jsonb)
@@ -523,7 +533,7 @@ export class PostgresBusStore implements BusStore {
 				channel,
 				threadId,
 				JSON.stringify(labels),
-				JSON.stringify(options.meta ?? {}),
+				JSON.stringify(meta),
 			],
 		);
 		return { id: Number(rows[0]?.id ?? 0), broadcast: target === null, recipients };
@@ -628,6 +638,24 @@ export class PostgresBusStore implements BusStore {
 			[id],
 		);
 		return rows[0] ? numeric(rows[0]) : null;
+	}
+
+	async getAttachmentData(messageId: number, index: number): Promise<AttachmentData | null> {
+		if (!Number.isInteger(messageId) || messageId <= 0 || !Number.isInteger(index) || index < 0) return null;
+		const msg = await this.getMessage(messageId);
+		if (!msg) return null;
+		const list = extractAttachmentsFromMeta(msg.meta);
+		const att = list[index];
+		if (!att) return null;
+		if (typeof att.data_base64 !== "string") {
+			throw new BusError("validation_error", `attachment #${index} on message #${messageId} has no inline payload`);
+		}
+		const data = Buffer.from(att.data_base64, "base64");
+		const actualHash = createHash("sha256").update(data).digest("hex");
+		if (actualHash !== att.sha256) {
+			throw new BusError("validation_error", `attachment #${index} on message #${messageId} failed sha256 verification`);
+		}
+		return { meta: att, data };
 	}
 
 	async getThread(messageId: number): Promise<MessageRow[]> {

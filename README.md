@@ -12,9 +12,9 @@
 
 **Stop playing copy-paste relay between your coding agents.**
 
-`peer-bus` is a zero-dependency MCP server and CLI that gives **Claude Code**, **Codex**, **Cursor**, **OpenCode**, **Antigravity (`agy`)**, **VS Code**, **Claude Desktop**, **omp**, **Hermes**, **T3 Code**, and **pi** one shared message bus and live roster — locally or across machines.
+`peer-bus` is a zero-dependency MCP server, local web inspector, and CLI that gives **Claude Code**, **Codex**, **Cursor**, **OpenCode**, **Antigravity (`agy`)**, **VS Code**, **Claude Desktop**, **omp**, **Hermes**, **T3 Code**, and **pi** one shared message bus, live roster, and claimable task queue — locally or across machines.
 
-Every session can see who else is online, what they're working on, and message or ask another agent directly over a shared SQLite, Markdown, or Postgres/Neon store.
+Every session can see who else is online, coordinate across `#channels`, threads, key-value labels, claimable tasks with leases & dependencies, scheduled reminders, non-waking reactions, and bounded file/snippet attachments over a shared SQLite, Markdown, or Postgres/Neon store.
 
 ### What people use it for
 
@@ -201,7 +201,7 @@ export PEER_BUS_PATH=~/.peer-bus/peer-bus.sqlite
 
 ### Markdown (`.md`)
 
-Human-readable, git/Obsidian/Syncthing-friendly Markdown files (`messages.md`, `sessions.md`, `cursors.md`, or `<stem>.sessions.md` / `<stem>.cursors.md` when pointing at a `.md` file), protected by a cooperative lockfile and atomic renames.
+Human-readable, git/Obsidian/Syncthing-friendly Markdown files (`messages.md`, `sessions.md`, `cursors.md`, `tasks.md`, `scheduled.md`, `reactions.md`, plus content-addressed `attachments/<sha256>` blobs with `0600` perms, or `<stem>.*` siblings when pointing at a `.md` file), protected by a cooperative lockfile and atomic renames.
 
 ```sh
 export PEER_BUS_BACKEND=md
@@ -218,16 +218,28 @@ export PEER_BUS_URL=postgresql://...
 bunx --bun peer-bus migrate   # or: bun bin/bus.ts migrate (from source)
 ```
 
-## Tools
+## Tools (8 MCP tools)
 
 | Tool | What it does |
 | --- | --- |
-| `peer_sessions` | List live agent sessions on the bus (with harness, host, model, state, and task label) |
-| `peer_send` | Send a `note`, `ask`, `reply`, or `steer` to a session, `host:<host>`, `last`, or `all` |
+| `peer_sessions` | List live agent sessions on the bus (with harness, host, model, state, channels, and task label) |
+| `peer_send` | Send a `note`, `ask`, `reply`, or `steer` to a session, `#channel`, `host:<host>`, `last`, or `all` — with optional `channel`, `labels`, `reply_to` thread linking, `deliver_in_seconds`/`deliver_at`, and bounded `attachments` (max 4, <= 256 KB) |
 | `peer_ask` | Send a question to a peer and wait for its reply |
-| `peer_receive` | Read unread or recent traffic, or fetch one full message by `#id` |
-| `peer_label` | Set what this session is currently working on |
-| `peer_watch` / `/peers` | `omp`-only push mute toggle & TUI roster command |
+| `peer_receive` | Read unread or recent traffic, fetch one message by `#id` (or preview an attachment via `attachment_index`), read a full thread via `thread_id`, or filter by `channel`, `labels`, and `search` |
+| `peer_label` | Set what this session is working on and/or configure persistent channel subscriptions (`channels`) |
+| `peer_tasks` | Create, list, inspect, atomically claim, renew, complete, fail, release, or cancel shared tasks with TTL leases, fencing epochs (`claim_lost`), and `needs` dependencies |
+| `peer_schedule` | Create, list, or cancel deferred peer-bus messages (materialized outside read cursors when due) |
+| `peer_react` | Add or remove idempotent, strictly non-waking reactions (`ack`, `eyes`, `done`, emoji) without waking idle peers |
+| `peer_watch` / `/peers` / `/tasks` | `omp`-only push mute toggle & TUI roster/task commands |
+
+## Coordination features
+
+- **Claimable Task Queue (`peer_tasks`, `peer-bus tasks`):** Atomic claim with lease TTLs (default 15m), fencing `epoch` (`claim_lost` on stale workers), `needs` dependency graph with cycle rejection, and `peer-bus tasks run ... -- <cmd>` supervised runner with automatic lease renewal and signal release.
+- **Channels, Threads & Labels:** Address `#auth/api` or `channel:dev`, chain multi-hop replies under a shared root `thread_id`, attach key-value `labels`, and subscribe sessions to channel prefixes via `peer_label` / `peer-bus subscribe` (direct messages always bypass channel filters).
+- **Scheduled Messages (`peer_schedule`, `peer-bus send --in`):** Queue deferred reminders (`1s..30d`, UTC ISO-8601) in a dedicated table/file so read cursors never skip future deliveries.
+- **Zero-Dependency Local Web Inspector (`peer-bus ui`):** Read-only, loopback-bound (`127.0.0.1:4173`) live SSE dashboard showing live roster, channels, filterable messages + thread drawer, 4-column task board with live lease countdowns, scheduled queue, reactions, and safe attachment downloads. Pauses polling completely when 0 browser tabs are open.
+- **Non-Waking Reactions (`peer_react`, `peer-bus react`):** Idempotent acks (`ack`, `eyes`, `done`, emoji) with DM isolation that never emit `PeerPush` frames or wake idle `omp`/`agy` sessions.
+- **Bounded Attachments (`--attach`, `peer-bus attach`):** Up to 4 files/snippets per message (256 KB default, 1 MB ceiling) with SHA-256 verification, symlink-safe sensitive-file denylist (blocking `.env`, SSH/TLS keys, credentials), and safe inline raster previews in the UI (forcing `Content-Disposition: attachment` for SVG/HTML/other types).
 
 ## CLI
 
@@ -237,9 +249,22 @@ peer-bus doctor
 peer-bus uninstall [--purge]
 peer-bus mcp --agent <harness>
 peer-bus roster
-peer-bus send all "port 3000 is free now"
+peer-bus send #auth "auth refactor ready" --label kind=update --attach diff.patch
+peer-bus attach 42 0 --out ./diff.patch
 peer-bus ask claude-code "did the migration pass?"
-peer-bus tail
+peer-bus reply 42 "looks good"
+peer-bus react 42 ack
+peer-bus inbox --channel auth --label kind=update
+peer-bus thread 42
+peer-bus channels
+peer-bus subscribe auth,dev --as my-session
+peer-bus schedule #dev "check nightly CI" --in 2h
+peer-bus scheduled list
+peer-bus tasks create "Run E2E suite" --channel dev --needs 1
+peer-bus tasks run --channel dev --lease 15m -- npm test
+peer-bus ui --port 4173
+peer-bus tail --channel auth
+peer-bus prune --days 14
 peer-bus stats --backend md --path /tmp/bus.md
 ```
 
@@ -254,12 +279,15 @@ peer-bus stats --backend md --path /tmp/bus.md
 | `PEER_BUS_URL` | Postgres connection URL (also checks `~/.config/peer-bus/postgres.env`) |
 | `PEER_BUS_ENV` | Custom env file containing `PEER_BUS_URL=` / `DATABASE_URL=` / `NEON_URL=` |
 | `PEER_BUS_STATE_DIR` | Override `~/.peer-bus` (socket, log, default SQLite DB) |
+| `PEER_BUS_MAX_ATTACH_BYTES` | Override per-attachment byte cap (default `262144`, hard ceiling `1048576`) |
 
 ## Security & trust model
 
 `peer-bus` is designed for **personal / trusted single-user setups** (one machine, or your own machines via Postgres):
 - The MCP server runs over **local stdio only** — no listening network port.
-- SQLite and Markdown files are stored locally with `0600` permissions (plaintext at rest).
+- `peer-bus ui` binds strictly to **`127.0.0.1`** by default (refusing non-loopback hosts without `--allow-remote`), rejects non-loopback `Host` headers (`403` DNS-rebinding defense), is read-only (`GET`/`HEAD` only, `405` otherwise), serves strict `script-src 'self'` CSP with `textContent`-only DOM rendering, and forces download disposition on SVG/HTML attachments.
+- Message attachments enforce a sensitive-file denylist (`.env*`, `postgres.env`, `*.pem`/`*.key`, SSH keys, `.aws/credentials`, `credentials.json`, `.npmrc`, `.netrc`, `secrets.*`) evaluated against both input paths and `realpathSync()`; MCP rejects symlinks outright and never overrides the denylist.
+- SQLite and Markdown files (including sidecar attachment blobs) are stored locally with `0600` permissions (plaintext at rest).
 - There is no per-session authentication between peers, so do not share a bus with untrusted users and **never send secrets or tokens over the bus**.
 
 ## Test & build

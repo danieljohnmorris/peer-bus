@@ -12,6 +12,7 @@
 import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { INLINE_IMAGE_MIMES, sanitizeAttachmentName } from "./attachments.ts";
 import {
 	BusError,
 	parseLabelPairs,
@@ -934,6 +935,40 @@ export function createUiHandler(store: BusStore, options: UiServerOptions = {}):
 					"application/json; charset=utf-8",
 					JSON.stringify({ root_id: rootId, messages, reactions }),
 					{ "Cache-Control": "no-store" },
+					headOnly,
+				);
+				return;
+			}
+			const attachMatch = /^\/api\/attachment\/([^/]+)\/([^/]+)$/.exec(pathname);
+			if (attachMatch) {
+				const rawMsgId = attachMatch[1]!;
+				const rawIdx = attachMatch[2]!;
+				if (!/^\d+$/.test(rawMsgId) || !/^\d+$/.test(rawIdx)) {
+					sendResponse(res, 400, "application/json; charset=utf-8", JSON.stringify({ error: "invalid attachment route" }));
+					return;
+				}
+				const msgId = Number(rawMsgId);
+				const idx = Number(rawIdx);
+				const loaded = await store.getAttachmentData(msgId, idx);
+				if (!loaded) {
+					sendResponse(res, 404, "application/json; charset=utf-8", JSON.stringify({ error: "attachment not found" }));
+					return;
+				}
+				const safeName = sanitizeAttachmentName(loaded.meta.name);
+				const mime = loaded.meta.mime.toLowerCase();
+				const isSafeInlineRaster = INLINE_IMAGE_MIMES.has(mime);
+				const disposition = isSafeInlineRaster
+					? `inline; filename="${safeName}"`
+					: `attachment; filename="${safeName}"`;
+				sendResponse(
+					res,
+					200,
+					loaded.meta.mime,
+					loaded.data,
+					{
+						"Content-Disposition": disposition,
+						"Cache-Control": "private, max-age=60",
+					},
 					headOnly,
 				);
 				return;

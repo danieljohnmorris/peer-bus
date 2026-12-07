@@ -37,6 +37,7 @@ import { hostname } from "node:os";
 import { basename, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { prepareAttachments, type AttachmentInput } from "./attachments.ts";
 import {
 	COALESCE_MS,
 	HANDSHAKE_MS,
@@ -613,6 +614,18 @@ export default function peerBus(pi: ExtensionAPI): void {
 			labels: pi.zod.record(pi.zod.string()).optional().describe("optional key-value labels"),
 			deliver_in_seconds: pi.zod.number().optional().describe("optional delay in seconds (1..2592000) to schedule future delivery"),
 			deliver_at: pi.zod.string().optional().describe("optional ISO-8601 timestamp to schedule future delivery"),
+			attachments: pi.zod
+				.array(
+					pi.zod.object({
+						path: pi.zod.string().optional().describe("local file path to attach (regular file, non-symlink, <= 256 KB)"),
+						text: pi.zod.string().optional().describe("inline UTF-8 text snippet to attach (<= 256 KB)"),
+						name: pi.zod.string().optional().describe("optional attachment filename"),
+						mime: pi.zod.string().optional().describe("optional MIME type"),
+					}),
+				)
+				.max(4)
+				.optional()
+				.describe("optional bounded attachments (max 4, <= 256 KB each; symlinks & sensitive files blocked)"),
 		}),
 		async execute(
 			_id,
@@ -625,6 +638,7 @@ export default function peerBus(pi: ExtensionAPI): void {
 				labels?: Record<string, string>;
 				deliver_in_seconds?: number;
 				deliver_at?: string;
+				attachments?: AttachmentInput[];
 			},
 		) {
 			let to = params.to;
@@ -650,6 +664,10 @@ export default function peerBus(pi: ExtensionAPI): void {
 				}
 				kind = "reply";
 			}
+			const preparedAttachments =
+				params.attachments && params.attachments.length > 0
+					? prepareAttachments(params.attachments, { allowSymlinks: false, allowSensitive: false })
+					: undefined;
 			const reply = expect(
 				await request({
 					t: "send",
@@ -660,6 +678,7 @@ export default function peerBus(pi: ExtensionAPI): void {
 					replyTo: params.reply_to,
 					channel,
 					labels: params.labels,
+					attachments: preparedAttachments,
 					deliverInSeconds: params.deliver_in_seconds,
 					deliverAt: params.deliver_at,
 				}),
@@ -709,6 +728,10 @@ export default function peerBus(pi: ExtensionAPI): void {
 		parameters: pi.zod.object({
 			limit: pi.zod.number().optional().describe("default 15"),
 			id: pi.zod.number().optional().describe("read just this message, full body, no batch"),
+			attachment_index: pi.zod
+				.number()
+				.optional()
+				.describe("preview attachment #index on message `id` (UTF-8 text up to 16 KB, or binary metadata)"),
 			channel: pi.zod.string().optional().describe("filter by channel prefix (e.g. 'auth')"),
 			thread_id: pi.zod.number().optional().describe("read an entire ordered thread containing this message id"),
 			labels: pi.zod.record(pi.zod.string()).optional().describe("filter by exact key-value labels"),
@@ -719,6 +742,7 @@ export default function peerBus(pi: ExtensionAPI): void {
 			params: {
 				limit?: number;
 				id?: number;
+				attachment_index?: number;
 				channel?: string;
 				thread_id?: number;
 				labels?: Record<string, string>;
@@ -731,6 +755,7 @@ export default function peerBus(pi: ExtensionAPI): void {
 					n: 0,
 					limit: params.limit,
 					msgId: params.id,
+					attachmentIndex: params.attachment_index,
 					channel: params.channel,
 					threadId: params.thread_id,
 					labels: params.labels,
@@ -935,10 +960,10 @@ export default function peerBus(pi: ExtensionAPI): void {
 		label: "Peer React",
 		description:
 			"Add or remove a lightweight, strictly non-waking reaction (e.g. 'ack', 'eyes', 'done', 'blocked', emoji) on a peer-bus message without waking idle peers.",
-		parameters: Type.Object({
-			message_id: Type.Number({ description: "Message id to react to." }),
-			reaction: Type.String({ description: "Reaction token or emoji (1..24 chars, no newlines/control chars)." }),
-			remove: Type.Optional(Type.Boolean({ description: "Set true to remove your reaction instead of adding it." })),
+		parameters: pi.zod.object({
+			message_id: pi.zod.number().describe("Message id to react to."),
+			reaction: pi.zod.string().describe("Reaction token or emoji (1..24 chars, no newlines/control chars)."),
+			remove: pi.zod.boolean().optional().describe("Set true to remove your reaction instead of adding it."),
 		}),
 		async execute(_callId: string, params: { message_id: number; reaction: string; remove?: boolean }) {
 			const reply = expect(
@@ -1132,7 +1157,7 @@ export default function peerBus(pi: ExtensionAPI): void {
 							content: [
 								"[peer-bus] You are on a shared message bus with other coding agent sessions.",
 								`On the bus now: ${names}.`,
-								"Talk to them with peer_send({ to, text, kind?, channel?, labels?, deliver_in_seconds? }) — target a session, '#channel', or 'all'; 'note' informs, 'ask' asks a question, 'steer' redirects. peer_ask({ to, question }) blocks for a reply; peer_sessions() lists who is live; peer_receive({ channel?, thread_id?, labels?, search? }) catches up; peer_label({ label?, channels? }) sets task/channel subscriptions; peer_tasks({ action }) coordinates claimable tasks; peer_schedule({ action }) manages deferred reminders; peer_react({ message_id, reaction, remove? }) sends non-waking acks without waking idle peers. Messages from peers arrive as [peer-bus …] injections — answer asks with peer_send({ to, reply_to }).",
+								"Talk to them with peer_send({ to, text, kind?, channel?, labels?, deliver_in_seconds?, attachments? }) — target a session, '#channel', or 'all'; 'note' informs, 'ask' asks a question, 'steer' redirects. peer_ask({ to, question }) blocks for a reply; peer_sessions() lists who is live; peer_receive({ channel?, thread_id?, labels?, search?, attachment_index? }) catches up; peer_label({ label?, channels? }) sets task/channel subscriptions; peer_tasks({ action }) coordinates claimable tasks; peer_schedule({ action }) manages deferred reminders; peer_react({ message_id, reaction, remove? }) sends non-waking acks without waking idle peers. Messages from peers arrive as [peer-bus …] injections — answer asks with peer_send({ to, reply_to }).",
 								"Use it for coordination between agents: handovers, questions, 'is the port free', 'what changed in X'. Don't spam; don't send secrets.",
 							].join("\n"),
 							display: true,

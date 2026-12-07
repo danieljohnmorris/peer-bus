@@ -8,7 +8,14 @@
  */
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { ReactionRow, ScheduledMessageRow, ScheduledStatus, TaskFilterStatus, TaskRow } from "./store/types.ts";
+import type {
+	AttachmentMeta,
+	ReactionRow,
+	ScheduledMessageRow,
+	ScheduledStatus,
+	TaskFilterStatus,
+	TaskRow,
+} from "./store/types.ts";
 
 const env = (primary: string, fallback?: string): string | undefined =>
 	process.env[primary]?.trim() || (fallback ? process.env[fallback]?.trim() : undefined);
@@ -78,6 +85,7 @@ export interface SendRequest {
 	replyTo?: number;
 	channel?: string;
 	labels?: Record<string, string>;
+	attachments?: AttachmentMeta[];
 	deliverInSeconds?: number;
 	deliverAt?: string;
 }
@@ -87,6 +95,7 @@ export interface InboxRequest {
 	n: number;
 	limit?: number;
 	msgId?: number;
+	attachmentIndex?: number;
 	channel?: string;
 	threadId?: number;
 	labels?: Record<string, string>;
