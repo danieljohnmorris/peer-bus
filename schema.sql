@@ -87,3 +87,23 @@ create table if not exists bus.tasks (
 
 create index if not exists tasks_status_lease_idx on bus.tasks (status, lease_expires_at);
 create index if not exists tasks_channel_idx on bus.tasks (channel, id);
+
+create table if not exists bus.scheduled_messages (
+  id                   bigserial primary key,
+  created_at           timestamptz not null default now(),
+  deliver_at           timestamptz not null,
+  from_id              text not null,
+  from_name            text not null,
+  to_ref               text not null,
+  kind                 text not null,
+  text                 text not null,
+  reply_to             bigint,
+  channel              text,
+  labels               jsonb not null default '{}'::jsonb,
+  meta                 jsonb not null default '{}'::jsonb,
+  status               text not null default 'pending',
+  delivered_message_id bigint,
+  error                text
+);
+
+create index if not exists scheduled_status_deliver_idx on bus.scheduled_messages (status, deliver_at);

@@ -4,7 +4,7 @@
  * wire handler, push filter, and tick invariant can be unit-tested in-process.
  */
 import type { Socket } from "node:net";
-import { formatMessage, formatRoster, formatTaskDetail, formatTasks } from "./format.ts";
+import { formatMessage, formatRoster, formatScheduled, formatTaskDetail, formatTasks } from "./format.ts";
 import {
 	REQUEST_CHARS,
 	encode,
@@ -15,6 +15,7 @@ import {
 	type FromDaemon,
 	type HelloMessage,
 	type PeerPush,
+	type ScheduleRequest,
 	type SessionIdentity,
 	type TasksRequest,
 	type ToDaemon,
@@ -163,6 +164,30 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 
 	async function handleSend(conn: AttachedSession, message: ToDaemon & { t: "send" }): Promise<DaemonReply> {
 		const me = { id: conn.session.id, name: conn.session.name };
+		if (message.deliverInSeconds !== undefined || message.deliverAt !== undefined) {
+			if (message.replyTo !== undefined) {
+				const orig = await bus.getMessage(message.replyTo);
+				const ok = orig && (orig.from_id === me.id || orig.to_id === me.id || orig.to_id === null);
+				if (!ok) throw new BusError("validation_error", `no peer-bus message #${message.replyTo}`);
+			}
+			const sched = await bus.scheduleMessage(me, {
+				to: message.to,
+				kind: message.kind,
+				text: message.text,
+				replyTo: message.replyTo,
+				channel: message.channel,
+				labels: message.labels,
+				deliverInSeconds: message.deliverInSeconds,
+				deliverAt: message.deliverAt,
+			});
+			return {
+				t: "reply",
+				n: message.n,
+				ok: true,
+				scheduled: sched,
+				text: `scheduled #${sched.id} ${sched.kind} -> ${sched.to_ref} at ${sched.deliver_at}`,
+			};
+		}
 		const result = await bus.send(me, message.to, message.kind, message.text, {
 			replyTo: message.replyTo,
 			channel: message.channel,
@@ -179,6 +204,49 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 			result.recipients.map((recipient) => recipient.name).join(", ") ||
 			(row?.channel ? `#${row.channel}` : "(broadcast)");
 		return { t: "reply", n: message.n, ok: true, messageId: result.id, text: `#${result.id} ${message.kind} -> ${names}` };
+	}
+
+	async function handleSchedule(conn: AttachedSession, message: ScheduleRequest): Promise<DaemonReply> {
+		const me = { id: conn.session.id, name: conn.session.name };
+		switch (message.action) {
+			case "create": {
+				if (message.replyTo !== undefined) {
+					const orig = await bus.getMessage(message.replyTo);
+					const ok = orig && (orig.from_id === me.id || orig.to_id === me.id || orig.to_id === null);
+					if (!ok) throw new BusError("validation_error", `no peer-bus message #${message.replyTo}`);
+				}
+				const sched = await bus.scheduleMessage(me, {
+					to: message.to ?? "",
+					kind: message.kind ?? "note",
+					text: message.text ?? "",
+					replyTo: message.replyTo,
+					channel: message.channel,
+					labels: message.labels,
+					deliverInSeconds: message.deliverInSeconds,
+					deliverAt: message.deliverAt,
+				});
+				return {
+					t: "reply",
+					n: message.n,
+					ok: true,
+					scheduled: sched,
+					text: `scheduled #${sched.id} ${sched.kind} -> ${sched.to_ref} at ${sched.deliver_at}`,
+				};
+			}
+			case "list": {
+				const rows = await bus.listScheduled({
+					status: message.status ?? "pending",
+					visibleToId: me.id,
+					limit: message.limit ?? 50,
+				});
+				return { t: "reply", n: message.n, ok: true, scheduledList: rows, text: formatScheduled(rows) };
+			}
+			case "cancel": {
+				if (message.id === undefined) throw new BusError("validation_error", "cancel requires id");
+				const row = await bus.cancelScheduled(message.id, me);
+				return { t: "reply", n: message.n, ok: true, scheduled: row, text: `cancelled scheduled #${row.id}` };
+			}
+		}
 	}
 
 	async function handleInbox(conn: AttachedSession, message: ToDaemon & { t: "inbox" }): Promise<DaemonReply> {
@@ -389,6 +457,8 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 				return { conn, out: await handleSessions(requireSession(conn), message) };
 			case "tasks":
 				return { conn, out: await handleTasks(requireSession(conn), message) };
+			case "schedule":
+				return { conn, out: await handleSchedule(requireSession(conn), message) };
 		}
 	}
 
@@ -413,9 +483,12 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 	}
 
 	async function pump(): Promise<void> {
+		if (attached.size === 0) return;
+		// Materialize due scheduled messages ONCE per poll tick (avoids N+1 transactions on Neon).
+		await bus.materializeDue();
 		for (const [id, conn] of attached) {
 			if (!conn.delivering) continue;
-			const rows = await bus.poll(READER, id, 25);
+			const rows = await bus.poll(READER, id, 25, { materialize: false });
 			const seen = delivered.get(id);
 			for (const row of rows) {
 				if (seen?.has(row.id)) continue;

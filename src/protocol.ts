@@ -8,7 +8,7 @@
  */
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { TaskFilterStatus, TaskRow } from "./store/types.ts";
+import type { ScheduledMessageRow, ScheduledStatus, TaskFilterStatus, TaskRow } from "./store/types.ts";
 
 const env = (primary: string, fallback?: string): string | undefined =>
 	process.env[primary]?.trim() || (fallback ? process.env[fallback]?.trim() : undefined);
@@ -78,6 +78,8 @@ export interface SendRequest {
 	replyTo?: number;
 	channel?: string;
 	labels?: Record<string, string>;
+	deliverInSeconds?: number;
+	deliverAt?: string;
 }
 
 export interface InboxRequest {
@@ -122,8 +124,31 @@ export interface TasksRequest {
 	result?: string;
 }
 
+export interface ScheduleRequest {
+	t: "schedule";
+	n: number;
+	action: "create" | "list" | "cancel";
+	id?: number;
+	to?: string;
+	kind?: "note" | "ask" | "reply" | "steer";
+	text?: string;
+	replyTo?: number;
+	channel?: string;
+	labels?: Record<string, string>;
+	deliverInSeconds?: number;
+	deliverAt?: string;
+	status?: ScheduledStatus | "all";
+	limit?: number;
+}
+
 /** Everything a session asks for and waits on, as opposed to fire-and-forget. */
-export type RequestMessage = SendRequest | InboxRequest | SessionsRequest | WatchRequest | TasksRequest;
+export type RequestMessage =
+	| SendRequest
+	| InboxRequest
+	| SessionsRequest
+	| WatchRequest
+	| TasksRequest
+	| ScheduleRequest;
 
 export type ToDaemon = HelloMessage | BeatMessage | RequestMessage;
 
@@ -189,6 +214,9 @@ export interface DaemonReply {
 	/** Task rows returned by `tasks` requests. */
 	task?: TaskRow;
 	tasks?: TaskRow[];
+	/** Scheduled rows returned by `schedule` requests. */
+	scheduled?: ScheduledMessageRow;
+	scheduledList?: ScheduledMessageRow[];
 	error?: string;
 	errorCode?: string;
 }

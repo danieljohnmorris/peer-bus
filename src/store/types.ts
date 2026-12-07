@@ -99,6 +99,53 @@ export interface ChannelSummary {
 	last_id: number;
 }
 
+export type ScheduledStatus = "pending" | "delivered" | "cancelled" | "failed";
+export const SCHEDULED_STATUSES: readonly ScheduledStatus[] = ["pending", "delivered", "cancelled", "failed"];
+
+export interface ScheduledMessageRow {
+	id: number;
+	created_at: string;
+	deliver_at: string;
+	from_id: string;
+	from_name: string;
+	to_ref: string;
+	kind: Kind;
+	text: string;
+	reply_to: number | null;
+	channel: string | null;
+	labels: Record<string, string>;
+	meta: Record<string, unknown>;
+	status: ScheduledStatus;
+	delivered_message_id: number | null;
+	error: string | null;
+}
+
+export interface ScheduleMessageOptions {
+	to: string;
+	kind?: Kind;
+	text: string;
+	deliverInSeconds?: number | null;
+	deliverAt?: string | null;
+	replyTo?: number | null;
+	channel?: string | null;
+	labels?: Record<string, string> | null;
+	meta?: Record<string, unknown>;
+	nowMs?: number;
+}
+
+export interface ListScheduledOptions {
+	status?: ScheduledStatus | "all";
+	fromId?: string | null;
+	visibleToId?: string | null;
+	limit?: number;
+}
+
+export interface PollOptions {
+	all?: boolean;
+	materialize?: boolean;
+	nowMs?: number;
+}
+
 export interface SendResult {
 	id: number;
 	broadcast: boolean;
@@ -199,12 +246,20 @@ export interface BusStore {
 		text: string,
 		options?: SendOptions,
 	): Promise<SendResult>;
-	poll(reader: string, sessionId: string, limit?: number, options?: { all?: boolean }): Promise<MessageRow[]>;
+	poll(reader: string, sessionId: string, limit?: number, options?: PollOptions): Promise<MessageRow[]>;
 	initCursor(reader: string, sessionId: string): Promise<void>;
 	recent(sessionId: string, limit?: number, filter?: MessageFilter): Promise<MessageRow[]>;
 	getMessage(id: number): Promise<MessageRow | null>;
 	getThread(messageId: number): Promise<MessageRow[]>;
 	listChannels(): Promise<ChannelSummary[]>;
+	scheduleMessage(me: { id: string; name: string }, options: ScheduleMessageOptions): Promise<ScheduledMessageRow>;
+	listScheduled(options?: ListScheduledOptions): Promise<ScheduledMessageRow[]>;
+	cancelScheduled(
+		id: number,
+		me: { id: string; name: string },
+		options?: { force?: boolean },
+	): Promise<ScheduledMessageRow>;
+	materializeDue(nowMs?: number): Promise<MessageRow[]>;
 	awaitReply(
 		reader: string,
 		sessionId: string,
@@ -256,6 +311,49 @@ export const MAX_TASK_RESULT_CHARS = 4000;
 export const DEFAULT_LEASE_SECONDS = 900;
 export const MIN_LEASE_SECONDS = 30;
 export const MAX_LEASE_SECONDS = 86_400;
+export const MIN_SCHEDULE_DELAY_SECONDS = 1;
+export const MAX_SCHEDULE_DELAY_SECONDS = 30 * 86_400;
+
+export function resolveDeliverAtIso(options: {
+	deliverInSeconds?: number | null;
+	deliverAt?: string | null;
+	nowMs?: number;
+}): string {
+	const hasIn = options.deliverInSeconds !== undefined && options.deliverInSeconds !== null;
+	const hasAt = options.deliverAt !== undefined && options.deliverAt !== null && String(options.deliverAt).trim() !== "";
+	if (hasIn && hasAt) {
+		throw new BusError("validation_error", "cannot specify both deliver_in_seconds and deliver_at");
+	}
+	if (!hasIn && !hasAt) {
+		throw new BusError("validation_error", "schedule requires either deliver_in_seconds (--in) or deliver_at (--at)");
+	}
+	const nowMs = options.nowMs ?? Date.now();
+	let targetMs: number;
+	if (hasIn) {
+		const sec = Number(options.deliverInSeconds);
+		if (!Number.isFinite(sec) || sec < MIN_SCHEDULE_DELAY_SECONDS || sec > MAX_SCHEDULE_DELAY_SECONDS) {
+			throw new BusError(
+				"validation_error",
+				`deliver_in_seconds must be between ${MIN_SCHEDULE_DELAY_SECONDS}s and ${MAX_SCHEDULE_DELAY_SECONDS}s (30d)`,
+			);
+		}
+		targetMs = nowMs + Math.round(sec * 1000);
+	} else {
+		const parsed = Date.parse(String(options.deliverAt).trim());
+		if (!Number.isFinite(parsed)) {
+			throw new BusError("validation_error", `invalid ISO-8601 deliver_at timestamp '${options.deliverAt}'`);
+		}
+		const deltaSec = (parsed - nowMs) / 1000;
+		if (deltaSec < MIN_SCHEDULE_DELAY_SECONDS || deltaSec > MAX_SCHEDULE_DELAY_SECONDS) {
+			throw new BusError(
+				"validation_error",
+				`deliver_at must be between ${MIN_SCHEDULE_DELAY_SECONDS}s and 30d in the future`,
+			);
+		}
+		targetMs = parsed;
+	}
+	return canonicalIso(targetMs);
+}
 
 export function canonicalIso(ms = Date.now()): string {
 	if (!Number.isFinite(ms)) throw new BusError("validation_error", "invalid timestamp");

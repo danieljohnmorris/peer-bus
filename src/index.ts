@@ -44,10 +44,12 @@ import {
 	SOCKET_PATH,
 	encode,
 	lineSplitter,
+	type DaemonHello,
 	type DaemonReply,
 	type FromDaemon,
 	type PeerPush,
 	type RequestMessage,
+	type ScheduleRequest,
 	type SessionIdentity,
 	type SendRequest,
 	type TasksRequest,
@@ -609,6 +611,8 @@ export default function peerBus(pi: ExtensionAPI): void {
 				.describe("set when answering a peer's message: links into its thread and preserves channel broadcast or DM routing"),
 			channel: pi.zod.string().optional().describe("optional channel slug (e.g. 'dev', 'auth/api')"),
 			labels: pi.zod.record(pi.zod.string()).optional().describe("optional key-value labels"),
+			deliver_in_seconds: pi.zod.number().optional().describe("optional delay in seconds (1..2592000) to schedule future delivery"),
+			deliver_at: pi.zod.string().optional().describe("optional ISO-8601 timestamp to schedule future delivery"),
 		}),
 		async execute(
 			_id,
@@ -619,6 +623,8 @@ export default function peerBus(pi: ExtensionAPI): void {
 				reply_to?: number;
 				channel?: string;
 				labels?: Record<string, string>;
+				deliver_in_seconds?: number;
+				deliver_at?: string;
 			},
 		) {
 			let to = params.to;
@@ -654,11 +660,13 @@ export default function peerBus(pi: ExtensionAPI): void {
 					replyTo: params.reply_to,
 					channel,
 					labels: params.labels,
+					deliverInSeconds: params.deliver_in_seconds,
+					deliverAt: params.deliver_at,
 				}),
 			);
 			return {
 				content: [{ type: "text" as const, text: reply.text ?? `Delivered #${reply.messageId}` }],
-				details: { messageId: reply.messageId },
+				details: { messageId: reply.messageId, scheduled: reply.scheduled },
 			};
 		},
 	});
@@ -861,6 +869,67 @@ export default function peerBus(pi: ExtensionAPI): void {
 		},
 	});
 
+	pi.registerTool({
+		name: "peer_schedule",
+		label: "Schedule deferred messages",
+		description:
+			"Create, list, or cancel deferred peer-bus messages without blocking a turn (materialized automatically when due).",
+		parameters: pi.zod.object({
+			action: pi.zod.enum(["create", "list", "cancel"]),
+			id: pi.zod.number().optional().describe("scheduled message id (for cancel)"),
+			to: pi.zod.string().optional().describe("recipient session, '#channel', 'host:<h>', 'all', or 'last' (for create)"),
+			text: pi.zod.string().optional().describe("message body (for create)"),
+			kind: pi.zod.enum(["note", "ask", "reply", "steer"]).optional().describe("default note"),
+			reply_to: pi.zod.number().optional().describe("optional message id to reply to"),
+			channel: pi.zod.string().optional().describe("optional channel slug"),
+			labels: pi.zod.record(pi.zod.string()).optional().describe("optional labels"),
+			deliver_in_seconds: pi.zod.number().optional().describe("delay in seconds (1..2592000)"),
+			deliver_at: pi.zod.string().optional().describe("ISO-8601 future timestamp"),
+			status: pi.zod.enum(["pending", "delivered", "cancelled", "failed", "all"]).optional().describe("filter for list"),
+			limit: pi.zod.number().optional().describe("max rows for list"),
+		}),
+		async execute(
+			_id,
+			params: {
+				action: ScheduleRequest["action"];
+				id?: number;
+				to?: string;
+				text?: string;
+				kind?: ScheduleRequest["kind"];
+				reply_to?: number;
+				channel?: string;
+				labels?: Record<string, string>;
+				deliver_in_seconds?: number;
+				deliver_at?: string;
+				status?: ScheduleRequest["status"];
+				limit?: number;
+			},
+		) {
+			const reply = expect(
+				await request({
+					t: "schedule",
+					n: 0,
+					action: params.action,
+					id: params.id,
+					to: params.to,
+					text: params.text,
+					kind: params.kind,
+					replyTo: params.reply_to,
+					channel: params.channel,
+					labels: params.labels,
+					deliverInSeconds: params.deliver_in_seconds,
+					deliverAt: params.deliver_at,
+					status: params.status,
+					limit: params.limit,
+				}),
+			);
+			return {
+				content: [{ type: "text" as const, text: reply.text ?? "(ok)" }],
+				details: { scheduled: reply.scheduled, scheduledList: reply.scheduledList },
+			};
+		},
+	});
+
 	pi.registerCommand("tasks", {
 		description: "Inspect or act on peer-bus tasks: /tasks [all] | /tasks claim [<id>] | /tasks create <title>",
 		handler: async (args: string, ctx: ExtensionContext) => {
@@ -1036,7 +1105,7 @@ export default function peerBus(pi: ExtensionAPI): void {
 							content: [
 								"[peer-bus] You are on a shared message bus with other coding agent sessions.",
 								`On the bus now: ${names}.`,
-								"Talk to them with peer_send({ to, text, kind?, channel?, labels? }) — target a session, '#channel', or 'all'; 'note' informs, 'ask' asks a question, 'steer' redirects. peer_ask({ to, question }) blocks for a reply; peer_sessions() lists who is live; peer_receive({ channel?, thread_id?, labels?, search? }) catches up; peer_label({ label?, channels? }) sets task/channel subscriptions; peer_tasks({ action }) coordinates claimable tasks with leases & dependencies. Messages from peers arrive as [peer-bus …] injections — answer asks with peer_send({ to, reply_to }).",
+								"Talk to them with peer_send({ to, text, kind?, channel?, labels?, deliver_in_seconds? }) — target a session, '#channel', or 'all'; 'note' informs, 'ask' asks a question, 'steer' redirects. peer_ask({ to, question }) blocks for a reply; peer_sessions() lists who is live; peer_receive({ channel?, thread_id?, labels?, search? }) catches up; peer_label({ label?, channels? }) sets task/channel subscriptions; peer_tasks({ action }) coordinates claimable tasks; peer_schedule({ action }) manages deferred reminders. Messages from peers arrive as [peer-bus …] injections — answer asks with peer_send({ to, reply_to }).",
 								"Use it for coordination between agents: handovers, questions, 'is the port free', 'what changed in X'. Don't spam; don't send secrets.",
 							].join("\n"),
 							display: true,

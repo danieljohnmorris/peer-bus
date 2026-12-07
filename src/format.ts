@@ -1,8 +1,15 @@
 /**
- * Roster and message rendering, shared by the CLI and the extension so the
- * human sees the same thing in both.
+ * Roster, channel, task, schedule, and message rendering, shared by the CLI,
+ * MCP server, and omp extension.
  */
-import { taskEffectiveState, type ChannelSummary, type MessageRow, type SessionRow, type TaskRow } from "./store/types.ts";
+import {
+	taskEffectiveState,
+	type ChannelSummary,
+	type MessageRow,
+	type ScheduledMessageRow,
+	type SessionRow,
+	type TaskRow,
+} from "./store/types.ts";
 
 export function formatAge(seconds: number): string {
 	if (!Number.isFinite(seconds)) return "?";
@@ -10,6 +17,15 @@ export function formatAge(seconds: number): string {
 	if (seconds < 3600) return `${Math.round(seconds / 60)}m`;
 	if (seconds < 86400) return `${Math.round(seconds / 3600)}h`;
 	return `${Math.round(seconds / 86400)}d`;
+}
+
+function formatTable(header: string[], table: string[][]): string {
+	const widths = header.map((heading, column) =>
+		Math.max(heading.length, ...table.map((row) => row[column]!.length)),
+	);
+	const line = (cells: string[]) =>
+		cells.map((cell, column) => cell.slice(0, widths[column]!).padEnd(widths[column]!)).join("  ");
+	return [line(header), ...table.map(line)].join("\n");
 }
 
 /** Fixed-width roster. `meId` marks the calling session. */
@@ -25,12 +41,7 @@ export function formatRoster(rows: SessionRow[], meId?: string): string {
 		formatAge(row.age_seconds),
 		(row.label ?? row.activity ?? "").replace(/\s+/g, " "),
 	]);
-	const widths = header.map((heading, column) =>
-		Math.max(heading.length, ...table.map((row) => row[column]!.length)),
-	);
-	const line = (cells: string[]) =>
-		cells.map((cell, column) => cell.slice(0, widths[column]!).padEnd(widths[column]!)).join("  ");
-	return [line(header), ...table.map(line)].join("\n");
+	return formatTable(header, table);
 }
 
 const wrapIndent = (text: string, indent = "  ", width = 100): string =>
@@ -60,19 +71,31 @@ export function formatMessage(row: MessageRow, meId?: string): string {
 
 export function formatChannels(rows: ChannelSummary[]): string {
 	if (rows.length === 0) return "peer-bus: no channels yet";
-	const header = ["channel", "messages", "last_id", "last_ts"];
-	const table = rows.map((r) => [
-		`#${r.channel}`,
-		String(r.count),
-		`#${r.last_id}`,
-		new Date(r.last_ts).toISOString().replace("T", " ").slice(0, 19),
-	]);
-	const widths = header.map((heading, column) =>
-		Math.max(heading.length, ...table.map((row) => row[column]!.length)),
+	return formatTable(
+		["channel", "messages", "last_id", "last_ts"],
+		rows.map((r) => [
+			`#${r.channel}`,
+			String(r.count),
+			`#${r.last_id}`,
+			new Date(r.last_ts).toISOString().replace("T", " ").slice(0, 19),
+		]),
 	);
-	const line = (cells: string[]) =>
-		cells.map((cell, column) => cell.slice(0, widths[column]!).padEnd(widths[column]!)).join("  ");
-	return [line(header), ...table.map(line)].join("\n");
+}
+
+export function formatScheduled(rows: ScheduledMessageRow[]): string {
+	if (rows.length === 0) return "peer-bus: no scheduled messages";
+	return formatTable(
+		["id", "status", "deliver_at", "from", "to", "kind", "text"],
+		rows.map((r) => [
+			`#${r.id}`,
+			r.status,
+			new Date(r.deliver_at).toISOString().replace("T", " ").slice(0, 19),
+			r.from_name,
+			r.to_ref,
+			r.kind,
+			r.text.replace(/\s+/g, " ").slice(0, 60),
+		]),
+	);
 }
 
 function formatLeaseRemaining(task: TaskRow, nowMs = Date.now()): string {
@@ -85,26 +108,22 @@ function formatLeaseRemaining(task: TaskRow, nowMs = Date.now()): string {
 export function formatTasks(rows: TaskRow[], allTasks?: TaskRow[], nowMs = Date.now()): string {
 	if (rows.length === 0) return "peer-bus: no tasks";
 	const byId = new Map((allTasks ?? rows).map((t) => [t.id, t]));
-	const header = ["id", "state", "ep", "owner", "lease", "channel", "needs", "title"];
-	const table = rows.map((t) => {
-		const eff = taskEffectiveState(t, byId, nowMs);
-		return [
-			`#${t.id}`,
-			eff,
-			String(t.epoch),
-			eff === "claimed" ? (t.claimed_by_name ?? t.claimed_by_id ?? "-") : "-",
-			eff === "claimed" ? formatLeaseRemaining(t, nowMs) : "-",
-			t.channel ? `#${t.channel}` : "-",
-			t.needs.length ? t.needs.map((n) => `#${n}`).join(",") : "-",
-			t.title,
-		];
-	});
-	const widths = header.map((heading, column) =>
-		Math.max(heading.length, ...table.map((row) => row[column]!.length)),
+	return formatTable(
+		["id", "state", "ep", "owner", "lease", "channel", "needs", "title"],
+		rows.map((t) => {
+			const eff = taskEffectiveState(t, byId, nowMs);
+			return [
+				`#${t.id}`,
+				eff,
+				String(t.epoch),
+				eff === "claimed" ? (t.claimed_by_name ?? t.claimed_by_id ?? "-") : "-",
+				eff === "claimed" ? formatLeaseRemaining(t, nowMs) : "-",
+				t.channel ? `#${t.channel}` : "-",
+				t.needs.length ? t.needs.map((n) => `#${n}`).join(",") : "-",
+				t.title,
+			];
+		}),
 	);
-	const line = (cells: string[]) =>
-		cells.map((cell, column) => cell.slice(0, widths[column]!).padEnd(widths[column]!)).join("  ");
-	return [line(header), ...table.map(line)].join("\n");
 }
 
 export function formatTaskDetail(task: TaskRow, allTasks?: TaskRow[], nowMs = Date.now()): string {

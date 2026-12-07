@@ -17,7 +17,14 @@
 import { spawn } from "node:child_process";
 import { runAgyHook, runAgySidecar, runAgyWatch } from "../src/agy.ts";
 import { flagList, flagString, parseCliArgs, type ParsedCliArgs } from "../src/cli-args.ts";
-import { formatChannels, formatMessage, formatRoster, formatTaskDetail, formatTasks } from "../src/format.ts";
+import {
+	formatChannels,
+	formatMessage,
+	formatRoster,
+	formatScheduled,
+	formatTaskDetail,
+	formatTasks,
+} from "../src/format.ts";
 import { runMcpServer } from "../src/mcp.ts";
 import {
 	formatDoctorReport,
@@ -44,6 +51,7 @@ import {
 	type Identity,
 	type Kind,
 	type MessageFilter,
+	type ScheduledStatus,
 	type TaskFilterStatus,
 } from "../src/store/index.ts";
 
@@ -368,7 +376,9 @@ const USAGE = [
 	"  agy-watch | agy-sidecar  push incoming peer messages into Antigravity via agentapi",
 	"",
 	"  roster [--limit n] [--json]",
-	"  send <to|#ch|all|last> <text|-> [--kind note|ask|steer] [--channel <ch>] [--label k=v] [--reply-to n] [--as <session>]",
+	"  send <to|#ch|all|last> <text|-> [--kind note|ask|steer] [--channel <ch>] [--label k=v] [--in <dur>|--at <iso>] [--reply-to n] [--as <session>]",
+	"  schedule <to|#ch|all|last> <text|-> (--in <dur>|--at <iso>) [--kind note|ask|steer] [--channel <ch>] [--label k=v]",
+	"  scheduled [list [--status pending|all]] | scheduled cancel <id>",
 	"  ask  <to> <text|-> [--wait seconds]",
 	"  reply <id> <text|->",
 	"  inbox [--limit n] [--channel <ch>] [--thread <id>] [--label k=v] [--search <q>] [--as <session>]",
@@ -501,6 +511,23 @@ async function main(argv: string[]): Promise<number> {
 			const channel = flagString(args, "channel");
 			const rawLabels = flagList(args, "label");
 			const labels = rawLabels.length > 0 ? parseLabelPairs(rawLabels) : undefined;
+			const inFlag = flagString(args, "in");
+			const atFlag = flagString(args, "at");
+			if (args.command === "send" && (inFlag !== undefined || atFlag !== undefined)) {
+				const sched = await bus.scheduleMessage(me, {
+					to,
+					kind,
+					text: await messageText(args),
+					replyTo: replyTo ? Number(replyTo) : null,
+					channel,
+					labels,
+					deliverInSeconds: inFlag ? parseDurationSeconds(inFlag) : undefined,
+					deliverAt: atFlag,
+				});
+				if (args.flags.json) console.log(JSON.stringify(sched, null, 2));
+				else console.log(`scheduled #${sched.id} ${sched.kind} -> ${sched.to_ref} at ${sched.deliver_at}`);
+				return 0;
+			}
 			const result = await bus.send(me, to, kind, await messageText(args), {
 				replyTo: replyTo ? Number(replyTo) : null,
 				channel,
@@ -623,6 +650,54 @@ async function main(argv: string[]): Promise<number> {
 		case "whoami": {
 			const me = await resolveIdentity(bus, args);
 			console.log(JSON.stringify(me, null, 2));
+			return 0;
+		}
+		case "schedule": {
+			const to = args.positional.shift();
+			if (!to) {
+				throw new Error("schedule needs a recipient: peer-bus schedule <to|#ch|all|last> <text|-> --in 5m");
+			}
+			const me = await resolveIdentity(bus, args);
+			const kind = (flagString(args, "kind") ?? "note") as Kind;
+			const replyTo = flagString(args, "reply-to");
+			const channel = flagString(args, "channel");
+			const rawLabels = flagList(args, "label");
+			const labels = rawLabels.length > 0 ? parseLabelPairs(rawLabels) : undefined;
+			const inFlag = flagString(args, "in");
+			const atFlag = flagString(args, "at");
+			const sched = await bus.scheduleMessage(me, {
+				to,
+				kind,
+				text: await messageText(args),
+				replyTo: replyTo ? Number(replyTo) : null,
+				channel,
+				labels,
+				deliverInSeconds: inFlag ? parseDurationSeconds(inFlag) : undefined,
+				deliverAt: atFlag,
+			});
+			if (args.flags.json) console.log(JSON.stringify(sched, null, 2));
+			else console.log(`scheduled #${sched.id} ${sched.kind} -> ${sched.to_ref} at ${sched.deliver_at}`);
+			return 0;
+		}
+		case "scheduled": {
+			const sub = args.positional[0] && !args.positional[0].startsWith("-") ? args.positional.shift()! : "list";
+			if (sub === "cancel") {
+				const id = Number(args.positional.shift() ?? 0);
+				if (!id) throw new Error("scheduled cancel needs an id: `peer-bus scheduled cancel <id>`");
+				const me = await resolveIdentity(bus, args);
+				const row = await bus.cancelScheduled(id, me, { force: !flagString(args, "as") });
+				if (args.flags.json) console.log(JSON.stringify(row, null, 2));
+				else console.log(`cancelled scheduled #${row.id}`);
+				return 0;
+			}
+			if (sub !== "list" && sub !== "ls") {
+				throw new Error(`unknown scheduled subcommand '${sub}' (use list or cancel)`);
+			}
+			const status = (flagString(args, "status") ?? "pending") as ScheduledStatus | "all";
+			const limit = Number(flagString(args, "limit") ?? 100);
+			const rows = await bus.listScheduled({ status, limit });
+			if (args.flags.json) console.log(JSON.stringify(rows, null, 2));
+			else console.log(formatScheduled(rows));
 			return 0;
 		}
 		case "tasks":

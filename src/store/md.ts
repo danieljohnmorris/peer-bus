@@ -28,6 +28,7 @@ import {
 	normalizeLabels,
 	parseChannelRef,
 	pidAlive,
+	resolveDeliverAtIso,
 	sleep,
 	taskEffectiveState,
 	taskMatchesFilter,
@@ -42,10 +43,15 @@ import {
 	type HeartbeatOptions,
 	type Identity,
 	type Kind,
+	type ListScheduledOptions,
 	type ListTasksOptions,
 	type MessageFilter,
 	type MessageRow,
+	type PollOptions,
 	type PruneReport,
+	type ScheduleMessageOptions,
+	type ScheduledMessageRow,
+	type ScheduledStatus,
 	type SendOptions,
 	type SendResult,
 	type SessionRow,
@@ -387,12 +393,99 @@ function parseTasks(content: string): TaskRow[] {
 	return tasks;
 }
 
+function serializeScheduledItem(item: ScheduledMessageRow): string {
+	const header = {
+		id: item.id,
+		created_at: item.created_at,
+		deliver_at: item.deliver_at,
+		from_id: item.from_id,
+		from_name: item.from_name,
+		to_ref: item.to_ref,
+		kind: item.kind,
+		reply_to: item.reply_to,
+		channel: item.channel,
+		labels: item.labels,
+		meta: item.meta,
+		status: item.status,
+		delivered_message_id: item.delivered_message_id,
+		error: item.error,
+	};
+	return [
+		`## #${item.id} [${item.status}] @ ${item.deliver_at} | ${item.from_name} -> ${item.to_ref}`,
+		`<!-- bus:${JSON.stringify(header)} -->`,
+		"",
+		escapeBody(item.text),
+		"",
+		MSG_END,
+		"",
+	].join("\n");
+}
+
+function serializeScheduledList(items: ScheduledMessageRow[]): string {
+	return "# peer-bus scheduled\n\n" + items.map(serializeScheduledItem).join("\n");
+}
+
+function parseScheduledList(content: string): ScheduledMessageRow[] {
+	const items: ScheduledMessageRow[] = [];
+	const lines = content.split("\n");
+	let i = 0;
+	while (i < lines.length) {
+		const match = MSG_META_RE.exec(lines[i]!.trim());
+		if (!match) {
+			i++;
+			continue;
+		}
+		let header: Omit<ScheduledMessageRow, "text"> | null = null;
+		try {
+			header = JSON.parse(match[1]!) as Omit<ScheduledMessageRow, "text">;
+		} catch {
+			i++;
+			continue;
+		}
+		i++;
+		if (i < lines.length && lines[i] === "") i++;
+		const bodyLines: string[] = [];
+		while (i < lines.length && lines[i]!.trim() !== MSG_END) {
+			bodyLines.push(lines[i]!);
+			i++;
+		}
+		if (i < lines.length && lines[i]!.trim() === MSG_END) i++;
+		while (bodyLines.length > 0 && bodyLines[bodyLines.length - 1] === "") {
+			bodyLines.pop();
+		}
+		if (header && typeof header.id === "number") {
+			items.push({
+				id: Number(header.id),
+				created_at: header.created_at,
+				deliver_at: header.deliver_at,
+				from_id: header.from_id,
+				from_name: header.from_name,
+				to_ref: header.to_ref,
+				kind: header.kind as Kind,
+				text: unescapeBody(bodyLines),
+				reply_to: header.reply_to === null || header.reply_to === undefined ? null : Number(header.reply_to),
+				channel: header.channel ?? null,
+				labels: header.labels && typeof header.labels === "object" ? header.labels : {},
+				meta: header.meta && typeof header.meta === "object" ? header.meta : {},
+				status: (header.status ?? "pending") as ScheduledStatus,
+				delivered_message_id:
+					header.delivered_message_id === null || header.delivered_message_id === undefined
+						? null
+						: Number(header.delivered_message_id),
+				error: header.error ?? null,
+			});
+		}
+	}
+	return items;
+}
+
 export class MarkdownBusStore implements BusStore {
 	readonly kind = "md" as const;
 	readonly messagesFile: string;
 	readonly sessionsFile: string;
 	readonly cursorsFile: string;
 	readonly tasksFile: string;
+	readonly scheduledFile: string;
 
 	constructor(targetPath: string) {
 		if (targetPath.toLowerCase().endsWith(".md")) {
@@ -402,11 +495,13 @@ export class MarkdownBusStore implements BusStore {
 			this.sessionsFile = join(dir, `${stem}.sessions.md`);
 			this.cursorsFile = join(dir, `${stem}.cursors.md`);
 			this.tasksFile = join(dir, `${stem}.tasks.md`);
+			this.scheduledFile = join(dir, `${stem}.scheduled.md`);
 		} else {
 			this.messagesFile = join(targetPath, "messages.md");
 			this.sessionsFile = join(targetPath, "sessions.md");
 			this.cursorsFile = join(targetPath, "cursors.md");
 			this.tasksFile = join(targetPath, "tasks.md");
+			this.scheduledFile = join(targetPath, "scheduled.md");
 		}
 	}
 
@@ -429,6 +524,11 @@ export class MarkdownBusStore implements BusStore {
 		if (!existsSync(this.tasksFile)) {
 			await withFileLock(this.tasksFile, () => {
 				if (!existsSync(this.tasksFile)) atomicWrite(this.tasksFile, serializeTasks([]));
+			});
+		}
+		if (!existsSync(this.scheduledFile)) {
+			await withFileLock(this.scheduledFile, () => {
+				if (!existsSync(this.scheduledFile)) atomicWrite(this.scheduledFile, serializeScheduledList([]));
 			});
 		}
 	}
@@ -471,6 +571,15 @@ export class MarkdownBusStore implements BusStore {
 
 	private writeTasks(tasks: TaskRow[]): void {
 		atomicWrite(this.tasksFile, serializeTasks(tasks));
+	}
+
+	private readScheduled(): ScheduledMessageRow[] {
+		if (!existsSync(this.scheduledFile)) return [];
+		return parseScheduledList(readFileSync(this.scheduledFile, "utf8"));
+	}
+
+	private writeScheduled(items: ScheduledMessageRow[]): void {
+		atomicWrite(this.scheduledFile, serializeScheduledList(items));
 	}
 
 	async heartbeat(me: Identity, options: HeartbeatOptions = {}): Promise<void> {
@@ -710,8 +819,12 @@ export class MarkdownBusStore implements BusStore {
 		reader: string,
 		sessionId: string,
 		limit = 25,
-		options: { all?: boolean } = {},
+		options: PollOptions = {},
 	): Promise<MessageRow[]> {
+		// Strict lock hierarchy: materializeDue() runs BEFORE acquiring cursorsFile lock.
+		if (options.materialize !== false) {
+			await this.materializeDue(options.nowMs);
+		}
 		const subs = options.all ? null : (this.readSessions().find((s) => s.id === sessionId)?.channels ?? null);
 		return await withFileLock(this.cursorsFile, () => {
 			const cursors = this.readCursors();
@@ -752,6 +865,7 @@ export class MarkdownBusStore implements BusStore {
 	}
 
 	async recent(sessionId: string, limit = 20, filter?: MessageFilter): Promise<MessageRow[]> {
+		await this.materializeDue();
 		return this.readMessages()
 			.filter((m) => (m.from_id === sessionId || m.to_id === sessionId || m.to_id === null) && messageMatchesFilter(m, filter))
 			.sort((a, b) => b.id - a.id)
@@ -1032,6 +1146,233 @@ export class MarkdownBusStore implements BusStore {
 		});
 	}
 
+	async scheduleMessage(
+		me: { id: string; name: string },
+		options: ScheduleMessageOptions,
+	): Promise<ScheduledMessageRow> {
+		const kind = (options.kind ?? "note") as Kind;
+		if (!KINDS.includes(kind)) throw new BusError("validation_error", `unknown kind '${kind}'`);
+		const body = options.text?.trim();
+		if (!body) throw new BusError("validation_error", "empty message");
+		const ref = (options.to ?? "").trim();
+		if (!ref) throw new BusError("validation_error", "schedule needs a recipient");
+
+		const nowMs = options.nowMs ?? Date.now();
+		const createdAt = canonicalIso(nowMs);
+		const deliverAt = resolveDeliverAtIso({
+			deliverInSeconds: options.deliverInSeconds,
+			deliverAt: options.deliverAt,
+			nowMs,
+		});
+
+		const channelFromTo = parseChannelRef(ref);
+		const channelFromOpt = normalizeChannel(options.channel);
+		if (channelFromTo && channelFromOpt && channelFromTo !== channelFromOpt) {
+			throw new BusError(
+				"validation_error",
+				`conflicting channels: target '#${channelFromTo}' vs channel '${channelFromOpt}'`,
+			);
+		}
+		let channel: string | null = channelFromTo ?? channelFromOpt;
+		const labels = normalizeLabels(options.labels);
+
+		const replyTo = options.replyTo ?? null;
+		if (replyTo !== null) {
+			const parent = await this.getMessage(replyTo);
+			if (!parent) throw new BusError("validation_error", `reply_to message #${replyTo} does not exist`);
+			if (channel === null && parent.channel) channel = parent.channel;
+		}
+
+		let canonicalToRef: string;
+		if (channelFromTo !== null) {
+			canonicalToRef = `#${channelFromTo}`;
+		} else if (/^(all|broadcast|\*)$/i.test(ref)) {
+			canonicalToRef = channel ? `#${channel}` : "all";
+		} else if (/^host:(.+)$/i.test(ref)) {
+			canonicalToRef = ref;
+		} else if (/^last$/i.test(ref)) {
+			const other = await this.lastCounterpart(me.id);
+			if (!other) throw new BusError("validation_error", "no previous counterpart to reply to");
+			canonicalToRef = other.id;
+		} else {
+			const matches = await this.findSessions(ref);
+			const exact = matches.filter((s) => s.id === ref || s.name.toLowerCase() === ref.toLowerCase());
+			if (exact.length !== 1 && matches.length > 1) {
+				throw new BusError(
+					"validation_error",
+					`'${ref}' is ambiguous: ${matches.map((s) => `${s.name} (${s.id.slice(0, 8)})`).join(", ")}`,
+				);
+			}
+			const chosen = exact[0] ?? matches[0];
+			if (chosen) {
+				canonicalToRef = chosen.id;
+			} else {
+				const participant = this.findParticipant(ref);
+				if (!participant) {
+					const roster = await this.listSessions(10);
+					throw new BusError(
+						"validation_error",
+						`no session matches '${ref}'. Roster: ${roster.map((s) => s.name).join(", ") || "(empty)"}`,
+					);
+				}
+				canonicalToRef = participant.id;
+			}
+		}
+
+		return await withFileLock(this.scheduledFile, () => {
+			const items = this.readScheduled();
+			const nextId = items.reduce((max, s) => Math.max(max, s.id), 0) + 1;
+			const row: ScheduledMessageRow = {
+				id: nextId,
+				created_at: createdAt,
+				deliver_at: deliverAt,
+				from_id: me.id,
+				from_name: me.name,
+				to_ref: canonicalToRef,
+				kind,
+				text: body,
+				reply_to: replyTo,
+				channel,
+				labels,
+				meta: options.meta ?? {},
+				status: "pending",
+				delivered_message_id: null,
+				error: null,
+			};
+			items.push(row);
+			this.writeScheduled(items);
+			return { ...row };
+		});
+	}
+
+	async listScheduled(options: ListScheduledOptions = {}): Promise<ScheduledMessageRow[]> {
+		const status = options.status ?? "pending";
+		const limit = Math.max(1, Math.min(500, options.limit ?? 100));
+		return this.readScheduled()
+			.filter((r) => {
+				if (status !== "all" && r.status !== status) return false;
+				if (options.fromId && r.from_id !== options.fromId) return false;
+				if (options.visibleToId && r.from_id !== options.visibleToId && r.to_ref !== options.visibleToId) {
+					return false;
+				}
+				return true;
+			})
+			.sort((a, b) => a.deliver_at.localeCompare(b.deliver_at) || a.id - b.id)
+			.slice(0, limit);
+	}
+
+	async cancelScheduled(
+		id: number,
+		me: { id: string; name: string },
+		options: { force?: boolean } = {},
+	): Promise<ScheduledMessageRow> {
+		return await withFileLock(this.scheduledFile, () => {
+			const items = this.readScheduled();
+			const row = items.find((s) => s.id === id);
+			if (!row) throw new BusError("validation_error", `scheduled message #${id} not found`);
+			if (!options.force && row.from_id !== me.id) {
+				throw new BusError("validation_error", `scheduled message #${id} not found`);
+			}
+			if (row.status === "cancelled") return { ...row };
+			if (row.status !== "pending") {
+				throw new BusError("validation_error", `cannot cancel scheduled message #${id}: already ${row.status}`);
+			}
+			row.status = "cancelled";
+			this.writeScheduled(items);
+			return { ...row };
+		});
+	}
+
+	async materializeDue(nowMs = Date.now()): Promise<MessageRow[]> {
+		const nowIso = canonicalIso(nowMs);
+		// Fast read-only check before acquiring file lock when nothing is due
+		const quick = this.readScheduled();
+		if (!quick.some((item) => item.status === "pending" && item.deliver_at <= nowIso)) {
+			return [];
+		}
+
+		// Strict global lock hierarchy: scheduledFile -> messagesFile (never nested with cursorsFile)
+		return await withFileLock(this.scheduledFile, async () => {
+			const items = this.readScheduled();
+			const due = items
+				.filter((item) => item.status === "pending" && item.deliver_at <= nowIso)
+				.sort((a, b) => a.deliver_at.localeCompare(b.deliver_at) || a.id - b.id);
+			if (due.length === 0) return [];
+
+			const sessions = this.readSessions();
+			const delivered: MessageRow[] = [];
+
+			await withFileLock(this.messagesFile, () => {
+				const messages = this.readMessages();
+				let nextMsgId = messages.reduce((max, m) => Math.max(max, m.id), 0);
+
+				for (const item of due) {
+					let targetId: string | null = null;
+					let channel = item.channel;
+					let failureError: string | null = null;
+
+					if (/^(all|broadcast|\*)$/i.test(item.to_ref)) {
+						targetId = null;
+					} else if (item.to_ref.startsWith("#") || /^channel:/i.test(item.to_ref)) {
+						targetId = null;
+						channel = normalizeChannel(item.to_ref);
+					} else if (/^host:(.+)$/i.test(item.to_ref)) {
+						const hostName = /^host:(.+)$/i.exec(item.to_ref)![1]!.toLowerCase();
+						const hostRows = sessions
+							.filter((s) => s.host.toLowerCase() === hostName)
+							.sort((a, b) => b.last_seen.localeCompare(a.last_seen))
+							.map((s) => toSessionRow(s, nowMs))
+							.filter(alive);
+						if (hostRows.length === 0) {
+							failureError = `no live session on host '${hostName}'`;
+						} else {
+							targetId = hostRows[0]!.id;
+						}
+					} else {
+						targetId = item.to_ref;
+					}
+
+					if (failureError) {
+						item.status = "failed";
+						item.error = failureError;
+						continue;
+					}
+
+					let threadId: number | null = null;
+					if (item.reply_to !== null) {
+						const parent = messages.find((m) => m.id === item.reply_to);
+						threadId = parent ? (parent.thread_id ?? parent.id) : item.reply_to;
+					}
+
+					nextMsgId += 1;
+					const row: MessageRow = {
+						id: nextMsgId,
+						ts: nowIso,
+						from_id: item.from_id,
+						from_name: item.from_name,
+						to_id: targetId,
+						kind: item.kind,
+						text: item.text,
+						reply_to: item.reply_to,
+						channel,
+						thread_id: threadId,
+						labels: item.labels,
+						meta: { ...item.meta, scheduled_id: item.id },
+					};
+					messages.push(row);
+					item.status = "delivered";
+					item.delivered_message_id = row.id;
+					delivered.push(row);
+				}
+
+				if (delivered.length > 0) this.writeMessages(messages);
+			});
+
+			this.writeScheduled(items);
+			return delivered;
+		});
+	}
+
 	async pruneAll(days = 14): Promise<PruneReport> {
 		const cutoffMs = Date.now() - days * 86400 * 1000;
 		const removedMessages = await withFileLock(this.messagesFile, () => {
@@ -1059,7 +1400,26 @@ export class MarkdownBusStore implements BusStore {
 			if (removed > 0) this.writeTasks(kept);
 			return removed;
 		});
-		return { messages: removedMessages, tasks: removedTasks, scheduled: 0, reactions: 0, blobs: 0 };
+		const removedScheduled = await withFileLock(this.scheduledFile, () => {
+			const items = this.readScheduled();
+			const kept = items.filter(
+				(s) =>
+					!(
+						(s.status === "delivered" || s.status === "cancelled" || s.status === "failed") &&
+						Date.parse(s.deliver_at) < cutoffMs
+					),
+			);
+			const removed = items.length - kept.length;
+			if (removed > 0) this.writeScheduled(kept);
+			return removed;
+		});
+		return {
+			messages: removedMessages,
+			tasks: removedTasks,
+			scheduled: removedScheduled,
+			reactions: 0,
+			blobs: 0,
+		};
 	}
 
 	async prune(days = 14): Promise<number> {
@@ -1092,6 +1452,15 @@ export class MarkdownBusStore implements BusStore {
 			if (eff === "ready" || eff === "blocked") openTasks++;
 			else if (eff === "claimed") claimedTasks++;
 		}
-		return { sessions, live, messages, tasks: allTasks.length, open_tasks: openTasks, claimed_tasks: claimedTasks };
+		const pendingScheduled = this.readScheduled().filter((s) => s.status === "pending").length;
+		return {
+			sessions,
+			live,
+			messages,
+			tasks: allTasks.length,
+			open_tasks: openTasks,
+			claimed_tasks: claimedTasks,
+			pending_scheduled: pendingScheduled,
+		};
 	}
 }

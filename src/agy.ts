@@ -627,7 +627,7 @@ export async function handleAgyHookPayload(
 				injectSteps: [
 					{
 						systemMessage: {
-							systemMessage: `[peer-bus] Live as ${me.name} (${me.id}). Incoming peer messages are delivered automatically; use peer-bus MCP tools (peer_sessions, peer_send with #channel/labels/reply_to, peer_ask, peer_receive with channel/thread_id/labels/search, peer_label for task/channel subscriptions, peer_tasks) to coordinate with other coding agents.`,
+							systemMessage: `[peer-bus] Live as ${me.name} (${me.id}). Incoming peer messages are delivered automatically; use peer-bus MCP tools (peer_sessions, peer_send with #channel/labels/reply_to/deliver_in_seconds, peer_ask, peer_receive with channel/thread_id/labels/search, peer_label for task/channel subscriptions, peer_tasks, peer_schedule) to coordinate with other coding agents.`,
 						},
 					},
 				],
@@ -832,6 +832,57 @@ export async function runAgyWatch(
 	return 0;
 }
 
+export async function runAgySidecarTick(
+	store: ReturnType<typeof createStore>,
+	agentApi: string,
+	host: string,
+	stateDir: string,
+	pushBroadcasts: boolean,
+	shouldStop: () => boolean = () => false,
+): Promise<void> {
+	const sessions = await store.listSessions(100);
+	const localAgy = sessions.filter((s) => s.agent === "agy" && s.host === host && s.id.startsWith("agy:"));
+	const known = new Map<string, string>();
+	for (const s of localAgy) {
+		known.set(s.id, s.id.slice("agy:".length));
+	}
+	try {
+		const files = readdirSync(agyStateDir(stateDir));
+		for (const file of files) {
+			if (!file.startsWith("session-") || !file.endsWith(".json")) continue;
+			const st = readJsonSafe<AgySessionState>(join(agyStateDir(stateDir), file));
+			if (st && Date.now() - st.updatedAt < 6 * 60 * 60 * 1000) {
+				known.set(st.sessionId, st.conversationId);
+			}
+		}
+	} catch {
+		// ignore missing dir
+	}
+
+	if (known.size === 0) return;
+	// Materialize due scheduled messages ONCE per sidecar tick, not once per session.
+	await store.materializeDue();
+
+	for (const [sessionId, conversationId] of known.entries()) {
+		if (shouldStop()) break;
+		await store.initCursor(AGY_READER, sessionId);
+		const rows = await store.poll(AGY_READER, sessionId, 10, { materialize: false });
+		const queuedBroadcasts: MessageRow[] = [];
+		for (const row of rows) {
+			if (row.from_id === sessionId) continue;
+			const isDirect = row.to_id === sessionId;
+			if (isDirect || pushBroadcasts) {
+				deliverViaAgentApi(agentApi, conversationId, row);
+			} else {
+				queuedBroadcasts.push(row);
+			}
+		}
+		if (queuedBroadcasts.length > 0) {
+			queueBroadcasts(conversationId, queuedBroadcasts, stateDir);
+		}
+	}
+}
+
 /**
  * Antigravity App global sidecar (`~/.gemini/config/sidecars/peer-bus/sidecar.json`).
  *
@@ -866,46 +917,7 @@ export async function runAgySidecar(
 		while (!stopping) {
 			if (!isQuiet()) {
 				try {
-					const sessions = await store.listSessions(100);
-					const localAgy = sessions.filter(
-						(s) => s.agent === "agy" && s.host === host && s.id.startsWith("agy:"),
-					);
-					// Also check recently active local session files in case a session is idle beyond listSessions window
-					const known = new Map<string, string>();
-					for (const s of localAgy) {
-						known.set(s.id, s.id.slice("agy:".length));
-					}
-					try {
-						const files = readdirSync(agyStateDir(stateDir));
-						for (const file of files) {
-							if (!file.startsWith("session-") || !file.endsWith(".json")) continue;
-							const st = readJsonSafe<AgySessionState>(join(agyStateDir(stateDir), file));
-							if (st && Date.now() - st.updatedAt < 6 * 60 * 60 * 1000) {
-								known.set(st.sessionId, st.conversationId);
-							}
-						}
-					} catch {
-						// ignore missing dir
-					}
-
-					for (const [sessionId, conversationId] of known.entries()) {
-						if (stopping) break;
-						await store.initCursor(AGY_READER, sessionId);
-						const rows = await store.poll(AGY_READER, sessionId, 10);
-						const queuedBroadcasts: MessageRow[] = [];
-						for (const row of rows) {
-							if (row.from_id === sessionId) continue;
-							const isDirect = row.to_id === sessionId;
-							if (isDirect || pushBroadcasts) {
-								deliverViaAgentApi(agentApi, conversationId, row);
-							} else {
-								queuedBroadcasts.push(row);
-							}
-						}
-						if (queuedBroadcasts.length > 0) {
-							queueBroadcasts(conversationId, queuedBroadcasts, stateDir);
-						}
-					}
+					await runAgySidecarTick(store, agentApi, host, stateDir, pushBroadcasts, () => stopping);
 				} catch {
 					// transient store error; retry next poll
 				}

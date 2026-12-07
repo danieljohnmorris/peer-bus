@@ -23,6 +23,7 @@ import {
 	normalizeChannelList,
 	normalizeLabels,
 	parseChannelRef,
+	resolveDeliverAtIso,
 	sleep,
 	taskEffectiveState,
 	taskMatchesFilter,
@@ -37,11 +38,16 @@ import {
 	type HeartbeatOptions,
 	type Identity,
 	type Kind,
+	type ListScheduledOptions,
 	type ListTasksOptions,
 	type LivenessFields,
 	type MessageFilter,
 	type MessageRow,
+	type PollOptions,
 	type PruneReport,
+	type ScheduleMessageOptions,
+	type ScheduledMessageRow,
+	type ScheduledStatus,
 	type SendOptions,
 	type SendResult,
 	type SessionRow,
@@ -175,6 +181,29 @@ function normalizePgTimestamp(raw: unknown): string {
 		return Number.isFinite(ms) ? new Date(ms).toISOString() : raw;
 	}
 	return new Date().toISOString();
+}
+
+function normalizePgScheduledRow(raw: Record<string, unknown>): ScheduledMessageRow {
+	return {
+		id: Number(raw.id),
+		created_at: normalizePgTimestamp(raw.created_at),
+		deliver_at: normalizePgTimestamp(raw.deliver_at),
+		from_id: String(raw.from_id ?? ""),
+		from_name: String(raw.from_name ?? ""),
+		to_ref: String(raw.to_ref ?? ""),
+		kind: String(raw.kind ?? "note") as Kind,
+		text: String(raw.text ?? ""),
+		reply_to: raw.reply_to === null || raw.reply_to === undefined ? null : Number(raw.reply_to),
+		channel: raw.channel === null || raw.channel === undefined ? null : String(raw.channel),
+		labels: normalizePgLabels(raw.labels),
+		meta: normalizePgJsonObj(raw.meta),
+		status: String(raw.status ?? "pending") as ScheduledStatus,
+		delivered_message_id:
+			raw.delivered_message_id === null || raw.delivered_message_id === undefined
+				? null
+				: Number(raw.delivered_message_id),
+		error: raw.error === null || raw.error === undefined ? null : String(raw.error),
+	};
 }
 
 function normalizePgTaskRow(raw: Record<string, unknown>): TaskRow {
@@ -502,8 +531,11 @@ export class PostgresBusStore implements BusStore {
 		reader: string,
 		sessionId: string,
 		limit = 25,
-		options: { all?: boolean } = {},
+		options: PollOptions = {},
 	): Promise<MessageRow[]> {
+		if (options.materialize !== false) {
+			await this.materializeDue(options.nowMs);
+		}
 		const cursor = await this.query<{ last_id: string }>(
 			"select last_id from bus.cursors where reader = $1 and session_id = $2",
 			[reader, sessionId],
@@ -544,6 +576,7 @@ export class PostgresBusStore implements BusStore {
 	}
 
 	async recent(sessionId: string, limit = 20, filter?: MessageFilter): Promise<MessageRow[]> {
+		await this.materializeDue();
 		const hasFilter = Boolean(
 			filter &&
 				(filter.channel ||
@@ -869,6 +902,231 @@ export class PostgresBusStore implements BusStore {
 		return normalizePgTaskRow(rows[0]!);
 	}
 
+	async scheduleMessage(
+		me: { id: string; name: string },
+		options: ScheduleMessageOptions,
+	): Promise<ScheduledMessageRow> {
+		const kind = (options.kind ?? "note") as Kind;
+		if (!KINDS.includes(kind)) throw new BusError("validation_error", `unknown kind '${kind}'`);
+		const body = options.text?.trim();
+		if (!body) throw new BusError("validation_error", "empty message");
+		const ref = (options.to ?? "").trim();
+		if (!ref) throw new BusError("validation_error", "schedule needs a recipient");
+
+		const nowMs = options.nowMs ?? Date.now();
+		const deliverAt = resolveDeliverAtIso({
+			deliverInSeconds: options.deliverInSeconds,
+			deliverAt: options.deliverAt,
+			nowMs,
+		});
+
+		const channelFromTo = parseChannelRef(ref);
+		const channelFromOpt = normalizeChannel(options.channel);
+		if (channelFromTo && channelFromOpt && channelFromTo !== channelFromOpt) {
+			throw new BusError(
+				"validation_error",
+				`conflicting channels: target '#${channelFromTo}' vs channel '${channelFromOpt}'`,
+			);
+		}
+		let channel: string | null = channelFromTo ?? channelFromOpt;
+		const labels = normalizeLabels(options.labels);
+
+		const replyTo = options.replyTo ?? null;
+		if (replyTo !== null) {
+			const parent = await this.getMessage(replyTo);
+			if (!parent) throw new BusError("validation_error", `reply_to message #${replyTo} does not exist`);
+			if (channel === null && parent.channel) channel = parent.channel;
+		}
+
+		let canonicalToRef: string;
+		if (channelFromTo !== null) {
+			canonicalToRef = `#${channelFromTo}`;
+		} else if (/^(all|broadcast|\*)$/i.test(ref)) {
+			canonicalToRef = channel ? `#${channel}` : "all";
+		} else if (/^host:(.+)$/i.test(ref)) {
+			canonicalToRef = ref;
+		} else if (/^last$/i.test(ref)) {
+			const other = await this.lastCounterpart(me.id);
+			if (!other) throw new BusError("validation_error", "no previous counterpart to reply to");
+			canonicalToRef = other.id;
+		} else {
+			const matches = await this.findSessions(ref);
+			const exact = matches.filter((s) => s.id === ref || s.name.toLowerCase() === ref.toLowerCase());
+			if (exact.length !== 1 && matches.length > 1) {
+				throw new BusError(
+					"validation_error",
+					`'${ref}' is ambiguous: ${matches.map((s) => `${s.name} (${s.id.slice(0, 8)})`).join(", ")}`,
+				);
+			}
+			const chosen = exact[0] ?? matches[0];
+			if (chosen) {
+				canonicalToRef = chosen.id;
+			} else {
+				const participant = await this.findParticipant(ref);
+				if (!participant) {
+					const roster = await this.listSessions(10);
+					throw new BusError(
+						"validation_error",
+						`no session matches '${ref}'. Roster: ${roster.map((s) => s.name).join(", ") || "(empty)"}`,
+					);
+				}
+				canonicalToRef = participant.id;
+			}
+		}
+
+		const rows = await this.query<Record<string, unknown>>(
+			`insert into bus.scheduled_messages (deliver_at, from_id, from_name, to_ref, kind, text, reply_to, channel, labels, meta, status)
+			 values ($1::timestamptz, $2, $3, $4, $5, $6, $7, $8, $9::text::jsonb, $10::text::jsonb, 'pending')
+			 returning *`,
+			[
+				deliverAt,
+				me.id,
+				me.name,
+				canonicalToRef,
+				kind,
+				body,
+				replyTo,
+				channel,
+				JSON.stringify(labels),
+				JSON.stringify(options.meta ?? {}),
+			],
+		);
+		return normalizePgScheduledRow(rows[0]!);
+	}
+
+	async listScheduled(options: ListScheduledOptions = {}): Promise<ScheduledMessageRow[]> {
+		const status = options.status ?? "pending";
+		const limit = Math.max(1, Math.min(500, options.limit ?? 100));
+		const rows = (
+			await this.query<Record<string, unknown>>(
+				"select * from bus.scheduled_messages order by deliver_at asc, id asc",
+			)
+		).map(normalizePgScheduledRow);
+		return rows
+			.filter((r) => {
+				if (status !== "all" && r.status !== status) return false;
+				if (options.fromId && r.from_id !== options.fromId) return false;
+				if (options.visibleToId && r.from_id !== options.visibleToId && r.to_ref !== options.visibleToId) {
+					return false;
+				}
+				return true;
+			})
+			.slice(0, limit);
+	}
+
+	async cancelScheduled(
+		id: number,
+		me: { id: string; name: string },
+		options: { force?: boolean } = {},
+	): Promise<ScheduledMessageRow> {
+		const existing = await this.query<Record<string, unknown>>(
+			"select * from bus.scheduled_messages where id = $1",
+			[id],
+		);
+		if (!existing[0]) throw new BusError("validation_error", `scheduled message #${id} not found`);
+		const row = normalizePgScheduledRow(existing[0]);
+		if (!options.force && row.from_id !== me.id) {
+			throw new BusError("validation_error", `scheduled message #${id} not found`);
+		}
+		if (row.status === "cancelled") return row;
+		if (row.status !== "pending") {
+			throw new BusError("validation_error", `cannot cancel scheduled message #${id}: already ${row.status}`);
+		}
+		const updated = await this.query<Record<string, unknown>>(
+			"update bus.scheduled_messages set status = 'cancelled' where id = $1 returning *",
+			[id],
+		);
+		return normalizePgScheduledRow(updated[0]!);
+	}
+
+	async materializeDue(nowMs = Date.now()): Promise<MessageRow[]> {
+		const nowIso = canonicalIso(nowMs);
+		return await this.withTx(async (tx) => {
+			const due = (
+				await tx.unsafe<Record<string, unknown>>(
+					`select * from bus.scheduled_messages
+					  where status = 'pending' and deliver_at <= $1::timestamptz
+					  order by deliver_at asc, id asc
+					  for update skip locked`,
+					[nowIso],
+				)
+			).map(normalizePgScheduledRow);
+			if (due.length === 0) return [];
+
+			const delivered: MessageRow[] = [];
+			for (const item of due) {
+				let targetId: string | null = null;
+				let channel = item.channel;
+				let failureError: string | null = null;
+
+				if (/^(all|broadcast|\*)$/i.test(item.to_ref)) {
+					targetId = null;
+				} else if (item.to_ref.startsWith("#") || /^channel:/i.test(item.to_ref)) {
+					targetId = null;
+					channel = normalizeChannel(item.to_ref);
+				} else if (/^host:(.+)$/i.test(item.to_ref)) {
+					const hostName = /^host:(.+)$/i.exec(item.to_ref)![1]!;
+					const hostRows = (
+						await tx.unsafe<SessionRow & { meta?: unknown }>(
+							`select id, name, host, agent, cwd, model, label, activity, status, pid, version, meta,
+							        started_at, last_seen, extract(epoch from (now() - last_seen))::int as age_seconds
+							   from bus.sessions where lower(host) = lower($1) order by last_seen desc`,
+							[hostName],
+						)
+					)
+						.map(normalizePgSession)
+						.filter(alive);
+					if (hostRows.length === 0) failureError = `no live session on host '${hostName}'`;
+					else targetId = hostRows[0]!.id;
+				} else {
+					targetId = item.to_ref;
+				}
+
+				if (failureError) {
+					await tx.unsafe(
+						"update bus.scheduled_messages set status = 'failed', error = $2 where id = $1 and status = 'pending'",
+						[item.id, failureError],
+					);
+					continue;
+				}
+
+				let threadId: number | null = null;
+				if (item.reply_to !== null) {
+					const p = await tx.unsafe<{ id: string; thread_id: string | null }>(
+						"select id, thread_id from bus.messages where id = $1",
+						[item.reply_to],
+					);
+					threadId = p[0] ? (p[0].thread_id !== null ? Number(p[0].thread_id) : Number(p[0].id)) : item.reply_to;
+				}
+
+				const ins = await tx.unsafe<MessageRow>(
+					`insert into bus.messages (from_id, from_name, to_id, kind, text, reply_to, channel, thread_id, labels, meta)
+					 values ($1, $2, $3, $4, $5, $6, $7, $8, $9::text::jsonb, $10::text::jsonb)
+					 returning id, ts, from_id, from_name, to_id, kind, text, reply_to, channel, thread_id, labels, meta`,
+					[
+						item.from_id,
+						item.from_name,
+						targetId,
+						item.kind,
+						item.text,
+						item.reply_to,
+						channel,
+						threadId,
+						JSON.stringify(item.labels),
+						JSON.stringify({ ...item.meta, scheduled_id: item.id }),
+					],
+				);
+				const msg = numeric(ins[0]!);
+				await tx.unsafe(
+					"update bus.scheduled_messages set status = 'delivered', delivered_message_id = $2 where id = $1 and status = 'pending'",
+					[item.id, msg.id],
+				);
+				delivered.push(msg);
+			}
+			return delivered;
+		});
+	}
+
 	async pruneAll(days = 14): Promise<PruneReport> {
 		const msgRows = await this.query<{ id: string }>(
 			`delete from bus.messages where ts < now() - ($1 || ' days')::interval returning id`,
@@ -885,7 +1143,20 @@ export class PostgresBusStore implements BusStore {
 			  returning id`,
 			[String(days)],
 		);
-		return { messages: msgRows.length, tasks: taskRows.length, scheduled: 0, reactions: 0, blobs: 0 };
+		const schedRows = await this.query<{ id: string }>(
+			`delete from bus.scheduled_messages
+			  where status in ('delivered', 'cancelled', 'failed')
+			    and deliver_at < now() - ($1 || ' days')::interval
+			  returning id`,
+			[String(days)],
+		);
+		return {
+			messages: msgRows.length,
+			tasks: taskRows.length,
+			scheduled: schedRows.length,
+			reactions: 0,
+			blobs: 0,
+		};
 	}
 
 	async prune(days = 14): Promise<number> {
@@ -912,10 +1183,11 @@ export class PostgresBusStore implements BusStore {
 	}
 
 	async stats(): Promise<BusStats> {
-		const rows = await this.query<{ sessions: string; messages: string; tasks?: string }>(
+		const rows = await this.query<{ sessions: string; messages: string; tasks?: string; pending_scheduled?: string }>(
 			`select (select count(*) from bus.sessions) as sessions,
 			        (select count(*) from bus.messages) as messages,
-			        (select count(*) from bus.tasks) as tasks`,
+			        (select count(*) from bus.tasks) as tasks,
+			        (select count(*) from bus.scheduled_messages where status = 'pending') as pending_scheduled`,
 		);
 		const row = rows[0];
 		const live = (await this.listSessions(500)).length;
@@ -924,6 +1196,7 @@ export class PostgresBusStore implements BusStore {
 			live,
 			messages: Number(row?.messages ?? 0),
 			tasks: row?.tasks !== undefined ? Number(row.tasks) : undefined,
+			pending_scheduled: row?.pending_scheduled !== undefined ? Number(row.pending_scheduled) : undefined,
 		};
 	}
 }

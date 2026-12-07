@@ -95,11 +95,12 @@ async function runTwoAgentExchange(
 
 		const list = await claude.request("tools/list");
 		const toolNames = (list.result as { tools: { name: string }[] }).tools.map((t) => t.name);
-		expect(toolNames).toHaveLength(6);
+		expect(toolNames).toHaveLength(7);
 		expect(toolNames).toContain("peer_sessions");
 		expect(toolNames).toContain("peer_send");
 		expect(toolNames).toContain("peer_receive");
 		expect(toolNames).toContain("peer_tasks");
+		expect(toolNames).toContain("peer_schedule");
 
 		await claude.request("tools/call", { name: "peer_label", arguments: { label: "refactoring auth" } });
 
@@ -276,9 +277,9 @@ for (const backend of ["sqlite", "md"] as const) {
 				await bob.request("initialize", {});
 				await charlie.request("initialize", {});
 
-				// Confirm zero new MCP tools added in Slice 2 (still 6 tools)
+				// Confirm tool count in current slice (7 tools: +peer_tasks +peer_schedule)
 				const list = await alice.request("tools/list");
-				expect((list.result as { tools: unknown[] }).tools).toHaveLength(6);
+				expect((list.result as { tools: unknown[] }).tools).toHaveLength(7);
 
 				// Unified peer_label: set label then channels -> label is preserved
 				await bob.request("tools/call", { name: "peer_label", arguments: { label: "auth work" } });
@@ -325,6 +326,59 @@ for (const backend of ["sqlite", "md"] as const) {
 				});
 				expect((badUnread.result as { isError?: boolean }).isError).toBe(true);
 				expect((badUnread.result as { content: { text: string }[] }).content[0]!.text).toContain("unread_only");
+			} finally {
+				await alice.close();
+				await bob.close();
+				await charlie.close();
+			}
+		});
+
+		test("peer_schedule & peer_send deliver_in_seconds enforce ownership scoping and DM privacy", async () => {
+			const dir = makeTempDir();
+			const path = backend === "sqlite" ? join(dir, "bus.sqlite") : join(dir, "bus.md");
+			const alice = new McpClient(process.execPath, [BUS_TS_BIN, "mcp", "--backend", backend, "--path", path, "--agent", "agy", "--name", "alice"]);
+			const bob = new McpClient(process.execPath, [BUS_TS_BIN, "mcp", "--backend", backend, "--path", path, "--agent", "codex", "--name", "bob"]);
+			const charlie = new McpClient(process.execPath, [BUS_TS_BIN, "mcp", "--backend", backend, "--path", path, "--agent", "claude-code", "--name", "charlie"]);
+
+			try {
+				await alice.request("initialize", {});
+				await bob.request("initialize", {});
+				await charlie.request("initialize", {});
+
+				// Schedule via peer_send shorthand
+				const s1 = await alice.request("tools/call", {
+					name: "peer_send",
+					arguments: { to: "bob", text: "private scheduled dm", deliver_in_seconds: 300 },
+				});
+				const s1Text = (s1.result as { content: { text: string }[] }).content[0]!.text;
+				expect(s1Text).toContain("scheduled #1");
+
+				// Alice sees it in list; Charlie does NOT
+				const aliceList = await alice.request("tools/call", {
+					name: "peer_schedule",
+					arguments: { action: "list" },
+				});
+				expect((aliceList.result as { content: { text: string }[] }).content[0]!.text).toContain("private scheduled dm");
+
+				const charlieList = await charlie.request("tools/call", {
+					name: "peer_schedule",
+					arguments: { action: "list" },
+				});
+				expect((charlieList.result as { content: { text: string }[] }).content[0]!.text).not.toContain("private scheduled dm");
+
+				// Charlie cannot cancel Alice's schedule; Alice can
+				const charlieCancel = await charlie.request("tools/call", {
+					name: "peer_schedule",
+					arguments: { action: "cancel", id: 1 },
+				});
+				expect((charlieCancel.result as { isError?: boolean }).isError).toBe(true);
+
+				const aliceCancel = await alice.request("tools/call", {
+					name: "peer_schedule",
+					arguments: { action: "cancel", id: 1 },
+				});
+				expect((aliceCancel.result as { isError?: boolean }).isError).toBeUndefined();
+				expect((aliceCancel.result as { content: { text: string }[] }).content[0]!.text).toContain("cancelled scheduled #1");
 			} finally {
 				await alice.close();
 				await bob.close();

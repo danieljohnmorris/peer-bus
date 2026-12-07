@@ -22,7 +22,7 @@ import {
 	resolveLocalAgySessionById,
 	updateAgySessionLabel,
 } from "./agy.ts";
-import { formatMessage, formatRoster, formatTaskDetail, formatTasks } from "./format.ts";
+import { formatMessage, formatRoster, formatScheduled, formatTaskDetail, formatTasks } from "./format.ts";
 import { lineSplitter } from "./protocol.ts";
 import {
 	BusError,
@@ -31,6 +31,7 @@ import {
 	normalizeChannelList,
 	type Identity,
 	type Kind,
+	type ScheduledStatus,
 	type TaskFilterStatus,
 } from "./store/index.ts";
 
@@ -46,7 +47,7 @@ const DEFAULT_PROTOCOL_VERSION = "2024-11-05";
 const SERVER_INFO = { name: "peer-bus", version: "1.3.0" };
 const SERVER_INSTRUCTIONS =
 	"You are connected to peer-bus, a shared message bus, live roster, and claimable task queue for coding agent sessions (Claude Code, Codex, Cursor, OpenCode, Antigravity/agy, VS Code, Claude Desktop, omp, Hermes, T3 Code). " +
-	"Use peer_sessions to see who is online, peer_label to advertise your task and/or subscribe to channels, peer_send/peer_ask (supporting '#channel', labels, and reply_to threads) to coordinate, peer_receive (supporting channel/thread_id/labels/search filters) to read traffic, and peer_tasks to create/claim/renew/complete/fail shared tasks with leases and dependencies. " +
+	"Use peer_sessions to see who is online, peer_label to advertise your task and/or subscribe to channels, peer_send/peer_ask (supporting '#channel', labels, reply_to threads, and deliver_in_seconds) to coordinate, peer_receive (supporting channel/thread_id/labels/search filters) to read traffic, peer_tasks to create/claim/renew/complete/fail shared tasks with leases and dependencies, and peer_schedule to create/list/cancel deferred messages. " +
 	"Never send secrets or credentials over the bus.";
 
 const TOOLS = [
@@ -83,6 +84,14 @@ const TOOLS = [
 					type: "object",
 					additionalProperties: { type: "string" },
 					description: "Optional key-value labels (e.g. { kind: 'bug' })",
+				},
+				deliver_in_seconds: {
+					type: "number",
+					description: "Optional delay in seconds (1..2592000) to schedule future delivery instead of sending immediately",
+				},
+				deliver_at: {
+					type: "string",
+					description: "Optional ISO-8601 future timestamp to schedule delivery instead of sending immediately",
 				},
 			},
 		},
@@ -181,6 +190,33 @@ const TOOLS = [
 					description: "Fencing epoch returned by claim (required for renew/complete/fail/release)",
 				},
 				result: { type: "string", description: "Completion summary or failure reason (for complete/fail)" },
+			},
+		},
+	},
+	{
+		name: "peer_schedule",
+		description:
+			"Create, list, or cancel deferred peer-bus messages (stored outside read cursors and materialized automatically when due).",
+		inputSchema: {
+			type: "object",
+			required: ["action"],
+			properties: {
+				action: { type: "string", enum: ["create", "list", "cancel"], description: "Schedule operation" },
+				id: { type: "number", description: "Scheduled message id (for cancel)" },
+				to: { type: "string", description: "Recipient: session name/id, '#channel', 'host:<host>', 'last', or 'all'" },
+				text: { type: "string", description: "Message body (for create)" },
+				kind: { type: "string", enum: ["note", "ask", "reply", "steer"], description: "Message kind (default 'note')" },
+				reply_to: { type: "number", description: "Optional message id to reply to" },
+				channel: { type: "string", description: "Optional channel slug" },
+				labels: { type: "object", additionalProperties: { type: "string" }, description: "Optional key-value labels" },
+				deliver_in_seconds: { type: "number", description: "Delay in seconds (1..2592000)" },
+				deliver_at: { type: "string", description: "ISO-8601 future timestamp" },
+				status: {
+					type: "string",
+					enum: ["pending", "delivered", "cancelled", "failed", "all"],
+					description: "Status filter for list (default 'pending')",
+				},
+				limit: { type: "number", description: "Max rows to return (default 50)" },
 			},
 		},
 	},
@@ -344,6 +380,8 @@ export function runMcpServer(argv: string[]): Promise<number> {
 						args.labels && typeof args.labels === "object" && !Array.isArray(args.labels)
 							? (args.labels as Record<string, string>)
 							: undefined;
+					const deliverInSeconds = typeof args.deliver_in_seconds === "number" ? args.deliver_in_seconds : undefined;
+					const deliverAt = typeof args.deliver_at === "string" ? args.deliver_at : undefined;
 					if (replyTo !== null) {
 						const original = await store.getMessage(replyTo);
 						let allowed = Boolean(original && canAccessMessage(original));
@@ -371,6 +409,23 @@ export function runMcpServer(argv: string[]): Promise<number> {
 							to = original.from_id;
 						}
 						kind = "reply";
+					}
+					if (deliverInSeconds !== undefined || deliverAt !== undefined) {
+						const sched = await store.scheduleMessage(sender, {
+							to,
+							kind,
+							text,
+							replyTo,
+							channel,
+							labels,
+							deliverInSeconds,
+							deliverAt,
+						});
+						return {
+							content: [
+								{ type: "text", text: `scheduled #${sched.id} ${sched.kind} -> ${sched.to_ref} at ${sched.deliver_at}` },
+							],
+						};
 					}
 					const res = await store.send(sender, to, kind, text, { replyTo, channel, labels });
 					const destLabel =
@@ -573,6 +628,81 @@ export function runMcpServer(argv: string[]): Promise<number> {
 						}
 						default:
 							throw new BusError("validation_error", `unknown peer_tasks action '${action}'`);
+					}
+				}
+				case "peer_schedule": {
+					const action = String(args.action ?? "").trim();
+					switch (action) {
+						case "create": {
+							let sender = me;
+							let to = String(args.to ?? "").trim();
+							let kind = (typeof args.kind === "string" ? args.kind : "note") as Kind;
+							let channel = typeof args.channel === "string" ? args.channel : undefined;
+							const replyTo = typeof args.reply_to === "number" ? args.reply_to : null;
+							const labels =
+								args.labels && typeof args.labels === "object" && !Array.isArray(args.labels)
+									? (args.labels as Record<string, string>)
+									: undefined;
+							if (replyTo !== null) {
+								const original = await store.getMessage(replyTo);
+								let allowed = Boolean(original && canAccessMessage(original));
+								if (!allowed && original && agent === "agy" && original.to_id) {
+									const localTarget = resolveLocalAgySessionById(original.to_id);
+									if (localTarget) {
+										sender = localTarget;
+										allowed = true;
+									}
+								}
+								if (!original || !allowed) throw new BusError("validation_error", `no peer-bus message #${replyTo}`);
+								if (original.to_id === null) {
+									const isBroadcastTo =
+										!to ||
+										/^(all|broadcast|\*)$/i.test(to) ||
+										to.startsWith("#") ||
+										/^channel:/i.test(to);
+									if (isBroadcastTo) {
+										const ch = channel ?? original.channel ?? null;
+										to = ch ? `#${ch}` : "all";
+									}
+									if (!channel && original.channel) channel = original.channel;
+								} else {
+									to = original.from_id;
+								}
+								kind = "reply";
+							}
+							const sched = await store.scheduleMessage(sender, {
+								to,
+								kind,
+								text: String(args.text ?? ""),
+								replyTo,
+								channel,
+								labels,
+								deliverInSeconds: typeof args.deliver_in_seconds === "number" ? args.deliver_in_seconds : undefined,
+								deliverAt: typeof args.deliver_at === "string" ? args.deliver_at : undefined,
+							});
+							return {
+								content: [
+									{
+										type: "text",
+										text: `scheduled #${sched.id} ${sched.kind} -> ${sched.to_ref} at ${sched.deliver_at}`,
+									},
+								],
+							};
+						}
+						case "list": {
+							const status = (typeof args.status === "string" ? args.status : "pending") as ScheduledStatus | "all";
+							const limit = typeof args.limit === "number" ? args.limit : 50;
+							const rows = await store.listScheduled({ status, visibleToId: me.id, limit });
+							return { content: [{ type: "text", text: formatScheduled(rows) }] };
+						}
+						case "cancel": {
+							const id = typeof args.id === "number" ? args.id : undefined;
+							if (id === undefined) throw new BusError("validation_error", "cancel requires id");
+							const row = await store.cancelScheduled(id, me);
+							return { content: [{ type: "text", text: `cancelled scheduled #${row.id}` }] };
+						}
+						default:
+							throw new BusError("validation_error", `unknown peer_schedule action '${action}'`);
 					}
 				}
 				default:

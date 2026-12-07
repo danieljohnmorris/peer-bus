@@ -22,6 +22,7 @@ import {
 	normalizeChannelList,
 	normalizeLabels,
 	parseChannelRef,
+	resolveDeliverAtIso,
 	sleep,
 	taskEffectiveState,
 	taskMatchesFilter,
@@ -36,10 +37,15 @@ import {
 	type HeartbeatOptions,
 	type Identity,
 	type Kind,
+	type ListScheduledOptions,
 	type ListTasksOptions,
 	type MessageFilter,
 	type MessageRow,
+	type PollOptions,
 	type PruneReport,
+	type ScheduleMessageOptions,
+	type ScheduledMessageRow,
+	type ScheduledStatus,
 	type SendOptions,
 	type SendResult,
 	type SessionRow,
@@ -153,6 +159,26 @@ CREATE TABLE IF NOT EXISTS tasks (
 
 CREATE INDEX IF NOT EXISTS tasks_status_lease_idx ON tasks (status, lease_expires_at);
 CREATE INDEX IF NOT EXISTS tasks_channel_idx ON tasks (channel, id);
+
+CREATE TABLE IF NOT EXISTS scheduled_messages (
+  id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+  created_at           TEXT NOT NULL,
+  deliver_at           TEXT NOT NULL,
+  from_id              TEXT NOT NULL,
+  from_name            TEXT NOT NULL,
+  to_ref               TEXT NOT NULL,
+  kind                 TEXT NOT NULL,
+  text                 TEXT NOT NULL,
+  reply_to             INTEGER,
+  channel              TEXT,
+  labels               TEXT NOT NULL DEFAULT '{}',
+  meta                 TEXT NOT NULL DEFAULT '{}',
+  status               TEXT NOT NULL DEFAULT 'pending',
+  delivered_message_id INTEGER,
+  error                TEXT
+);
+
+CREATE INDEX IF NOT EXISTS scheduled_status_deliver_idx ON scheduled_messages (status, deliver_at);
 `;
 
 interface RawSessionRow {
@@ -240,6 +266,47 @@ function parseJsonNumbers(raw: string | null | undefined): number[] {
 		// fall through
 	}
 	return [];
+}
+
+interface RawScheduledRow {
+	id: number;
+	created_at: string;
+	deliver_at: string;
+	from_id: string;
+	from_name: string;
+	to_ref: string;
+	kind: string;
+	text: string;
+	reply_to: number | null;
+	channel: string | null;
+	labels: string;
+	meta: string;
+	status: string;
+	delivered_message_id: number | null;
+	error: string | null;
+}
+
+function toScheduledRow(raw: RawScheduledRow): ScheduledMessageRow {
+	return {
+		id: Number(raw.id),
+		created_at: raw.created_at,
+		deliver_at: raw.deliver_at,
+		from_id: raw.from_id,
+		from_name: raw.from_name,
+		to_ref: raw.to_ref,
+		kind: raw.kind as Kind,
+		text: raw.text,
+		reply_to: raw.reply_to === null || raw.reply_to === undefined ? null : Number(raw.reply_to),
+		channel: raw.channel ?? null,
+		labels: parseJsonLabels(raw.labels),
+		meta: parseJsonObject(raw.meta),
+		status: raw.status as ScheduledStatus,
+		delivered_message_id:
+			raw.delivered_message_id === null || raw.delivered_message_id === undefined
+				? null
+				: Number(raw.delivered_message_id),
+		error: raw.error ?? null,
+	};
 }
 
 function toTaskRow(raw: RawTaskRow): TaskRow {
@@ -598,8 +665,11 @@ export class SqliteBusStore implements BusStore {
 		reader: string,
 		sessionId: string,
 		limit = 25,
-		options: { all?: boolean } = {},
+		options: PollOptions = {},
 	): Promise<MessageRow[]> {
+		if (options.materialize !== false) {
+			await this.materializeDue(options.nowMs);
+		}
 		const cursor = this.db
 			.prepare<{ last_id: number }>("SELECT last_id FROM cursors WHERE reader = ?1 AND session_id = ?2")
 			.get(reader, sessionId);
@@ -643,6 +713,7 @@ export class SqliteBusStore implements BusStore {
 	}
 
 	async recent(sessionId: string, limit = 20, filter?: MessageFilter): Promise<MessageRow[]> {
+		await this.materializeDue();
 		const hasFilter = Boolean(
 			filter &&
 				(filter.channel ||
@@ -1023,6 +1094,256 @@ export class SqliteBusStore implements BusStore {
 		});
 	}
 
+	private getScheduledSync(id: number): ScheduledMessageRow | null {
+		const row = this.db
+			.prepare<RawScheduledRow>(
+				`SELECT id, created_at, deliver_at, from_id, from_name, to_ref, kind, text,
+				        reply_to, channel, labels, meta, status, delivered_message_id, error
+				   FROM scheduled_messages WHERE id = ?1`,
+			)
+			.get(id);
+		return row ? toScheduledRow(row) : null;
+	}
+
+	async scheduleMessage(
+		me: { id: string; name: string },
+		options: ScheduleMessageOptions,
+	): Promise<ScheduledMessageRow> {
+		const kind = (options.kind ?? "note") as Kind;
+		if (!KINDS.includes(kind)) throw new BusError("validation_error", `unknown kind '${kind}'`);
+		const body = options.text?.trim();
+		if (!body) throw new BusError("validation_error", "empty message");
+		const ref = (options.to ?? "").trim();
+		if (!ref) throw new BusError("validation_error", "schedule needs a recipient");
+
+		const nowMs = options.nowMs ?? Date.now();
+		const createdAt = canonicalIso(nowMs);
+		const deliverAt = resolveDeliverAtIso({
+			deliverInSeconds: options.deliverInSeconds,
+			deliverAt: options.deliverAt,
+			nowMs,
+		});
+
+		const channelFromTo = parseChannelRef(ref);
+		const channelFromOpt = normalizeChannel(options.channel);
+		if (channelFromTo && channelFromOpt && channelFromTo !== channelFromOpt) {
+			throw new BusError(
+				"validation_error",
+				`conflicting channels: target '#${channelFromTo}' vs channel '${channelFromOpt}'`,
+			);
+		}
+		let channel: string | null = channelFromTo ?? channelFromOpt;
+		const labels = normalizeLabels(options.labels);
+
+		const replyTo = options.replyTo ?? null;
+		if (replyTo !== null) {
+			const parent = await this.getMessage(replyTo);
+			if (!parent) throw new BusError("validation_error", `reply_to message #${replyTo} does not exist`);
+			if (channel === null && parent.channel) channel = parent.channel;
+		}
+
+		// Eager target resolution for direct recipients & 'last'
+		let canonicalToRef: string;
+		if (channelFromTo !== null) {
+			canonicalToRef = `#${channelFromTo}`;
+		} else if (/^(all|broadcast|\*)$/i.test(ref)) {
+			canonicalToRef = channel ? `#${channel}` : "all";
+		} else if (/^host:(.+)$/i.test(ref)) {
+			canonicalToRef = ref;
+		} else if (/^last$/i.test(ref)) {
+			const other = await this.lastCounterpart(me.id);
+			if (!other) throw new BusError("validation_error", "no previous counterpart to reply to");
+			canonicalToRef = other.id;
+		} else {
+			const matches = await this.findSessions(ref);
+			const exact = matches.filter((s) => s.id === ref || s.name.toLowerCase() === ref.toLowerCase());
+			if (exact.length !== 1 && matches.length > 1) {
+				throw new BusError(
+					"validation_error",
+					`'${ref}' is ambiguous: ${matches.map((s) => `${s.name} (${s.id.slice(0, 8)})`).join(", ")}`,
+				);
+			}
+			const chosen = exact[0] ?? matches[0];
+			if (chosen) {
+				canonicalToRef = chosen.id;
+			} else {
+				const participant = this.findParticipant(ref);
+				if (!participant) {
+					const roster = await this.listSessions(10);
+					throw new BusError(
+						"validation_error",
+						`no session matches '${ref}'. Roster: ${roster.map((s) => s.name).join(", ") || "(empty)"}`,
+					);
+				}
+				canonicalToRef = participant.id;
+			}
+		}
+
+		return this.runImmediateSync(() => {
+			const res = this.db
+				.prepare(
+					`INSERT INTO scheduled_messages (created_at, deliver_at, from_id, from_name, to_ref, kind, text,
+					                                 reply_to, channel, labels, meta, status, delivered_message_id, error)
+					 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'pending', NULL, NULL)`,
+				)
+				.run(
+					createdAt,
+					deliverAt,
+					me.id,
+					me.name,
+					canonicalToRef,
+					kind,
+					body,
+					replyTo,
+					channel,
+					JSON.stringify(labels),
+					JSON.stringify(options.meta ?? {}),
+				);
+			return this.getScheduledSync(Number(res.lastInsertRowid))!;
+		});
+	}
+
+	async listScheduled(options: ListScheduledOptions = {}): Promise<ScheduledMessageRow[]> {
+		const status = options.status ?? "pending";
+		const limit = Math.max(1, Math.min(500, options.limit ?? 100));
+		const rows = this.db
+			.prepare<RawScheduledRow>(
+				`SELECT id, created_at, deliver_at, from_id, from_name, to_ref, kind, text,
+				        reply_to, channel, labels, meta, status, delivered_message_id, error
+				   FROM scheduled_messages
+				  ORDER BY deliver_at ASC, id ASC`,
+			)
+			.all()
+			.map(toScheduledRow);
+		return rows
+			.filter((r) => {
+				if (status !== "all" && r.status !== status) return false;
+				if (options.fromId && r.from_id !== options.fromId) return false;
+				if (options.visibleToId && r.from_id !== options.visibleToId && r.to_ref !== options.visibleToId) {
+					return false;
+				}
+				return true;
+			})
+			.slice(0, limit);
+	}
+
+	async cancelScheduled(
+		id: number,
+		me: { id: string; name: string },
+		options: { force?: boolean } = {},
+	): Promise<ScheduledMessageRow> {
+		return this.runImmediateSync(() => {
+			const row = this.getScheduledSync(id);
+			if (!row) throw new BusError("validation_error", `scheduled message #${id} not found`);
+			if (!options.force && row.from_id !== me.id) {
+				throw new BusError("validation_error", `scheduled message #${id} not found`);
+			}
+			if (row.status === "cancelled") return row;
+			if (row.status !== "pending") {
+				throw new BusError("validation_error", `cannot cancel scheduled message #${id}: already ${row.status}`);
+			}
+			this.db.prepare("UPDATE scheduled_messages SET status = 'cancelled' WHERE id = ?1").run(id);
+			return this.getScheduledSync(id)!;
+		});
+	}
+
+	async materializeDue(nowMs = Date.now()): Promise<MessageRow[]> {
+		const nowIso = canonicalIso(nowMs);
+		return this.runImmediateSync(() => {
+			const due = this.db
+				.prepare<RawScheduledRow>(
+					`SELECT id, created_at, deliver_at, from_id, from_name, to_ref, kind, text,
+					        reply_to, channel, labels, meta, status, delivered_message_id, error
+					   FROM scheduled_messages
+					  WHERE status = 'pending' AND deliver_at <= ?1
+					  ORDER BY deliver_at ASC, id ASC`,
+				)
+				.all(nowIso)
+				.map(toScheduledRow);
+			if (due.length === 0) return [];
+
+			const delivered: MessageRow[] = [];
+			for (const item of due) {
+				let targetId: string | null = null;
+				let channel = item.channel;
+				let failureError: string | null = null;
+
+				if (/^(all|broadcast|\*)$/i.test(item.to_ref)) {
+					targetId = null;
+				} else if (item.to_ref.startsWith("#") || /^channel:/i.test(item.to_ref)) {
+					targetId = null;
+					channel = normalizeChannel(item.to_ref);
+				} else if (/^host:(.+)$/i.test(item.to_ref)) {
+					const hostName = /^host:(.+)$/i.exec(item.to_ref)![1]!;
+					const hostRows = this.db
+						.prepare<RawSessionRow>(
+							`SELECT id, name, host, agent, cwd, model, label, activity, status, pid, version, started_at, last_seen, meta
+							   FROM sessions WHERE lower(host) = lower(?1) ORDER BY last_seen DESC`,
+						)
+						.all(hostName)
+						.map((r) => toSessionRow(r, nowMs))
+						.filter(alive);
+					if (hostRows.length === 0) {
+						failureError = `no live session on host '${hostName}'`;
+					} else {
+						targetId = hostRows[0]!.id;
+					}
+				} else {
+					// Eagerly resolved canonical session_id — deliver even if currently offline
+					targetId = item.to_ref;
+				}
+
+				if (failureError) {
+					this.db
+						.prepare("UPDATE scheduled_messages SET status = 'failed', error = ?2 WHERE id = ?1 AND status = 'pending'")
+						.run(item.id, failureError);
+					continue;
+				}
+
+				let threadId: number | null = null;
+				if (item.reply_to !== null) {
+					const parent = this.db
+						.prepare<{ id: number; thread_id: number | null }>("SELECT id, thread_id FROM messages WHERE id = ?1")
+						.get(item.reply_to);
+					threadId = parent ? (parent.thread_id ?? parent.id) : item.reply_to;
+				}
+
+				const ins = this.db
+					.prepare(
+						`INSERT INTO messages (ts, from_id, from_name, to_id, kind, text, reply_to, channel, thread_id, labels, meta)
+						 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`,
+					)
+					.run(
+						nowIso,
+						item.from_id,
+						item.from_name,
+						targetId,
+						item.kind,
+						item.text,
+						item.reply_to,
+						channel,
+						threadId,
+						JSON.stringify(item.labels),
+						JSON.stringify({ ...item.meta, scheduled_id: item.id }),
+					);
+				const newId = Number(ins.lastInsertRowid);
+				this.db
+					.prepare(
+						"UPDATE scheduled_messages SET status = 'delivered', delivered_message_id = ?2 WHERE id = ?1 AND status = 'pending'",
+					)
+					.run(item.id, newId);
+				const rawMsg = this.db
+					.prepare<RawMessageRow>(
+						`SELECT id, ts, from_id, from_name, to_id, kind, text, reply_to, channel, thread_id, labels, meta
+						   FROM messages WHERE id = ?1`,
+					)
+					.get(newId);
+				if (rawMsg) delivered.push(toMessageRow(rawMsg));
+			}
+			return delivered;
+		});
+	}
+
 	async pruneAll(days = 14): Promise<PruneReport> {
 		const cutoff = canonicalIso(Date.now() - days * 86400 * 1000);
 		return this.runImmediateSync(() => {
@@ -1043,10 +1364,16 @@ export class SqliteBusStore implements BusStore {
 					removedTasks += Number(delTask.run(task.id).changes ?? 0);
 				}
 			}
+			const schedRes = this.db
+				.prepare(
+					`DELETE FROM scheduled_messages
+					  WHERE status IN ('delivered', 'cancelled', 'failed') AND deliver_at < ?1`,
+				)
+				.run(cutoff);
 			return {
 				messages: Number(msgRes.changes ?? 0),
 				tasks: removedTasks,
-				scheduled: 0,
+				scheduled: Number(schedRes.changes ?? 0),
 				reactions: 0,
 				blobs: 0,
 			};
@@ -1097,6 +1424,19 @@ export class SqliteBusStore implements BusStore {
 			if (eff === "ready" || eff === "blocked") openTasks++;
 			else if (eff === "claimed") claimedTasks++;
 		}
-		return { sessions, live, messages, tasks: allTasks.length, open_tasks: openTasks, claimed_tasks: claimedTasks };
+		const pendingScheduled = Number(
+			this.db
+				.prepare<{ c: number }>("SELECT COUNT(*) AS c FROM scheduled_messages WHERE status = 'pending'")
+				.get()?.c ?? 0,
+		);
+		return {
+			sessions,
+			live,
+			messages,
+			tasks: allTasks.length,
+			open_tasks: openTasks,
+			claimed_tasks: claimedTasks,
+			pending_scheduled: pendingScheduled,
+		};
 	}
 }
