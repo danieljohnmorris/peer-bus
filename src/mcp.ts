@@ -22,6 +22,7 @@ import {
 	resolveLocalAgySessionById,
 	updateAgySessionLabel,
 } from "./agy.ts";
+import { resolveActiveClaudeSession, updateClaudeSessionLabel } from "./claude.ts";
 import { formatAttachmentPreview, prepareAttachments, type AttachmentInput } from "./attachments.ts";
 import { formatMessage, formatRoster, formatScheduled, formatTaskDetail, formatTasks } from "./format.ts";
 import { lineSplitter } from "./protocol.ts";
@@ -402,12 +403,37 @@ export function runMcpServer(argv: string[]): Promise<number> {
 		return registerPromise;
 	}
 
+	async function retireFallbackIdentity(): Promise<void> {
+		if (beatTimer) {
+			clearInterval(beatTimer);
+			beatTimer = null;
+		}
+		if (registered) {
+			registered = false;
+			registerPromise = null;
+			try {
+				await store.setStatus(defaultIdentity.id, "offline");
+			} catch {
+				// best effort
+			}
+		}
+	}
+
 	async function resolveCallerIdentity(): Promise<{ identity: Identity; reader: string }> {
 		if (hookManaged && agent === "agy") {
 			const bound = resolveActiveAgySession(cwd);
 			if (bound) {
 				await ensureMigrated();
+				await retireFallbackIdentity();
 				return { identity: bound, reader: "agy" };
+			}
+		}
+		if (hookManaged && agent === "claude-code") {
+			const bound = resolveActiveClaudeSession(cwd);
+			if (bound) {
+				await ensureMigrated();
+				await retireFallbackIdentity();
+				return { identity: bound, reader: "claude" };
 			}
 		}
 		await ensureRegistered();
@@ -684,6 +710,7 @@ export function runMcpServer(argv: string[]): Promise<number> {
 						currentLabel = String(args.label ?? "").trim() || null;
 						await store.heartbeat(me, { label: currentLabel });
 						updateAgySessionLabel(me.id, currentLabel);
+						updateClaudeSessionLabel(me.id, currentLabel);
 						parts.push(`label = ${currentLabel ?? "(cleared)"}`);
 					}
 					if (hasChannels) {

@@ -23,6 +23,7 @@ export type BusErrorCode =
 	| "validation_error";
 
 export type ApprovalPolicy = "any_peer" | "human_only";
+export type ClaudeSteerMode = "context" | "deny";
 
 export class BusError extends Error {
 	readonly code: BusErrorCode;

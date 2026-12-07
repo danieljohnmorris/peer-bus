@@ -1211,6 +1211,150 @@ function removeAgyExtras(homeDir: string, dryRun: boolean): { ok: boolean; remov
 	return { ok: true, removedAny };
 }
 
+// ── Claude Code (`~/.claude/settings.json`) lifecycle hooks helpers ──────────
+
+const CLAUDE_HOOK_EVENTS = ["SessionStart", "UserPromptSubmit", "PreToolUse", "Stop"] as const;
+
+export function claudeSettingsPath(homeDir: string): string {
+	return join(homeDir, ".claude", "settings.json");
+}
+
+function isPeerBusClaudeHookCommand(command: unknown): boolean {
+	if (typeof command !== "string") return false;
+	return /\bhook\s+claude\b/.test(command) && /(peer-bus|bus\.js|bus\.ts)/i.test(command);
+}
+
+function buildClaudePreToolCommand(
+	command: string,
+	cliBaseArgs: string[],
+	platform: NodeJS.Platform,
+): string {
+	const fastCmd = [command, ...cliBaseArgs, "hook", "claude", "--fast-pretool"].map(shellQuote).join(" ");
+	if (platform === "win32") return fastCmd;
+	return `[ -d "\${PEER_BUS_STATE_DIR:-$HOME/.peer-bus}/claude/steer" ] && [ -n "$(ls -A "\${PEER_BUS_STATE_DIR:-$HOME/.peer-bus}/claude/steer" 2>/dev/null)" ] && exec ${fastCmd} || printf '{}\\n'`;
+}
+
+function stripPeerBusHandlersFromEventArray(rawEntries: unknown): { kept: unknown[]; hadPeerBus: boolean } {
+	if (!Array.isArray(rawEntries)) return { kept: [], hadPeerBus: false };
+	const kept: unknown[] = [];
+	let hadPeerBus = false;
+	for (const entry of rawEntries) {
+		if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+			kept.push(entry);
+			continue;
+		}
+		const obj = entry as Record<string, unknown>;
+		if (Array.isArray(obj.hooks)) {
+			const remainingHandlers = obj.hooks.filter((h) => {
+				if (h && typeof h === "object" && !Array.isArray(h) && isPeerBusClaudeHookCommand((h as Record<string, unknown>).command)) {
+					hadPeerBus = true;
+					return false;
+				}
+				return true;
+			});
+			if (remainingHandlers.length > 0) {
+				kept.push(remainingHandlers.length === obj.hooks.length ? entry : { ...obj, hooks: remainingHandlers });
+			}
+			continue;
+		}
+		if (isPeerBusClaudeHookCommand(obj.command)) {
+			hadPeerBus = true;
+			continue;
+		}
+		kept.push(entry);
+	}
+	return { kept, hadPeerBus };
+}
+
+function setupClaudeHooks(
+	homeDir: string,
+	command: string,
+	cliBaseArgs: string[],
+	storeArgs: string[],
+	platform: NodeJS.Platform,
+	dryRun: boolean,
+): { ok: boolean; changed: boolean; error?: string } {
+	const settingsPath = claudeSettingsPath(homeDir);
+	const loaded = readJsonObject(settingsPath);
+	if (!loaded.ok) return { ok: false, changed: false, error: loaded.error };
+
+	const hookCmd = [command, ...cliBaseArgs, "hook", "claude", ...storeArgs].map(shellQuote).join(" ");
+	const preToolCmd = buildClaudePreToolCommand(command, cliBaseArgs, platform);
+	const desiredByEvent: Record<(typeof CLAUDE_HOOK_EVENTS)[number], Record<string, unknown>> = {
+		SessionStart: { hooks: [{ type: "command", command: hookCmd, timeout: 10 }] },
+		UserPromptSubmit: { hooks: [{ type: "command", command: hookCmd, timeout: 10 }] },
+		PreToolUse: { matcher: ".*", hooks: [{ type: "command", command: preToolCmd, timeout: 5 }] },
+		Stop: { hooks: [{ type: "command", command: hookCmd, timeout: 10 }] },
+	};
+
+	const existingHooks =
+		loaded.data.hooks && typeof loaded.data.hooks === "object" && !Array.isArray(loaded.data.hooks)
+			? (loaded.data.hooks as Record<string, unknown>)
+			: {};
+
+	const nextHooks: Record<string, unknown> = { ...existingHooks };
+	let changed = false;
+
+	for (const eventName of CLAUDE_HOOK_EVENTS) {
+		const { kept } = stripPeerBusHandlersFromEventArray(existingHooks[eventName]);
+		const nextEventArr = [...kept, desiredByEvent[eventName]];
+		if (!deepEqual(existingHooks[eventName], nextEventArr)) {
+			changed = true;
+		}
+		nextHooks[eventName] = nextEventArr;
+	}
+
+	if (changed && !dryRun) {
+		const nextSettings = { ...loaded.data, hooks: nextHooks };
+		writeAtomic(settingsPath, `${JSON.stringify(nextSettings, null, 2)}\n`);
+	}
+
+	return { ok: true, changed };
+}
+
+function removeClaudeHooks(homeDir: string, dryRun: boolean): { ok: boolean; removedAny: boolean; error?: string } {
+	const settingsPath = claudeSettingsPath(homeDir);
+	if (!existsSync(settingsPath)) return { ok: true, removedAny: false };
+	const loaded = readJsonObject(settingsPath);
+	if (!loaded.ok) return { ok: false, removedAny: false, error: loaded.error };
+
+	const existingHooks = loaded.data.hooks;
+	if (!existingHooks || typeof existingHooks !== "object" || Array.isArray(existingHooks)) {
+		return { ok: true, removedAny: false };
+	}
+
+	const nextHooks: Record<string, unknown> = { ...(existingHooks as Record<string, unknown>) };
+	let removedAny = false;
+	for (const [eventName, rawArr] of Object.entries(nextHooks)) {
+		const { kept, hadPeerBus } = stripPeerBusHandlersFromEventArray(rawArr);
+		if (hadPeerBus) {
+			removedAny = true;
+			if (kept.length === 0) delete nextHooks[eventName];
+			else nextHooks[eventName] = kept;
+		}
+	}
+
+	if (removedAny && !dryRun) {
+		const nextSettings = { ...loaded.data };
+		if (Object.keys(nextHooks).length === 0) delete nextSettings.hooks;
+		else nextSettings.hooks = nextHooks;
+		writeAtomic(settingsPath, `${JSON.stringify(nextSettings, null, 2)}\n`);
+	}
+
+	return { ok: true, removedAny };
+}
+
+function inspectClaudeHooksInstalled(homeDir: string): boolean {
+	const settingsPath = claudeSettingsPath(homeDir);
+	if (!existsSync(settingsPath)) return false;
+	const loaded = readJsonObject(settingsPath);
+	if (!loaded.ok) return false;
+	const hooks = loaded.data.hooks;
+	if (!hooks || typeof hooks !== "object" || Array.isArray(hooks)) return false;
+	const obj = hooks as Record<string, unknown>;
+	return CLAUDE_HOOK_EVENTS.every((ev) => stripPeerBusHandlersFromEventArray(obj[ev]).hadPeerBus);
+}
+
 // ── omp symlink helpers ──────────────────────────────────────────────────────
 
 function inspectPath(filePath: string): { exists: boolean; isSymlink: boolean; target?: string } {
@@ -1400,16 +1544,39 @@ export function runSetup(options: SetupOptions = {}, envInput?: SetupEnv): Setup
 			case "omp":
 				res = setupOmp(configPath, env.packageRoot, spec.ephemeral && spec.mode !== "local", dryRun);
 				break;
-			case "claude-code":
+			case "claude-code": {
+				let resolvedCmd = spec.command;
+				const claudeMcpArgs = [...spec.baseArgs, "--agent", harness, "--hook-managed", ...storeSel.mcpArgs, ...envArgs];
 				res = upsertJsonMcp(
 					harness,
 					configPath,
 					"mcpServers",
-					(prev) => ({ type: "stdio", command: commandForEntry(prev, preservedScopedPg), args: mcpArgs }),
+					(prev) => {
+						resolvedCmd = commandForEntry(prev, preservedScopedPg);
+						return { type: "stdio", command: resolvedCmd, args: claudeMcpArgs };
+					},
 					dryRun,
 					storeSel.hasExplicit,
 				);
+				if (res.status !== "error") {
+					const hooksRes = setupClaudeHooks(
+						env.homeDir,
+						resolvedCmd,
+						spec.cliBaseArgs,
+						[...storeSel.mcpArgs, ...envArgs],
+						env.platform,
+						dryRun,
+					);
+					if (!hooksRes.ok) {
+						res = { harness, configPath: claudeSettingsPath(env.homeDir), status: "error", detail: hooksRes.error! };
+					} else if (res.status === "unchanged" && hooksRes.changed) {
+						res = { ...res, status: "updated", detail: dryRun ? "would update claude-code hooks" : "updated claude-code hooks" };
+					} else if (res.status === "configured" || res.status === "updated") {
+						res = { ...res, detail: `${res.detail} + hooks` };
+					}
+				}
 				break;
+			}
 			case "cursor":
 			case "claude-desktop":
 				res = upsertJsonMcp(
@@ -1529,7 +1696,25 @@ export function runUninstall(
 			case "omp":
 				res = removeOmp(configPath, dryRun);
 				break;
-			case "claude-code":
+			case "claude-code": {
+				res = removeJsonMcp(harness, configPath, "mcpServers", dryRun);
+				if (res.status !== "error") {
+					const hooksRes = removeClaudeHooks(env.homeDir, dryRun);
+					if (!hooksRes.ok) {
+						res = { harness, configPath: claudeSettingsPath(env.homeDir), status: "error", detail: hooksRes.error! };
+					} else if (hooksRes.removedAny && res.status === "skipped") {
+						res = {
+							harness,
+							configPath: claudeSettingsPath(env.homeDir),
+							status: "removed",
+							detail: dryRun ? "would remove claude-code hooks" : "removed claude-code hooks",
+						};
+					} else if (hooksRes.removedAny && res.status === "removed") {
+						res = { ...res, detail: `${res.detail} + hooks` };
+					}
+				}
+				break;
+			}
 			case "cursor":
 			case "claude-desktop":
 				res = removeJsonMcp(harness, configPath, "mcpServers", dryRun);
@@ -1679,6 +1864,11 @@ function inspectHarnessHealth(
 	const command = typeof entry.command === "string" ? entry.command : undefined;
 	const args = Array.isArray(entry.args) ? (entry.args as string[]) : undefined;
 	const check = checkCommandHealth(command, args, which);
+	if (harness === "claude-code" && check.healthy) {
+		const hasHooks = inspectClaudeHooksInstalled(homeDir);
+		const suffix = hasHooks ? " (+ hooks)" : " (no lifecycle hooks — re-run peer-bus setup)";
+		return { harness, configPath, detected: true, configured: true, healthy: true, detail: `${check.detail}${suffix}` };
+	}
 	if (harness === "agy" && check.healthy) {
 		const loadedHooks = readJsonObject(agyHooksPath(homeDir));
 		const hasHooks = loadedHooks.ok && Boolean(loadedHooks.data["peer-bus"]);

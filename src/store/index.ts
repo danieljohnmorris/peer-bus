@@ -15,7 +15,7 @@ import { STATE_DIR } from "../protocol.ts";
 import { MarkdownBusStore } from "./md.ts";
 import { PostgresBusStore, hasEnvFileUrl } from "./postgres.ts";
 import { SqliteBusStore } from "./sqlite.ts";
-import type { ApprovalPolicy, BackendKind, BusStore } from "./types.ts";
+import type { ApprovalPolicy, BackendKind, BusStore, ClaudeSteerMode } from "./types.ts";
 
 export * from "./types.ts";
 export { MarkdownBusStore } from "./md.ts";
@@ -62,9 +62,17 @@ function normalizeApprovalPolicy(value?: string): ApprovalPolicy | undefined {
 	return undefined;
 }
 
+function normalizeClaudeSteerMode(value?: string): ClaudeSteerMode | undefined {
+	const v = value?.trim().toLowerCase();
+	if (!v) return undefined;
+	if (v === "context" || v === "allow" || v === "non-blocking" || v === "nudge") return "context";
+	if (v === "deny" || v === "block" || v === "strict") return "deny";
+	return undefined;
+}
+
 export function readPersistedStoreConfig(
 	homeDir?: string,
-): { backend?: BackendKind; path?: string; approvalPolicy?: ApprovalPolicy } | null {
+): { backend?: BackendKind; path?: string; approvalPolicy?: ApprovalPolicy; claudeSteerMode?: ClaudeSteerMode } | null {
 	const file = storeConfigFilePath(homeDir);
 	if (!existsSync(file)) return null;
 	try {
@@ -75,8 +83,10 @@ export function readPersistedStoreConfig(
 		const path = typeof obj.path === "string" && obj.path.trim() ? obj.path.trim() : undefined;
 		const approvalPolicy =
 			typeof obj.approvalPolicy === "string" ? normalizeApprovalPolicy(obj.approvalPolicy) : undefined;
-		if (!backend && !path && !approvalPolicy) return null;
-		return { backend, path, approvalPolicy };
+		const claudeSteerMode =
+			typeof obj.claudeSteerMode === "string" ? normalizeClaudeSteerMode(obj.claudeSteerMode) : undefined;
+		if (!backend && !path && !approvalPolicy && !claudeSteerMode) return null;
+		return { backend, path, approvalPolicy, claudeSteerMode };
 	} catch {
 		return null;
 	}
@@ -86,6 +96,12 @@ export function resolveApprovalPolicy(homeDir?: string): ApprovalPolicy {
 	const fromEnv = normalizeApprovalPolicy(env("PEER_BUS_APPROVAL_POLICY", "OMP_PEER_BUS_APPROVAL_POLICY"));
 	if (fromEnv) return fromEnv;
 	return readPersistedStoreConfig(homeDir)?.approvalPolicy ?? "any_peer";
+}
+
+export function resolveClaudeSteerMode(homeDir?: string): ClaudeSteerMode {
+	const fromEnv = normalizeClaudeSteerMode(env("PEER_BUS_CLAUDE_STEER_MODE", "OMP_PEER_BUS_CLAUDE_STEER_MODE"));
+	if (fromEnv) return fromEnv;
+	return readPersistedStoreConfig(homeDir)?.claudeSteerMode ?? "context";
 }
 
 export function resolveStoreConfig(config: StoreConfig = {}, homeDir?: string): ResolvedStoreConfig {

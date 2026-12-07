@@ -42,9 +42,11 @@ function makeFakePackage(root: string, withDist = true): string {
 	writeFileSync(join(root, "package.json"), JSON.stringify({ name: "peer-bus", version: "0.1.0" }));
 	writeFileSync(join(root, "src", "index.ts"), "export default function() {}\n");
 	writeFileSync(join(root, "bin", "mcp.ts"), "#!/usr/bin/env bun\n");
+	writeFileSync(join(root, "bin", "bus.ts"), "#!/usr/bin/env bun\n");
 	if (withDist) {
 		mkdirSync(join(root, "dist"), { recursive: true });
 		writeFileSync(join(root, "dist", "mcp.js"), "#!/usr/bin/env node\n");
+		writeFileSync(join(root, "dist", "bus.js"), "#!/usr/bin/env node\n");
 	}
 	return root;
 }
@@ -176,7 +178,15 @@ describe("runSetup, runUninstall, and runDoctor", () => {
 			join(packageRoot, "dist", "mcp.js"),
 			"--agent",
 			"claude-code",
+			"--hook-managed",
 		]);
+		const claudeSettings = JSON.parse(readFileSync(join(homeDir, ".claude", "settings.json"), "utf8")) as {
+			hooks?: Record<string, Array<{ matcher?: string; hooks?: Array<{ command?: string }> }>>;
+		};
+		expect(claudeSettings.hooks?.SessionStart?.length).toBeGreaterThan(0);
+		expect(claudeSettings.hooks?.UserPromptSubmit?.length).toBeGreaterThan(0);
+		expect(claudeSettings.hooks?.PreToolUse?.[0]?.matcher).toBe(".*");
+		expect(claudeSettings.hooks?.Stop?.length).toBeGreaterThan(0);
 
 		const agyJson = JSON.parse(readFileSync(join(homeDir, ".gemini", "config", "mcp_config.json"), "utf8")) as {
 			mcpServers: Record<string, { command: string; args: string[] }>;
@@ -304,7 +314,14 @@ describe("runSetup, runUninstall, and runDoctor", () => {
 			mcpServers: Record<string, { command: string; args: string[] }>;
 		};
 		expect(claudeJson.mcpServers["peer-bus"]?.command).toBe("/mock/bin/npx");
-		expect(claudeJson.mcpServers["peer-bus"]?.args).toEqual(["-y", "peer-bus@0.1.0", "mcp", "--agent", "claude-code"]);
+		expect(claudeJson.mcpServers["peer-bus"]?.args).toEqual([
+			"-y",
+			"peer-bus@0.1.0",
+			"mcp",
+			"--agent",
+			"claude-code",
+			"--hook-managed",
+		]);
 	});
 
 	test("does not clobber malformed JSON files", () => {

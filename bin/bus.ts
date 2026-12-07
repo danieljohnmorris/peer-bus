@@ -19,6 +19,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { runAgyHook, runAgySidecar, runAgyWatch } from "../src/agy.ts";
+import { runClaudeFastPreToolUse, runClaudeHook, runClaudeWatch } from "../src/claude.ts";
 import { formatByteSize, prepareAttachments } from "../src/attachments.ts";
 import { flagList, flagString, parseCliArgs, type ParsedCliArgs } from "../src/cli-args.ts";
 import {
@@ -436,8 +437,9 @@ const USAGE = [
 	"                           remove peer-bus entries from harness configs (--purge also deletes postgres.env)",
 	"  doctor [--json]          check runtime, store, and configured harnesses",
 	"  mcp [--agent <harness>]  run the stdio MCP server",
-	"  hook agy                 handle Antigravity lifecycle hooks (SessionStart/PreInvocation/Stop)",
+	"  hook agy|claude          handle Antigravity or Claude Code lifecycle hooks",
 	"  agy-watch | agy-sidecar  push incoming peer messages into Antigravity via agentapi",
+	"  claude-watch             spool incoming peer messages for a Claude Code session",
 	"",
 	"  roster [--limit n] [--json]",
 	"  send <to|#ch|all|last> <text|-> [--kind note|ask|steer] [--channel <ch>] [--label k=v] [--data '{...}'] [--attach <file>] [--allow-sensitive] [--in <dur>|--at <iso>] [--reply-to n] [--as <session>]",
@@ -471,6 +473,10 @@ const USAGE = [
 ].join("\n");
 
 async function main(argv: string[]): Promise<number> {
+	// Route Claude PreToolUse fast-path BEFORE maybeReexecUnderBun and BEFORE opening any store!
+	if (argv[0] === "hook" && argv[1]?.toLowerCase() === "claude" && argv.includes("--fast-pretool")) {
+		return await runClaudeFastPreToolUse();
+	}
 	if (argv[0] === "mcp") {
 		const mcpArgs = parseCliArgs(argv.slice(1));
 		const reexec = await maybeReexecUnderBun({
@@ -539,7 +545,10 @@ async function main(argv: string[]): Promise<number> {
 		if (target === "agy" || target === "antigravity") {
 			return await runAgyHook(storeConfig);
 		}
-		throw new Error(`unknown hook target '${target}' (supported: agy)`);
+		if (target === "claude" || target === "claude-code") {
+			return await runClaudeHook(storeConfig);
+		}
+		throw new Error(`unknown hook target '${target}' (supported: agy, claude)`);
 	}
 	if (args.command === "agy-watch") {
 		const conversationId = flagString(args, "conversation") ?? process.env.ANTIGRAVITY_CONVERSATION_ID ?? "";
@@ -552,6 +561,17 @@ async function main(argv: string[]): Promise<number> {
 	}
 	if (args.command === "agy-sidecar") {
 		return await runAgySidecar(storeConfig);
+	}
+	if (args.command === "claude-watch") {
+		const sessionId = flagString(args, "session") ?? process.env.CLAUDE_SESSION_ID ?? "";
+		const parentPidRaw = flagString(args, "parent-pid");
+		const parentPid = parentPidRaw ? Number(parentPidRaw) : null;
+		return await runClaudeWatch({
+			sessionId,
+			cwd: flagString(args, "cwd") ?? process.cwd(),
+			parentPid: parentPid && Number.isInteger(parentPid) && parentPid > 0 ? parentPid : null,
+			storeConfig,
+		});
 	}
 
 	const bus = createStore(storeConfig);
