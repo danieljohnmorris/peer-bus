@@ -15,15 +15,19 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+	detectDockerHermesWrapper,
 	formatDoctorReport,
 	formatSetupReport,
 	formatUninstallReport,
 	parseHarnessList,
+	parseHermesPeerBus,
 	removeCodexToml,
+	removeHermesMcpYaml,
 	runDoctor,
 	runSetup,
 	runUninstall,
 	upsertCodexToml,
+	upsertHermesMcpYaml,
 	type SetupEnv,
 } from "../src/setup.ts";
 import { resolveStoreConfig } from "../src/store/index.ts";
@@ -859,5 +863,142 @@ describe("runSetup, runUninstall, and runDoctor", () => {
 		expect(winSetup.results.find((r) => r.harness === "claude-desktop")?.configPath).toBe(
 			join(winAppData, "Claude", "claude_desktop_config.json"),
 		);
+	});
+});
+
+describe("Hermes Agent YAML editor, setup, uninstall, and doctor", () => {
+	test("handles empty file, mcp_servers: {}, mcp_servers: null/~, commented # mcp_servers:, quoted keys, siblings, clearStoreEnv, and safe last-entry removal", () => {
+		expect(parseHarnessList("hermes, hermes-agent")).toEqual(["hermes"]);
+
+		// 1. Fresh empty file
+		const fresh = upsertHermesMcpYaml("", "/usr/bin/node", ["/pkg/dist/mcp.js", "--agent", "hermes"]);
+		expect(fresh.action).toBe("configured");
+		expect(parseHermesPeerBus(fresh.next)).toEqual({
+			command: "/usr/bin/node",
+			args: ["/pkg/dist/mcp.js", "--agent", "hermes"],
+		});
+		// Idempotent repeat
+		expect(upsertHermesMcpYaml(fresh.next, "/usr/bin/node", ["/pkg/dist/mcp.js", "--agent", "hermes"]).action).toBe("unchanged");
+		// Last-entry removal MUST write `mcp_servers: {}` (never bare `mcp_servers:` -> Python None!)
+		const removedFresh = removeHermesMcpYaml(fresh.next);
+		expect(removedFresh.removed).toBe(true);
+		expect(removedFresh.next).toContain("mcp_servers: {}");
+		expect(parseHermesPeerBus(removedFresh.next)).toBeNull();
+
+		// 2. Existing `mcp_servers: {}` and `mcp_servers: null` / `~` + commented `# mcp_servers:`
+		for (const emptyForm of ["mcp_servers: {}", "mcp_servers: null", "mcp_servers: ~", "mcp_servers:"]) {
+			const yaml = [
+				"# mcp_servers: commented example",
+				"model:",
+				"  default: claude-sonnet-4",
+				emptyForm,
+				"terminal:",
+				"  backend: local",
+				"",
+			].join("\n");
+			const added = upsertHermesMcpYaml(yaml, "/opt/bin/bun", ["/path with space/dist/mcp.js", "--agent", "hermes"]);
+			expect(added.action).toBe("configured");
+			expect(added.next).toContain("# mcp_servers: commented example");
+			expect(added.next).toContain("terminal:");
+			expect(parseHermesPeerBus(added.next)).toEqual({
+				command: "/opt/bin/bun",
+				args: ["/path with space/dist/mcp.js", "--agent", "hermes"],
+			});
+			const rem = removeHermesMcpYaml(added.next);
+			expect(rem.removed).toBe(true);
+			expect(rem.next).toContain("mcp_servers: {}");
+			expect(rem.next).toContain("terminal:");
+		}
+
+		// 3. Quoted `"peer-bus":`, sibling stdio + SSE servers, unmanaged subkeys (`timeout`, `env`), and `clearStoreEnv`
+		const richYaml = [
+			"model:",
+			"  default: gpt-5",
+			"mcp_servers:",
+			"  github:",
+			'    command: "npx"',
+			'    args: ["-y", "@modelcontextprotocol/server-github"]',
+			'  "peer-bus":',
+			'    command: "/old/node"',
+			"    args:",
+			'      - "/old/mcp.js"',
+			"    timeout: 45",
+			"    env:",
+			'      PEER_BUS_URL: "postgres://stale"',
+			'      CUSTOM_TOKEN: "keep-me"',
+			"  remote_sse:",
+			'    url: "https://mcp.example.com/sse"',
+			"",
+		].join("\n");
+
+		const updated = upsertHermesMcpYaml(richYaml, "/new/bun", ["/new/dist/mcp.js", "--agent", "hermes"], true);
+		expect(updated.action).toBe("updated");
+		expect(updated.next).toContain("github:");
+		expect(updated.next).toContain("remote_sse:");
+		expect(updated.next).toContain("timeout: 45");
+		expect(updated.next).toContain('CUSTOM_TOKEN: "keep-me"');
+		expect(updated.next).not.toContain("PEER_BUS_URL");
+		expect(parseHermesPeerBus(updated.next)).toEqual({
+			command: "/new/bun",
+			args: ["/new/dist/mcp.js", "--agent", "hermes"],
+		});
+
+		// Removing peer-bus preserves siblings and does NOT replace with `{}`
+		const removedRich = removeHermesMcpYaml(updated.next);
+		expect(removedRich.removed).toBe(true);
+		expect(removedRich.next).toContain("github:");
+		expect(removedRich.next).toContain("remote_sse:");
+		expect(removedRich.next).not.toContain("peer-bus");
+		expect(removedRich.next).not.toContain("mcp_servers: {}");
+	});
+
+	test("runSetup, runDoctor (native + binary-safe docker exec wrapper), and runUninstall work for hermes", async () => {
+		const homeDir = makeTempDir("peer-bus-hermes-home-");
+		const packageRoot = makeFakePackage(makeTempDir("peer-bus-hermes-pkg-"));
+		const binDir = join(homeDir, ".local", "bin");
+		mkdirSync(join(homeDir, ".hermes"), { recursive: true });
+		mkdirSync(binDir, { recursive: true });
+
+		// Write a realistic docker exec wrapper (like local ~/.local/bin/hermes)
+		const wrapperPath = join(binDir, "hermes");
+		writeFileSync(wrapperPath, '#!/bin/sh\nexec docker exec -it hermes-serve /opt/hermes/.venv/bin/hermes "$@"\n', {
+			mode: 0o755,
+		});
+
+		const env: SetupEnv = {
+			homeDir,
+			packageRoot,
+			execPath: process.execPath,
+			isBun: false,
+			platform: "darwin",
+			which: (bin) => (bin === "hermes" ? wrapperPath : null),
+		};
+
+		const setup = runSetup({ only: ["hermes"] }, env);
+		const hr = setup.results.find((r) => r.harness === "hermes");
+		expect(hr?.status).toBe("configured");
+		expect(hr?.configPath).toBe(join(homeDir, ".hermes", "config.yaml"));
+
+		// Idempotent re-run
+		const setup2 = runSetup({ only: ["hermes"] }, env);
+		expect(setup2.results.find((r) => r.harness === "hermes")?.status).toBe("unchanged");
+
+		// Doctor detects healthy config + docker wrapper hint
+		const doc = await runDoctor({ backend: "sqlite", path: join(homeDir, "bus.sqlite") }, env);
+		const docHermes = doc.harnesses.find((h) => h.harness === "hermes");
+		expect(docHermes?.detected).toBe(true);
+		expect(docHermes?.configured).toBe(true);
+		expect(docHermes?.healthy).toBe(true);
+		expect(docHermes?.detail).toContain("docker wrapper detected (hermes-serve)");
+
+		// Binary-safe check: ELF/Mach-O binary containing NUL bytes + "docker exec" string returns null
+		const fakeBin = join(binDir, "hermes-bin");
+		writeFileSync(fakeBin, Buffer.concat([Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x00, 0x00]), Buffer.from("docker exec hermes-serve")]));
+		expect(detectDockerHermesWrapper(homeDir, () => fakeBin, "darwin")).toBeNull();
+
+		// Uninstall cleanly resets mcp_servers to {}
+		const un = runUninstall({ only: ["hermes"] }, env);
+		expect(un.find((r) => r.harness === "hermes")?.status).toBe("removed");
+		expect(readFileSync(join(homeDir, ".hermes", "config.yaml"), "utf8")).toContain("mcp_servers: {}");
 	});
 });

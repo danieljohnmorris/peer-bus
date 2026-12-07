@@ -10,11 +10,14 @@ import { randomBytes } from "node:crypto";
 import {
 	accessSync,
 	chmodSync,
+	closeSync,
 	constants as fsConstants,
 	existsSync,
 	lstatSync,
 	mkdirSync,
+	openSync,
 	readFileSync,
+	readSync,
 	readlinkSync,
 	realpathSync,
 	renameSync,
@@ -44,6 +47,7 @@ export type HarnessId =
 	| "agy"
 	| "vscode"
 	| "claude-desktop"
+	| "hermes"
 	| "omp";
 export const ALL_HARNESSES: readonly HarnessId[] = [
 	"claude-code",
@@ -53,6 +57,7 @@ export const ALL_HARNESSES: readonly HarnessId[] = [
 	"agy",
 	"vscode",
 	"claude-desktop",
+	"hermes",
 	"omp",
 ];
 
@@ -244,6 +249,8 @@ export function parseHarnessList(raw?: string): HarnessId[] | undefined {
 		antigravity: "agy",
 		codex: "codex",
 		opencode: "opencode",
+		hermes: "hermes",
+		"hermes-agent": "hermes",
 	};
 	const out: HarnessId[] = [];
 	for (const item of items) {
@@ -305,6 +312,8 @@ function configPathFor(
 			return join(platformAppConfigDir("Code", homeDir, platform, appDataDir), "User", "mcp.json");
 		case "claude-desktop":
 			return join(platformAppConfigDir("Claude", homeDir, platform, appDataDir), "claude_desktop_config.json");
+		case "hermes":
+			return join(homeDir, ".hermes", "config.yaml");
 	}
 }
 
@@ -339,6 +348,12 @@ function detectHarness(
 			);
 		case "claude-desktop":
 			return existsSync(platformAppConfigDir("Claude", homeDir, platform, appDataDir));
+		case "hermes":
+			return (
+				existsSync(join(homeDir, ".hermes")) ||
+				existsSync(join(homeDir, ".local", "bin", platform === "win32" ? "hermes.exe" : "hermes")) ||
+				Boolean(which("hermes"))
+			);
 	}
 }
 
@@ -1035,6 +1050,431 @@ function removeCodex(filePath: string, dryRun: boolean): HarnessResult {
 	};
 }
 
+// ── Hermes Agent (`~/.hermes/config.yaml`) YAML helpers ──────────────────────
+
+const HERMES_SECTION_RE = /^mcp_servers\s*:(.*)$/;
+const HERMES_PEER_BUS_KEY_RE = /^(\s+)(?:"peer-bus"|'peer-bus'|peer-bus)\s*:\s*(?:#.*)?$/;
+
+function stripYamlComment(raw: string): string {
+	let inSingle = false;
+	let inDouble = false;
+	for (let i = 0; i < raw.length; i++) {
+		const ch = raw[i]!;
+		if (ch === "'" && !inDouble) inSingle = !inSingle;
+		else if (ch === '"' && !inSingle && raw[i - 1] !== "\\") inDouble = !inDouble;
+		else if (ch === "#" && !inSingle && !inDouble && (i === 0 || /\s/.test(raw[i - 1]!))) {
+			return raw.slice(0, i).trim();
+		}
+	}
+	return raw.trim();
+}
+
+function yamlIndent(line: string): number {
+	const m = /^(\s*)/.exec(line);
+	return m ? m[1]!.length : 0;
+}
+
+function isYamlBlankOrComment(line: string): boolean {
+	const t = line.trim();
+	return t.length === 0 || t.startsWith("#");
+}
+
+function parseYamlScalar(raw: string): string {
+	const cleaned = stripYamlComment(raw);
+	if (cleaned.startsWith('"') && cleaned.endsWith('"') && cleaned.length >= 2) {
+		try {
+			return JSON.parse(cleaned) as string;
+		} catch {
+			return cleaned.slice(1, -1);
+		}
+	}
+	if (cleaned.startsWith("'") && cleaned.endsWith("'") && cleaned.length >= 2) {
+		return cleaned.slice(1, -1).replace(/''/g, "'");
+	}
+	return cleaned;
+}
+
+function yamlQuote(value: string): string {
+	return JSON.stringify(value);
+}
+
+function findHermesMcpSection(lines: string[]): {
+	headerIdx: number;
+	endIdx: number;
+	rhs: string;
+	childIndent: number;
+} | null {
+	const headerIdx = lines.findIndex((line) => HERMES_SECTION_RE.test(line));
+	if (headerIdx === -1) return null;
+	const rhs = stripYamlComment(HERMES_SECTION_RE.exec(lines[headerIdx]!)![1]!);
+	let endIdx = lines.length;
+	let childIndent = 2;
+	let foundChild = false;
+	for (let i = headerIdx + 1; i < lines.length; i++) {
+		const line = lines[i]!;
+		if (isYamlBlankOrComment(line)) continue;
+		const ind = yamlIndent(line);
+		if (ind === 0) {
+			endIdx = i;
+			break;
+		}
+		if (!foundChild) {
+			childIndent = ind;
+			foundChild = true;
+		}
+	}
+	return { headerIdx, endIdx, rhs, childIndent };
+}
+
+function findHermesPeerBusBlock(
+	lines: string[],
+	startIdx: number,
+	endIdx: number,
+	childIndent: number,
+): { peerIdx: number; peerEnd: number; keyIndent: number } | null {
+	for (let i = startIdx; i < endIdx; i++) {
+		const line = lines[i]!;
+		if (isYamlBlankOrComment(line)) continue;
+		const m = HERMES_PEER_BUS_KEY_RE.exec(line);
+		if (m && m[1]!.length === childIndent) {
+			let peerEnd = endIdx;
+			for (let j = i + 1; j < endIdx; j++) {
+				const sub = lines[j]!;
+				if (isYamlBlankOrComment(sub)) continue;
+				if (yamlIndent(sub) <= childIndent) {
+					peerEnd = j;
+					break;
+				}
+			}
+			// Trim trailing blank lines out of the peer-bus block so surrounding spacing stays tidy
+			while (peerEnd > i + 1 && lines[peerEnd - 1]!.trim() === "") peerEnd--;
+			return { peerIdx: i, peerEnd, keyIndent: childIndent };
+		}
+	}
+	return null;
+}
+
+function extractUnmanagedPeerBusSublines(
+	bodyLines: string[],
+	keyIndent: number,
+	clearStoreEnv: boolean,
+): string[] {
+	// Determine subkey indent (default keyIndent + 2)
+	let subIndent = keyIndent + 2;
+	for (const line of bodyLines) {
+		if (!isYamlBlankOrComment(line)) {
+			subIndent = yamlIndent(line);
+			break;
+		}
+	}
+	const kept: string[] = [];
+	let i = 0;
+	while (i < bodyLines.length) {
+		const line = bodyLines[i]!;
+		if (isYamlBlankOrComment(line)) {
+			kept.push(line);
+			i++;
+			continue;
+		}
+		const ind = yamlIndent(line);
+		const keyMatch = /^\s*([A-Za-z0-9_.-]+|"[^"]+"|'[^']+')\s*:(.*)$/.exec(line);
+		if (ind === subIndent && keyMatch) {
+			const rawKey = parseYamlScalar(keyMatch[1]!);
+			// Find extent of this subkey block
+			let blockEnd = i + 1;
+			while (blockEnd < bodyLines.length) {
+				const next = bodyLines[blockEnd]!;
+				if (!isYamlBlankOrComment(next) && yamlIndent(next) <= subIndent) break;
+				blockEnd++;
+			}
+			if (rawKey === "command" || rawKey === "args") {
+				i = blockEnd;
+				continue;
+			}
+			if (rawKey === "env" && clearStoreEnv) {
+				const envBody = bodyLines.slice(i + 1, blockEnd);
+				const filteredEnv: string[] = [];
+				for (const envLine of envBody) {
+					const envKeyMatch = /^\s*([A-Za-z0-9_]+)\s*:/.exec(envLine);
+					if (envKeyMatch && STORE_ENV_KEYS.has(envKeyMatch[1]!)) continue;
+					filteredEnv.push(envLine);
+				}
+				if (filteredEnv.some((l) => !isYamlBlankOrComment(l))) {
+					kept.push(line, ...filteredEnv);
+				}
+				i = blockEnd;
+				continue;
+			}
+			kept.push(...bodyLines.slice(i, blockEnd));
+			i = blockEnd;
+			continue;
+		}
+		kept.push(line);
+		i++;
+	}
+	// Strip leading/trailing blank lines in unmanaged section
+	while (kept.length > 0 && kept[0]!.trim() === "") kept.shift();
+	while (kept.length > 0 && kept[kept.length - 1]!.trim() === "") kept.pop();
+	return kept;
+}
+
+function buildHermesPeerBusBlock(
+	command: string,
+	args: string[],
+	childIndent: number,
+	unmanagedLines: string[],
+): string[] {
+	const p = " ".repeat(childIndent);
+	const sub = " ".repeat(childIndent + 2);
+	const item = " ".repeat(childIndent + 4);
+	const block: string[] = [
+		`${p}peer-bus:`,
+		`${sub}command: ${yamlQuote(command)}`,
+		...(args.length > 0 ? [`${sub}args:`, ...args.map((a) => `${item}- ${yamlQuote(a)}`)] : [`${sub}args: []`]),
+		...unmanagedLines,
+	];
+	return block;
+}
+
+export function upsertHermesMcpYaml(
+	content: string,
+	command: string,
+	args: string[],
+	clearStoreEnv = false,
+): { next: string; action: "configured" | "updated" | "unchanged" } {
+	const normalizedOriginal = content.trim()
+		? `${content.replace(/\r\n/g, "\n").replace(/\n+$/, "")}\n`
+		: "";
+	const lines = normalizedOriginal ? normalizedOriginal.slice(0, -1).split("\n") : [];
+	const section = findHermesMcpSection(lines);
+
+	if (!section) {
+		const block = ["mcp_servers:", ...buildHermesPeerBusBlock(command, args, 2, [])];
+		const prefix = lines.length > 0 ? `${lines.join("\n").replace(/\n+$/, "")}\n\n` : "";
+		return { next: `${prefix}${block.join("\n")}\n`, action: "configured" };
+	}
+
+	const { headerIdx, endIdx, rhs, childIndent } = section;
+	const existingPeer = findHermesPeerBusBlock(lines, headerIdx + 1, endIdx, childIndent);
+	const unmanaged = existingPeer
+		? extractUnmanagedPeerBusSublines(lines.slice(existingPeer.peerIdx + 1, existingPeer.peerEnd), existingPeer.keyIndent, clearStoreEnv)
+		: [];
+	const peerBlock = buildHermesPeerBusBlock(command, args, childIndent, unmanaged);
+
+	const rebuilt: string[] = [];
+	if (existingPeer) {
+		rebuilt.push(
+			...lines.slice(0, headerIdx),
+			"mcp_servers:",
+			...lines.slice(headerIdx + 1, existingPeer.peerIdx),
+			...peerBlock,
+			...lines.slice(existingPeer.peerEnd),
+		);
+	} else {
+		// Replace `mcp_servers: {}` / `mcp_servers: null` / `mcp_servers: ~` / bare `mcp_servers:` with `mcp_servers:`
+		const isEmptyFlowOrNull = rhs === "" || rhs === "{}" || rhs === "null" || rhs === "~";
+		if (!isEmptyFlowOrNull) {
+			throw new Error(`peer-bus: unsupported inline mcp_servers value '${rhs}' in Hermes config.yaml`);
+		}
+		// Keep any existing sibling entries inside [headerIdx + 1 .. endIdx)
+		let insertAt = endIdx;
+		while (insertAt > headerIdx + 1 && lines[insertAt - 1]!.trim() === "") insertAt--;
+		rebuilt.push(
+			...lines.slice(0, headerIdx),
+			"mcp_servers:",
+			...lines.slice(headerIdx + 1, insertAt),
+			...peerBlock,
+			...lines.slice(insertAt),
+		);
+	}
+
+	const next = `${rebuilt.join("\n").replace(/\n+$/, "")}\n`;
+	if (next === normalizedOriginal) {
+		return { next: content, action: "unchanged" };
+	}
+	return { next, action: existingPeer ? "updated" : "configured" };
+}
+
+export function removeHermesMcpYaml(content: string): { next: string; removed: boolean } {
+	if (!content.trim()) return { next: content, removed: false };
+	const lines = content.replace(/\r\n/g, "\n").replace(/\n+$/, "").split("\n");
+	const section = findHermesMcpSection(lines);
+	if (!section) return { next: content, removed: false };
+	const existingPeer = findHermesPeerBusBlock(lines, section.headerIdx + 1, section.endIdx, section.childIndent);
+	if (!existingPeer) return { next: content, removed: false };
+
+	const remainingSectionBody = [
+		...lines.slice(section.headerIdx + 1, existingPeer.peerIdx),
+		...lines.slice(existingPeer.peerEnd, section.endIdx),
+	];
+	const hasSiblings = remainingSectionBody.some((line) => !isYamlBlankOrComment(line));
+
+	const headerLine = hasSiblings ? lines[section.headerIdx]! : "mcp_servers: {}";
+	const rebuilt = [
+		...lines.slice(0, section.headerIdx),
+		headerLine,
+		...(hasSiblings ? remainingSectionBody : remainingSectionBody.filter((l) => l.trim().startsWith("#"))),
+		...lines.slice(section.endIdx),
+	];
+
+	const cleaned = rebuilt
+		.join("\n")
+		.replace(/\n{3,}/g, "\n\n")
+		.replace(/^\n+/, "")
+		.replace(/\n+$/, "");
+	return { next: cleaned ? `${cleaned}\n` : "", removed: true };
+}
+
+export function parseHermesPeerBus(content: string): { command?: string; args?: string[] } | null {
+	if (!content.trim()) return null;
+	const lines = content.replace(/\r\n/g, "\n").split("\n");
+	const section = findHermesMcpSection(lines);
+	if (!section) return null;
+	const peer = findHermesPeerBusBlock(lines, section.headerIdx + 1, section.endIdx, section.childIndent);
+	if (!peer) return null;
+
+	const entry: { command?: string; args?: string[] } = {};
+	const body = lines.slice(peer.peerIdx + 1, peer.peerEnd);
+	let subIndent = peer.keyIndent + 2;
+	for (const line of body) {
+		if (!isYamlBlankOrComment(line)) {
+			subIndent = yamlIndent(line);
+			break;
+		}
+	}
+	for (let i = 0; i < body.length; i++) {
+		const line = body[i]!;
+		if (isYamlBlankOrComment(line) || yamlIndent(line) !== subIndent) continue;
+		const m = /^\s*([A-Za-z0-9_.-]+)\s*:(.*)$/.exec(line);
+		if (!m) continue;
+		const key = m[1]!;
+		const rhs = stripYamlComment(m[2]!);
+		if (key === "command" && rhs) {
+			entry.command = parseYamlScalar(rhs);
+		} else if (key === "args") {
+			if (rhs.startsWith("[")) {
+				try {
+					const parsed = JSON.parse(rhs.replace(/'/g, '"')) as unknown;
+					if (Array.isArray(parsed) && parsed.every((x) => typeof x === "string")) {
+						entry.args = parsed;
+					}
+				} catch {
+					// ignore
+				}
+			} else {
+				const list: string[] = [];
+				for (let j = i + 1; j < body.length; j++) {
+					const itemLine = body[j]!;
+					if (isYamlBlankOrComment(itemLine)) continue;
+					if (yamlIndent(itemLine) <= subIndent) break;
+					const itemMatch = /^\s*-\s+(.*)$/.exec(itemLine);
+					if (itemMatch) list.push(parseYamlScalar(itemMatch[1]!));
+				}
+				entry.args = list;
+			}
+		}
+	}
+	return entry;
+}
+
+/**
+ * Binary-safe 4 KB header check to detect containerized Hermes wrappers (e.g. `docker exec hermes-serve`).
+ * Never reads an entire binary executable into memory.
+ */
+export function detectDockerHermesWrapper(
+	homeDir: string,
+	which: (bin: string) => string | null,
+	platform: NodeJS.Platform = process.platform,
+): string | null {
+	const candidates = [
+		which("hermes"),
+		join(homeDir, ".local", "bin", platform === "win32" ? "hermes.exe" : "hermes"),
+	].filter((p): p is string => Boolean(p));
+
+	for (const binPath of candidates) {
+		if (!existsSync(binPath)) continue;
+		let fd: number | null = null;
+		try {
+			const st = statSync(binPath);
+			if (!st.isFile()) continue;
+			fd = openSync(binPath, "r");
+			const buf = Buffer.alloc(4096);
+			const bytesRead = readSync(fd, buf, 0, 4096, 0);
+			const slice = buf.subarray(0, bytesRead);
+			// NUL byte indicates compiled binary, not a shell wrapper
+			if (slice.includes(0)) return null;
+			const text = slice.toString("utf8");
+			if (/\bdocker\s+exec\b/i.test(text)) {
+				const containerMatch = /\bdocker\s+exec\b[^\n]*?\b([A-Za-z0-9_.-]*hermes[A-Za-z0-9_.-]*)\b/i.exec(text);
+				const containerName = containerMatch?.[1] ?? "container";
+				return `docker wrapper detected (${containerName}) — ensure container can reach the configured peer-bus runtime/store path`;
+			}
+			return null;
+		} catch {
+			// best effort
+		} finally {
+			if (fd !== null) {
+				try {
+					closeSync(fd);
+				} catch {
+					// ignore
+				}
+			}
+		}
+	}
+	return null;
+}
+
+function upsertHermes(
+	filePath: string,
+	command: string,
+	args: string[],
+	dryRun: boolean,
+	clearStoreEnv = false,
+): HarnessResult {
+	const existing = existsSync(filePath) ? readFileSync(filePath, "utf8") : "";
+	try {
+		const { next, action } = upsertHermesMcpYaml(existing, command, args, clearStoreEnv);
+		if (action === "unchanged") {
+			return { harness: "hermes", configPath: filePath, status: "unchanged", detail: "already up to date" };
+		}
+		if (!dryRun) writeAtomic(filePath, next);
+		return {
+			harness: "hermes",
+			configPath: filePath,
+			status: action,
+			detail: dryRun
+				? `would ${action === "configured" ? "add" : "update"} mcp_servers.peer-bus`
+				: `${action === "configured" ? "added" : "updated"} mcp_servers.peer-bus`,
+		};
+	} catch (error) {
+		return {
+			harness: "hermes",
+			configPath: filePath,
+			status: "error",
+			detail: error instanceof Error ? error.message : String(error),
+		};
+	}
+}
+
+function removeHermes(filePath: string, dryRun: boolean): HarnessResult {
+	if (!existsSync(filePath)) {
+		return { harness: "hermes", configPath: filePath, status: "skipped", detail: "not configured" };
+	}
+	const existing = readFileSync(filePath, "utf8");
+	const { next, removed } = removeHermesMcpYaml(existing);
+	if (!removed) {
+		return { harness: "hermes", configPath: filePath, status: "skipped", detail: "not configured" };
+	}
+	if (!dryRun) writeAtomic(filePath, next);
+	return {
+		harness: "hermes",
+		configPath: filePath,
+		status: "removed",
+		detail: dryRun ? "would remove mcp_servers.peer-bus" : "removed mcp_servers.peer-bus",
+	};
+}
+
 // ── Antigravity (`agy`) hooks, rule, and sidecar helpers ─────────────────────
 
 const AGY_RULE_CONTENT = [
@@ -1641,6 +2081,15 @@ export function runSetup(options: SetupOptions = {}, envInput?: SetupEnv): Setup
 					storeSel.hasExplicit,
 				);
 				break;
+			case "hermes":
+				res = upsertHermes(
+					configPath,
+					commandForEntry(undefined, preservedScopedPg),
+					mcpArgs,
+					dryRun,
+					storeSel.hasExplicit,
+				);
+				break;
 			case "opencode":
 				res = upsertJsonMcp(
 					harness,
@@ -1744,6 +2193,9 @@ export function runUninstall(
 			case "codex":
 				res = removeCodex(configPath, dryRun);
 				break;
+			case "hermes":
+				res = removeHermes(configPath, dryRun);
+				break;
 			case "opencode":
 				res = removeJsonMcp(harness, configPath, "mcp", dryRun);
 				break;
@@ -1838,6 +2290,54 @@ function inspectHarnessHealth(
 		}
 		const check = checkCommandHealth(parsed.command, parsed.args, which);
 		return { harness, configPath, detected: true, configured: true, ...check };
+	}
+
+	if (harness === "hermes") {
+		const dockerHint = detectDockerHermesWrapper(homeDir, which, platform);
+		if (!existsSync(configPath)) {
+			const base = detected ? "not configured" : "not detected";
+			return {
+				harness,
+				configPath,
+				detected,
+				configured: false,
+				healthy: true,
+				detail: dockerHint ? `${base} (${dockerHint})` : base,
+			};
+		}
+		let yamlRaw: string;
+		try {
+			yamlRaw = readFileSync(configPath, "utf8");
+		} catch (error) {
+			return {
+				harness,
+				configPath,
+				detected: true,
+				configured: false,
+				healthy: false,
+				detail: `could not read ${configPath} (${error instanceof Error ? error.message : String(error)})`,
+			};
+		}
+		const parsed = parseHermesPeerBus(yamlRaw);
+		if (!parsed) {
+			return {
+				harness,
+				configPath,
+				detected: true,
+				configured: false,
+				healthy: true,
+				detail: dockerHint ? `not configured (${dockerHint})` : "not configured",
+			};
+		}
+		const check = checkCommandHealth(parsed.command, parsed.args, which);
+		return {
+			harness,
+			configPath,
+			detected: true,
+			configured: true,
+			healthy: check.healthy,
+			detail: dockerHint ? `${check.detail} (${dockerHint})` : check.detail,
+		};
 	}
 
 	const containerKey = harness === "opencode" ? "mcp" : harness === "vscode" ? "servers" : "mcpServers";

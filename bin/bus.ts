@@ -432,7 +432,7 @@ const USAGE = [
 	"peer-bus — message other coding agent sessions (SQLite, Markdown, or Postgres)",
 	"",
 	"  setup [--only <list>] [--all] [--dry-run] [--npx|--bunx|--local]",
-	"                           configure detected harnesses (claude-code, codex, cursor, opencode, agy, vscode, claude-desktop, omp)",
+	"                           configure detected harnesses (claude-code, codex, cursor, opencode, agy, vscode, claude-desktop, hermes, omp)",
 	"  uninstall [--only <list>] [--dry-run] [--purge]",
 	"                           remove peer-bus entries from harness configs (--purge also deletes postgres.env)",
 	"  doctor [--json]          check runtime, store, and configured harnesses",
