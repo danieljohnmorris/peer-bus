@@ -45,7 +45,7 @@ interface JsonRpcRequest {
 
 const SUPPORTED_VERSIONS = new Set(["2024-11-05", "2025-03-26", "2025-06-18"]);
 const DEFAULT_PROTOCOL_VERSION = "2024-11-05";
-const SERVER_INFO = { name: "peer-bus", version: "2.0.0" };
+const SERVER_INFO = { name: "peer-bus", version: "1.4.0" };
 const SERVER_INSTRUCTIONS =
 	"You are connected to peer-bus, a shared message bus, live roster, and claimable task queue for coding agent sessions (Claude Code, Codex, Cursor, OpenCode, Antigravity/agy, VS Code, Claude Desktop, omp, Hermes, T3 Code). " +
 	"Use peer_sessions to see who is online, peer_label to advertise your task and/or subscribe to channels, peer_send/peer_ask (supporting '#channel', labels, reply_to threads, deliver_in_seconds, and bounded attachments) to coordinate, peer_receive (supporting channel/thread_id/labels/search/attachment_index) to read traffic, peer_tasks to create/claim/renew/complete/fail shared tasks with leases and dependencies, peer_schedule to create/list/cancel deferred messages, and peer_react for lightweight non-waking acknowledgments (ack, eyes, done, emoji) that do not wake idle peers. " +
