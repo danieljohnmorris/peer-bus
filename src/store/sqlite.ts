@@ -7,17 +7,36 @@ import { chmodSync, mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname } from "node:path";
 import {
+	BusError,
 	KINDS,
 	alive,
+	canonicalIso,
+	channelMatchesPrefix,
+	clampLeaseSeconds,
+	isLeaseActive,
+	labelsMatch,
+	normalizeChannel,
+	normalizeLabels,
 	sleep,
+	taskEffectiveState,
+	taskMatchesFilter,
+	validateNeedsInput,
+	validateTaskResult,
+	validateTaskTitle,
 	type BusStats,
 	type BusStore,
+	type ClaimTaskOptions,
+	type CreateTaskOptions,
 	type HeartbeatOptions,
 	type Identity,
 	type Kind,
+	type ListTasksOptions,
 	type MessageRow,
+	type PruneReport,
 	type SendResult,
 	type SessionRow,
+	type TaskRow,
+	type TaskStatus,
 } from "./types.ts";
 
 interface SqliteStatement<T = Record<string, unknown>> {
@@ -100,6 +119,29 @@ CREATE TABLE IF NOT EXISTS cursors (
   updated_at TEXT NOT NULL,
   PRIMARY KEY (reader, session_id)
 );
+
+CREATE TABLE IF NOT EXISTS tasks (
+  id               INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts               TEXT NOT NULL,
+  updated_at       TEXT NOT NULL,
+  title            TEXT NOT NULL,
+  body             TEXT NOT NULL DEFAULT '',
+  channel          TEXT,
+  labels           TEXT NOT NULL DEFAULT '{}',
+  status           TEXT NOT NULL DEFAULT 'open',
+  created_by_id    TEXT NOT NULL,
+  created_by_name  TEXT NOT NULL,
+  claimed_by_id    TEXT,
+  claimed_by_name  TEXT,
+  lease_expires_at TEXT,
+  epoch            INTEGER NOT NULL DEFAULT 0,
+  needs            TEXT NOT NULL DEFAULT '[]',
+  result           TEXT,
+  meta             TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX IF NOT EXISTS tasks_status_lease_idx ON tasks (status, lease_expires_at);
+CREATE INDEX IF NOT EXISTS tasks_channel_idx ON tasks (channel, id);
 `;
 
 interface RawSessionRow {
@@ -128,6 +170,83 @@ interface RawMessageRow {
 	text: string;
 	reply_to: number | null;
 	meta: string;
+}
+
+interface RawTaskRow {
+	id: number;
+	ts: string;
+	updated_at: string;
+	title: string;
+	body: string;
+	channel: string | null;
+	labels: string;
+	status: string;
+	created_by_id: string;
+	created_by_name: string;
+	claimed_by_id: string | null;
+	claimed_by_name: string | null;
+	lease_expires_at: string | null;
+	epoch: number;
+	needs: string;
+	result: string | null;
+	meta: string;
+}
+
+function parseJsonObject(raw: string | null | undefined): Record<string, unknown> {
+	if (!raw) return {};
+	try {
+		const parsed = JSON.parse(raw);
+		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+			return parsed as Record<string, unknown>;
+		}
+	} catch {
+		// fall through
+	}
+	return {};
+}
+
+function parseJsonLabels(raw: string | null | undefined): Record<string, string> {
+	const obj = parseJsonObject(raw);
+	const out: Record<string, string> = {};
+	for (const [k, v] of Object.entries(obj)) {
+		if (typeof v === "string") out[k] = v;
+	}
+	return out;
+}
+
+function parseJsonNumbers(raw: string | null | undefined): number[] {
+	if (!raw) return [];
+	try {
+		const parsed = JSON.parse(raw);
+		if (Array.isArray(parsed)) {
+			return parsed.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n > 0);
+		}
+	} catch {
+		// fall through
+	}
+	return [];
+}
+
+function toTaskRow(raw: RawTaskRow): TaskRow {
+	return {
+		id: Number(raw.id),
+		ts: raw.ts,
+		updated_at: raw.updated_at,
+		title: raw.title,
+		body: raw.body ?? "",
+		channel: raw.channel ?? null,
+		labels: parseJsonLabels(raw.labels),
+		status: raw.status as TaskStatus,
+		created_by_id: raw.created_by_id,
+		created_by_name: raw.created_by_name,
+		claimed_by_id: raw.claimed_by_id ?? null,
+		claimed_by_name: raw.claimed_by_name ?? null,
+		lease_expires_at: raw.lease_expires_at ?? null,
+		epoch: Number(raw.epoch ?? 0),
+		needs: parseJsonNumbers(raw.needs),
+		result: raw.result ?? null,
+		meta: parseJsonObject(raw.meta),
+	};
 }
 
 function toSessionRow(raw: RawSessionRow, nowMs = Date.now()): SessionRow {
@@ -485,10 +604,325 @@ export class SqliteBusStore implements BusStore {
 		}
 	}
 
+	/**
+	 * Execute a 100% synchronous SQLite `BEGIN IMMEDIATE` transaction.
+	 * Zero `await`s inside `fn` prevents `cannot start a transaction within a transaction`
+	 * when concurrent promises call this store in the same process.
+	 */
+	private runImmediateSync<T>(fn: () => T): T {
+		for (let attempt = 0; attempt < 10; attempt++) {
+			try {
+				this.db.exec("BEGIN IMMEDIATE");
+			} catch (error) {
+				const msg = error instanceof Error ? error.message : String(error);
+				if (/SQLITE_BUSY|database is locked/i.test(msg) && attempt < 9) {
+					continue;
+				}
+				throw error;
+			}
+			try {
+				const result = fn();
+				this.db.exec("COMMIT");
+				return result;
+			} catch (error) {
+				try {
+					this.db.exec("ROLLBACK");
+				} catch {
+					// ignore rollback errors
+				}
+				throw error;
+			}
+		}
+		throw new Error("peer-bus: SQLite database remained locked after retries");
+	}
+
+	private loadAllTasksSync(): TaskRow[] {
+		return this.db
+			.prepare<RawTaskRow>(
+				`SELECT id, ts, updated_at, title, body, channel, labels, status,
+				        created_by_id, created_by_name, claimed_by_id, claimed_by_name,
+				        lease_expires_at, epoch, needs, result, meta
+				   FROM tasks ORDER BY id ASC`,
+			)
+			.all()
+			.map(toTaskRow);
+	}
+
+	private getTaskSync(id: number): TaskRow | null {
+		const row = this.db
+			.prepare<RawTaskRow>(
+				`SELECT id, ts, updated_at, title, body, channel, labels, status,
+				        created_by_id, created_by_name, claimed_by_id, claimed_by_name,
+				        lease_expires_at, epoch, needs, result, meta
+				   FROM tasks WHERE id = ?1`,
+			)
+			.get(id);
+		return row ? toTaskRow(row) : null;
+	}
+
+	async createTask(me: { id: string; name: string }, options: CreateTaskOptions): Promise<TaskRow> {
+		const title = validateTaskTitle(options.title);
+		const body = (options.body ?? "").trim();
+		const channel = normalizeChannel(options.channel);
+		const labels = normalizeLabels(options.labels);
+		const needs = validateNeedsInput(options.needs);
+		const meta = options.meta && typeof options.meta === "object" && !Array.isArray(options.meta) ? options.meta : {};
+		const now = canonicalIso();
+
+		return this.runImmediateSync(() => {
+			if (needs.length > 0) {
+				const check = this.db.prepare<{ id: number }>("SELECT id FROM tasks WHERE id = ?1");
+				for (const depId of needs) {
+					if (!check.get(depId)) {
+						throw new BusError("invalid_dependency", `dependency task #${depId} does not exist`);
+					}
+				}
+			}
+			const res = this.db
+				.prepare(
+					`INSERT INTO tasks (ts, updated_at, title, body, channel, labels, status,
+					                    created_by_id, created_by_name, claimed_by_id, claimed_by_name,
+					                    lease_expires_at, epoch, needs, result, meta)
+					 VALUES (?1, ?1, ?2, ?3, ?4, ?5, 'open', ?6, ?7, NULL, NULL, NULL, 0, ?8, NULL, ?9)`,
+				)
+				.run(
+					now,
+					title,
+					body,
+					channel,
+					JSON.stringify(labels),
+					me.id,
+					me.name,
+					JSON.stringify(needs),
+					JSON.stringify(meta),
+				);
+			const id = Number(res.lastInsertRowid);
+			return this.getTaskSync(id)!;
+		});
+	}
+
+	async getTask(id: number): Promise<TaskRow | null> {
+		if (!Number.isInteger(id) || id <= 0) return null;
+		return this.getTaskSync(id);
+	}
+
+	async listTasks(options: ListTasksOptions = {}): Promise<TaskRow[]> {
+		const nowMs = options.nowMs ?? Date.now();
+		const limit = Math.max(1, Math.min(500, options.limit ?? 100));
+		const all = this.loadAllTasksSync();
+		const byId = new Map(all.map((t) => [t.id, t]));
+		return all.filter((t) => taskMatchesFilter(t, byId, options, nowMs)).slice(0, limit);
+	}
+
+	async claimTask(me: { id: string; name: string }, options: ClaimTaskOptions = {}): Promise<TaskRow | null> {
+		const leaseSec = clampLeaseSeconds(options.leaseSeconds);
+		const nowMs = options.nowMs ?? Date.now();
+		const nowIso = canonicalIso(nowMs);
+		const expiresIso = canonicalIso(nowMs + leaseSec * 1000);
+		const channelFilter = normalizeChannel(options.channel);
+		const labelsFilter = options.labels ? normalizeLabels(options.labels) : null;
+
+		return this.runImmediateSync(() => {
+			const all = this.loadAllTasksSync();
+			const byId = new Map(all.map((t) => [t.id, t]));
+
+			let candidate: TaskRow | undefined;
+			if (options.id !== undefined && options.id !== null) {
+				candidate = byId.get(options.id);
+				if (!candidate) {
+					throw new BusError("task_not_found", `task #${options.id} not found`);
+				}
+				const eff = taskEffectiveState(candidate, byId, nowMs);
+				if (eff === "completed" || eff === "failed" || eff === "cancelled") {
+					throw new BusError("validation_error", `task #${candidate.id} is already ${eff}`);
+				}
+				if (eff === "claimed") {
+					throw new BusError(
+						"task_already_claimed",
+						`task #${candidate.id} is claimed by ${candidate.claimed_by_name ?? candidate.claimed_by_id} until ${candidate.lease_expires_at}`,
+					);
+				}
+				if (eff === "blocked") {
+					throw new BusError("task_not_ready", `task #${candidate.id} is blocked by incomplete dependencies`);
+				}
+			} else {
+				candidate = all.find(
+					(t) =>
+						taskEffectiveState(t, byId, nowMs) === "ready" &&
+						channelMatchesPrefix(t.channel, channelFilter) &&
+						labelsMatch(t.labels, labelsFilter),
+				);
+				if (!candidate) return null;
+			}
+
+			const res = this.db
+				.prepare(
+					`UPDATE tasks
+					    SET status = 'claimed',
+					        claimed_by_id = ?2,
+					        claimed_by_name = ?3,
+					        lease_expires_at = ?4,
+					        epoch = epoch + 1,
+					        updated_at = ?5
+					  WHERE id = ?1
+					    AND (status = 'open' OR (status = 'claimed' AND (lease_expires_at IS NULL OR lease_expires_at <= ?5)))`,
+				)
+				.run(candidate.id, me.id, me.name, expiresIso, nowIso);
+			if (Number(res.changes ?? 0) !== 1) {
+				if (options.id !== undefined && options.id !== null) {
+					throw new BusError("task_already_claimed", `task #${candidate.id} was claimed concurrently`);
+				}
+				return null;
+			}
+			return this.getTaskSync(candidate.id)!;
+		});
+	}
+
+	private updateClaimedTaskSync(
+		id: number,
+		epoch: number,
+		me: { id: string; name: string },
+		nowMs: number,
+		updater: (task: TaskRow, nowIso: string) => void,
+	): TaskRow {
+		const nowIso = canonicalIso(nowMs);
+		return this.runImmediateSync(() => {
+			const task = this.getTaskSync(id);
+			if (!task) throw new BusError("task_not_found", `task #${id} not found`);
+			if (
+				task.status !== "claimed" ||
+				task.claimed_by_id !== me.id ||
+				task.epoch !== epoch ||
+				!isLeaseActive(task, nowMs)
+			) {
+				throw new BusError(
+					"claim_lost",
+					`claim lost on task #${id} (expected epoch=${epoch} by ${me.id}; current status=${task.status}, owner=${task.claimed_by_id ?? "none"}, epoch=${task.epoch})`,
+				);
+			}
+			updater(task, nowIso);
+			return this.getTaskSync(id)!;
+		});
+	}
+
+	async renewTask(
+		id: number,
+		epoch: number,
+		me: { id: string; name: string },
+		leaseSeconds?: number | null,
+		nowMs = Date.now(),
+	): Promise<TaskRow> {
+		const leaseSec = clampLeaseSeconds(leaseSeconds);
+		const expiresIso = canonicalIso(nowMs + leaseSec * 1000);
+		return this.updateClaimedTaskSync(id, epoch, me, nowMs, (_task, nowIso) => {
+			this.db
+				.prepare("UPDATE tasks SET lease_expires_at = ?2, updated_at = ?3 WHERE id = ?1")
+				.run(id, expiresIso, nowIso);
+		});
+	}
+
+	async completeTask(
+		id: number,
+		epoch: number,
+		me: { id: string; name: string },
+		result?: string | null,
+		nowMs = Date.now(),
+	): Promise<TaskRow> {
+		const cleanResult = validateTaskResult(result);
+		return this.updateClaimedTaskSync(id, epoch, me, nowMs, (_task, nowIso) => {
+			this.db
+				.prepare("UPDATE tasks SET status = 'completed', lease_expires_at = NULL, result = ?2, updated_at = ?3 WHERE id = ?1")
+				.run(id, cleanResult, nowIso);
+		});
+	}
+
+	async failTask(
+		id: number,
+		epoch: number,
+		me: { id: string; name: string },
+		result?: string | null,
+		nowMs = Date.now(),
+	): Promise<TaskRow> {
+		const cleanResult = validateTaskResult(result);
+		return this.updateClaimedTaskSync(id, epoch, me, nowMs, (_task, nowIso) => {
+			this.db
+				.prepare("UPDATE tasks SET status = 'failed', lease_expires_at = NULL, result = ?2, updated_at = ?3 WHERE id = ?1")
+				.run(id, cleanResult, nowIso);
+		});
+	}
+
+	async releaseTask(
+		id: number,
+		epoch: number,
+		me: { id: string; name: string },
+		nowMs = Date.now(),
+	): Promise<TaskRow> {
+		return this.updateClaimedTaskSync(id, epoch, me, nowMs, (_task, nowIso) => {
+			this.db
+				.prepare(
+					`UPDATE tasks
+					    SET status = 'open', claimed_by_id = NULL, claimed_by_name = NULL,
+					        lease_expires_at = NULL, updated_at = ?2
+					  WHERE id = ?1`,
+				)
+				.run(id, nowIso);
+		});
+	}
+
+	async cancelTask(id: number, _me: { id: string; name: string }): Promise<TaskRow> {
+		const nowIso = canonicalIso();
+		return this.runImmediateSync(() => {
+			const task = this.getTaskSync(id);
+			if (!task) throw new BusError("task_not_found", `task #${id} not found`);
+			if (task.status === "completed" || task.status === "failed") {
+				throw new BusError("validation_error", `cannot cancel task #${id}: already ${task.status}`);
+			}
+			if (task.status === "cancelled") return task;
+			this.db
+				.prepare(
+					`UPDATE tasks
+					    SET status = 'cancelled', claimed_by_id = NULL, claimed_by_name = NULL,
+					        lease_expires_at = NULL, updated_at = ?2
+					  WHERE id = ?1`,
+				)
+				.run(id, nowIso);
+			return this.getTaskSync(id)!;
+		});
+	}
+
+	async pruneAll(days = 14): Promise<PruneReport> {
+		const cutoff = canonicalIso(Date.now() - days * 86400 * 1000);
+		return this.runImmediateSync(() => {
+			const msgRes = this.db.prepare("DELETE FROM messages WHERE ts < ?1").run(cutoff);
+			const allTasks = this.loadAllTasksSync();
+			const referenced = new Set<number>();
+			for (const task of allTasks) {
+				for (const depId of task.needs) referenced.add(depId);
+			}
+			const delTask = this.db.prepare("DELETE FROM tasks WHERE id = ?1");
+			let removedTasks = 0;
+			for (const task of allTasks) {
+				if (
+					(task.status === "completed" || task.status === "failed" || task.status === "cancelled") &&
+					task.updated_at < cutoff &&
+					!referenced.has(task.id)
+				) {
+					removedTasks += Number(delTask.run(task.id).changes ?? 0);
+				}
+			}
+			return {
+				messages: Number(msgRes.changes ?? 0),
+				tasks: removedTasks,
+				scheduled: 0,
+				reactions: 0,
+				blobs: 0,
+			};
+		});
+	}
+
 	async prune(days = 14): Promise<number> {
-		const cutoff = new Date(Date.now() - days * 86400 * 1000).toISOString();
-		const res = this.db.prepare("DELETE FROM messages WHERE ts < ?1").run(cutoff);
-		return Number(res.changes ?? 0);
+		const report = await this.pruneAll(days);
+		return report.messages;
 	}
 
 	async sweepSessions(): Promise<number> {
@@ -520,6 +954,16 @@ export class SqliteBusStore implements BusStore {
 		const sessions = Number(this.db.prepare<{ c: number }>("SELECT COUNT(*) AS c FROM sessions").get()?.c ?? 0);
 		const messages = Number(this.db.prepare<{ c: number }>("SELECT COUNT(*) AS c FROM messages").get()?.c ?? 0);
 		const live = (await this.listSessions(500)).length;
-		return { sessions, live, messages };
+		const allTasks = this.loadAllTasksSync();
+		const byId = new Map(allTasks.map((t) => [t.id, t]));
+		const nowMs = Date.now();
+		let openTasks = 0;
+		let claimedTasks = 0;
+		for (const t of allTasks) {
+			const eff = taskEffectiveState(t, byId, nowMs);
+			if (eff === "ready" || eff === "blocked") openTasks++;
+			else if (eff === "claimed") claimedTasks++;
+		}
+		return { sessions, live, messages, tasks: allTasks.length, open_tasks: openTasks, claimed_tasks: claimedTasks };
 	}
 }

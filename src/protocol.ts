@@ -8,6 +8,7 @@
  */
 import { homedir } from "node:os";
 import { join } from "node:path";
+import type { TaskFilterStatus, TaskRow } from "./store/types.ts";
 
 const env = (primary: string, fallback?: string): string | undefined =>
 	process.env[primary]?.trim() || (fallback ? process.env[fallback]?.trim() : undefined);
@@ -96,8 +97,25 @@ export interface WatchRequest {
 	enabled: boolean;
 }
 
+export interface TasksRequest {
+	t: "tasks";
+	n: number;
+	action: "create" | "list" | "get" | "claim" | "renew" | "complete" | "fail" | "release" | "cancel";
+	id?: number;
+	title?: string;
+	body?: string;
+	channel?: string;
+	labels?: Record<string, string>;
+	needs?: number[];
+	status?: TaskFilterStatus;
+	limit?: number;
+	leaseSeconds?: number;
+	epoch?: number;
+	result?: string;
+}
+
 /** Everything a session asks for and waits on, as opposed to fire-and-forget. */
-export type RequestMessage = SendRequest | InboxRequest | SessionsRequest | WatchRequest;
+export type RequestMessage = SendRequest | InboxRequest | SessionsRequest | WatchRequest | TasksRequest;
 
 export type ToDaemon = HelloMessage | BeatMessage | RequestMessage;
 
@@ -154,7 +172,11 @@ export interface DaemonReply {
 	rows?: WireSession[];
 	/** The row behind a rendered inbox entry. */
 	message?: WireMessage;
+	/** Task rows returned by `tasks` requests. */
+	task?: TaskRow;
+	tasks?: TaskRow[];
 	error?: string;
+	errorCode?: string;
 }
 
 export interface DaemonHello {

@@ -13,18 +13,37 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import {
+	BusError,
 	KINDS,
 	alive,
+	canonicalIso,
+	channelMatchesPrefix,
+	clampLeaseSeconds,
+	isLeaseActive,
+	labelsMatch,
+	normalizeChannel,
+	normalizeLabels,
 	pidAlive,
 	sleep,
+	taskEffectiveState,
+	taskMatchesFilter,
+	validateNeedsInput,
+	validateTaskResult,
+	validateTaskTitle,
 	type BusStats,
 	type BusStore,
+	type ClaimTaskOptions,
+	type CreateTaskOptions,
 	type HeartbeatOptions,
 	type Identity,
 	type Kind,
+	type ListTasksOptions,
 	type MessageRow,
+	type PruneReport,
 	type SendResult,
 	type SessionRow,
+	type TaskRow,
+	type TaskStatus,
 } from "./types.ts";
 
 interface StoredSession {
@@ -252,11 +271,102 @@ function parseCursors(content: string): StoredCursor[] {
 	return cursors;
 }
 
+function serializeTask(task: TaskRow): string {
+	const header = {
+		id: task.id,
+		ts: task.ts,
+		updated_at: task.updated_at,
+		title: task.title,
+		channel: task.channel,
+		labels: task.labels,
+		status: task.status,
+		created_by_id: task.created_by_id,
+		created_by_name: task.created_by_name,
+		claimed_by_id: task.claimed_by_id,
+		claimed_by_name: task.claimed_by_name,
+		lease_expires_at: task.lease_expires_at,
+		epoch: task.epoch,
+		needs: task.needs,
+		result: task.result,
+		meta: task.meta,
+	};
+	const ch = task.channel ? ` #${task.channel}` : "";
+	const claim = task.claimed_by_name ? ` (claimed by ${task.claimed_by_name}, epoch ${task.epoch})` : "";
+	return [
+		`## #${task.id} [${task.status}]${ch} ${task.title}${claim}`,
+		`<!-- bus:${JSON.stringify(header)} -->`,
+		"",
+		escapeBody(task.body),
+		"",
+		MSG_END,
+		"",
+	].join("\n");
+}
+
+function serializeTasks(tasks: TaskRow[]): string {
+	const header = "# peer-bus tasks\n\n";
+	return header + tasks.map(serializeTask).join("\n");
+}
+
+function parseTasks(content: string): TaskRow[] {
+	const tasks: TaskRow[] = [];
+	const lines = content.split("\n");
+	let i = 0;
+	while (i < lines.length) {
+		const match = MSG_META_RE.exec(lines[i]!.trim());
+		if (!match) {
+			i++;
+			continue;
+		}
+		let header: Omit<TaskRow, "body"> | null = null;
+		try {
+			header = JSON.parse(match[1]!) as Omit<TaskRow, "body">;
+		} catch {
+			i++;
+			continue;
+		}
+		i++;
+		if (i < lines.length && lines[i] === "") i++;
+		const bodyLines: string[] = [];
+		while (i < lines.length && lines[i]!.trim() !== MSG_END) {
+			bodyLines.push(lines[i]!);
+			i++;
+		}
+		if (i < lines.length && lines[i]!.trim() === MSG_END) i++;
+		while (bodyLines.length > 0 && bodyLines[bodyLines.length - 1] === "") {
+			bodyLines.pop();
+		}
+		if (header && typeof header.id === "number") {
+			tasks.push({
+				id: Number(header.id),
+				ts: header.ts,
+				updated_at: header.updated_at ?? header.ts,
+				title: header.title ?? "",
+				body: unescapeBody(bodyLines),
+				channel: header.channel ?? null,
+				labels: header.labels && typeof header.labels === "object" ? header.labels : {},
+				status: (header.status ?? "open") as TaskStatus,
+				created_by_id: header.created_by_id ?? "",
+				created_by_name: header.created_by_name ?? "",
+				claimed_by_id: header.claimed_by_id ?? null,
+				claimed_by_name: header.claimed_by_name ?? null,
+				lease_expires_at: header.lease_expires_at ?? null,
+				epoch: Number(header.epoch ?? 0),
+				needs: Array.isArray(header.needs) ? header.needs.map(Number) : [],
+				result: header.result ?? null,
+				meta: header.meta && typeof header.meta === "object" ? header.meta : {},
+			});
+		}
+	}
+	return tasks;
+}
+
 export class MarkdownBusStore implements BusStore {
 	readonly kind = "md" as const;
 	readonly messagesFile: string;
 	readonly sessionsFile: string;
 	readonly cursorsFile: string;
+	readonly tasksFile: string;
 
 	constructor(targetPath: string) {
 		if (targetPath.toLowerCase().endsWith(".md")) {
@@ -265,10 +375,12 @@ export class MarkdownBusStore implements BusStore {
 			this.messagesFile = targetPath;
 			this.sessionsFile = join(dir, `${stem}.sessions.md`);
 			this.cursorsFile = join(dir, `${stem}.cursors.md`);
+			this.tasksFile = join(dir, `${stem}.tasks.md`);
 		} else {
 			this.messagesFile = join(targetPath, "messages.md");
 			this.sessionsFile = join(targetPath, "sessions.md");
 			this.cursorsFile = join(targetPath, "cursors.md");
+			this.tasksFile = join(targetPath, "tasks.md");
 		}
 	}
 
@@ -286,6 +398,11 @@ export class MarkdownBusStore implements BusStore {
 		if (!existsSync(this.cursorsFile)) {
 			await withFileLock(this.cursorsFile, () => {
 				if (!existsSync(this.cursorsFile)) atomicWrite(this.cursorsFile, serializeCursors([]));
+			});
+		}
+		if (!existsSync(this.tasksFile)) {
+			await withFileLock(this.tasksFile, () => {
+				if (!existsSync(this.tasksFile)) atomicWrite(this.tasksFile, serializeTasks([]));
 			});
 		}
 	}
@@ -319,6 +436,15 @@ export class MarkdownBusStore implements BusStore {
 
 	private writeCursors(cursors: StoredCursor[]): void {
 		atomicWrite(this.cursorsFile, serializeCursors(cursors));
+	}
+
+	private readTasks(): TaskRow[] {
+		if (!existsSync(this.tasksFile)) return [];
+		return parseTasks(readFileSync(this.tasksFile, "utf8"));
+	}
+
+	private writeTasks(tasks: TaskRow[]): void {
+		atomicWrite(this.tasksFile, serializeTasks(tasks));
 	}
 
 	async heartbeat(me: Identity, options: HeartbeatOptions = {}): Promise<void> {
@@ -588,15 +714,258 @@ export class MarkdownBusStore implements BusStore {
 		}
 	}
 
-	async prune(days = 14): Promise<number> {
-		return await withFileLock(this.messagesFile, () => {
-			const cutoff = Date.now() - days * 86400 * 1000;
+	async createTask(me: { id: string; name: string }, options: CreateTaskOptions): Promise<TaskRow> {
+		const title = validateTaskTitle(options.title);
+		const body = (options.body ?? "").trim();
+		const channel = normalizeChannel(options.channel);
+		const labels = normalizeLabels(options.labels);
+		const needs = validateNeedsInput(options.needs);
+		const meta = options.meta && typeof options.meta === "object" && !Array.isArray(options.meta) ? options.meta : {};
+		const now = canonicalIso();
+
+		return await withFileLock(this.tasksFile, () => {
+			const tasks = this.readTasks();
+			const existingIds = new Set(tasks.map((t) => t.id));
+			for (const depId of needs) {
+				if (!existingIds.has(depId)) {
+					throw new BusError("invalid_dependency", `dependency task #${depId} does not exist`);
+				}
+			}
+			const nextId = tasks.reduce((max, t) => Math.max(max, t.id), 0) + 1;
+			const row: TaskRow = {
+				id: nextId,
+				ts: now,
+				updated_at: now,
+				title,
+				body,
+				channel,
+				labels,
+				status: "open",
+				created_by_id: me.id,
+				created_by_name: me.name,
+				claimed_by_id: null,
+				claimed_by_name: null,
+				lease_expires_at: null,
+				epoch: 0,
+				needs,
+				result: null,
+				meta,
+			};
+			tasks.push(row);
+			this.writeTasks(tasks);
+			return row;
+		});
+	}
+
+	async getTask(id: number): Promise<TaskRow | null> {
+		if (!Number.isInteger(id) || id <= 0) return null;
+		return this.readTasks().find((t) => t.id === id) ?? null;
+	}
+
+	async listTasks(options: ListTasksOptions = {}): Promise<TaskRow[]> {
+		const nowMs = options.nowMs ?? Date.now();
+		const limit = Math.max(1, Math.min(500, options.limit ?? 100));
+		const all = this.readTasks().sort((a, b) => a.id - b.id);
+		const byId = new Map(all.map((t) => [t.id, t]));
+		return all.filter((t) => taskMatchesFilter(t, byId, options, nowMs)).slice(0, limit);
+	}
+
+	async claimTask(me: { id: string; name: string }, options: ClaimTaskOptions = {}): Promise<TaskRow | null> {
+		const leaseSec = clampLeaseSeconds(options.leaseSeconds);
+		const nowMs = options.nowMs ?? Date.now();
+		const nowIso = canonicalIso(nowMs);
+		const expiresIso = canonicalIso(nowMs + leaseSec * 1000);
+		const channelFilter = normalizeChannel(options.channel);
+		const labelsFilter = options.labels ? normalizeLabels(options.labels) : null;
+
+		return await withFileLock(this.tasksFile, () => {
+			const tasks = this.readTasks().sort((a, b) => a.id - b.id);
+			const byId = new Map(tasks.map((t) => [t.id, t]));
+
+			let candidate: TaskRow | undefined;
+			if (options.id !== undefined && options.id !== null) {
+				candidate = byId.get(options.id);
+				if (!candidate) {
+					throw new BusError("task_not_found", `task #${options.id} not found`);
+				}
+				const eff = taskEffectiveState(candidate, byId, nowMs);
+				if (eff === "completed" || eff === "failed" || eff === "cancelled") {
+					throw new BusError("validation_error", `task #${candidate.id} is already ${eff}`);
+				}
+				if (eff === "claimed") {
+					throw new BusError(
+						"task_already_claimed",
+						`task #${candidate.id} is claimed by ${candidate.claimed_by_name ?? candidate.claimed_by_id} until ${candidate.lease_expires_at}`,
+					);
+				}
+				if (eff === "blocked") {
+					throw new BusError("task_not_ready", `task #${candidate.id} is blocked by incomplete dependencies`);
+				}
+			} else {
+				candidate = tasks.find(
+					(t) =>
+						taskEffectiveState(t, byId, nowMs) === "ready" &&
+						channelMatchesPrefix(t.channel, channelFilter) &&
+						labelsMatch(t.labels, labelsFilter),
+				);
+				if (!candidate) return null;
+			}
+
+			candidate.status = "claimed";
+			candidate.claimed_by_id = me.id;
+			candidate.claimed_by_name = me.name;
+			candidate.lease_expires_at = expiresIso;
+			candidate.epoch += 1;
+			candidate.updated_at = nowIso;
+			this.writeTasks(tasks);
+			return { ...candidate };
+		});
+	}
+
+	private async updateClaimedTask(
+		id: number,
+		epoch: number,
+		me: { id: string; name: string },
+		nowMs: number,
+		updater: (task: TaskRow, nowIso: string) => void,
+	): Promise<TaskRow> {
+		const nowIso = canonicalIso(nowMs);
+		return await withFileLock(this.tasksFile, () => {
+			const tasks = this.readTasks();
+			const task = tasks.find((t) => t.id === id);
+			if (!task) throw new BusError("task_not_found", `task #${id} not found`);
+			if (
+				task.status !== "claimed" ||
+				task.claimed_by_id !== me.id ||
+				task.epoch !== epoch ||
+				!isLeaseActive(task, nowMs)
+			) {
+				throw new BusError(
+					"claim_lost",
+					`claim lost on task #${id} (expected epoch=${epoch} by ${me.id}; current status=${task.status}, owner=${task.claimed_by_id ?? "none"}, epoch=${task.epoch})`,
+				);
+			}
+			updater(task, nowIso);
+			this.writeTasks(tasks);
+			return { ...task };
+		});
+	}
+
+	async renewTask(
+		id: number,
+		epoch: number,
+		me: { id: string; name: string },
+		leaseSeconds?: number | null,
+		nowMs = Date.now(),
+	): Promise<TaskRow> {
+		const leaseSec = clampLeaseSeconds(leaseSeconds);
+		const expiresIso = canonicalIso(nowMs + leaseSec * 1000);
+		return await this.updateClaimedTask(id, epoch, me, nowMs, (task, nowIso) => {
+			task.lease_expires_at = expiresIso;
+			task.updated_at = nowIso;
+		});
+	}
+
+	async completeTask(
+		id: number,
+		epoch: number,
+		me: { id: string; name: string },
+		result?: string | null,
+		nowMs = Date.now(),
+	): Promise<TaskRow> {
+		const cleanResult = validateTaskResult(result);
+		return await this.updateClaimedTask(id, epoch, me, nowMs, (task, nowIso) => {
+			task.status = "completed";
+			task.lease_expires_at = null;
+			task.result = cleanResult;
+			task.updated_at = nowIso;
+		});
+	}
+
+	async failTask(
+		id: number,
+		epoch: number,
+		me: { id: string; name: string },
+		result?: string | null,
+		nowMs = Date.now(),
+	): Promise<TaskRow> {
+		const cleanResult = validateTaskResult(result);
+		return await this.updateClaimedTask(id, epoch, me, nowMs, (task, nowIso) => {
+			task.status = "failed";
+			task.lease_expires_at = null;
+			task.result = cleanResult;
+			task.updated_at = nowIso;
+		});
+	}
+
+	async releaseTask(
+		id: number,
+		epoch: number,
+		me: { id: string; name: string },
+		nowMs = Date.now(),
+	): Promise<TaskRow> {
+		return await this.updateClaimedTask(id, epoch, me, nowMs, (task, nowIso) => {
+			task.status = "open";
+			task.claimed_by_id = null;
+			task.claimed_by_name = null;
+			task.lease_expires_at = null;
+			task.updated_at = nowIso;
+		});
+	}
+
+	async cancelTask(id: number, _me: { id: string; name: string }): Promise<TaskRow> {
+		const nowIso = canonicalIso();
+		return await withFileLock(this.tasksFile, () => {
+			const tasks = this.readTasks();
+			const task = tasks.find((t) => t.id === id);
+			if (!task) throw new BusError("task_not_found", `task #${id} not found`);
+			if (task.status === "completed" || task.status === "failed") {
+				throw new BusError("validation_error", `cannot cancel task #${id}: already ${task.status}`);
+			}
+			if (task.status === "cancelled") return { ...task };
+			task.status = "cancelled";
+			task.claimed_by_id = null;
+			task.claimed_by_name = null;
+			task.lease_expires_at = null;
+			task.updated_at = nowIso;
+			this.writeTasks(tasks);
+			return { ...task };
+		});
+	}
+
+	async pruneAll(days = 14): Promise<PruneReport> {
+		const cutoffMs = Date.now() - days * 86400 * 1000;
+		const removedMessages = await withFileLock(this.messagesFile, () => {
 			const messages = this.readMessages();
-			const kept = messages.filter((m) => Date.parse(m.ts) >= cutoff);
+			const kept = messages.filter((m) => Date.parse(m.ts) >= cutoffMs);
 			const removed = messages.length - kept.length;
 			if (removed > 0) this.writeMessages(kept);
 			return removed;
 		});
+		const removedTasks = await withFileLock(this.tasksFile, () => {
+			const tasks = this.readTasks();
+			const referenced = new Set<number>();
+			for (const t of tasks) {
+				for (const depId of t.needs) referenced.add(depId);
+			}
+			const kept = tasks.filter(
+				(t) =>
+					!(
+						(t.status === "completed" || t.status === "failed" || t.status === "cancelled") &&
+						Date.parse(t.updated_at) < cutoffMs &&
+						!referenced.has(t.id)
+					),
+			);
+			const removed = tasks.length - kept.length;
+			if (removed > 0) this.writeTasks(kept);
+			return removed;
+		});
+		return { messages: removedMessages, tasks: removedTasks, scheduled: 0, reactions: 0, blobs: 0 };
+	}
+
+	async prune(days = 14): Promise<number> {
+		const report = await this.pruneAll(days);
+		return report.messages;
 	}
 
 	async sweepSessions(): Promise<number> {
@@ -614,6 +983,16 @@ export class MarkdownBusStore implements BusStore {
 		const sessions = this.readSessions().length;
 		const messages = this.readMessages().length;
 		const live = (await this.listSessions(500)).length;
-		return { sessions, live, messages };
+		const allTasks = this.readTasks();
+		const byId = new Map(allTasks.map((t) => [t.id, t]));
+		const nowMs = Date.now();
+		let openTasks = 0;
+		let claimedTasks = 0;
+		for (const t of allTasks) {
+			const eff = taskEffectiveState(t, byId, nowMs);
+			if (eff === "ready" || eff === "blocked") openTasks++;
+			else if (eff === "claimed") claimedTasks++;
+		}
+		return { sessions, live, messages, tasks: allTasks.length, open_tasks: openTasks, claimed_tasks: claimedTasks };
 	}
 }

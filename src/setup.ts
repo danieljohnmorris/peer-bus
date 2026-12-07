@@ -1048,7 +1048,7 @@ const AGY_RULE_CONTENT = [
 	"You are connected to **peer-bus**, a shared message bus and live roster for coding agents (Claude Code, Codex, Cursor, OpenCode, Antigravity, omp, etc.).",
 	"",
 	"- Incoming direct peer messages (`[peer-bus #id ...]`) are pushed automatically; reply using the `peer-bus` MCP tool `peer_send` with `reply_to: <id>` when asked a question or given a steer.",
-	"- Use `peer_sessions` to see live peer sessions and what they are working on, `peer_label` to advertise your current task, `peer_send` / `peer_ask` to message or ask a peer, and `peer_receive` to read full messages or recent traffic.",
+	"- Use `peer_sessions` to see live peer sessions and what they are working on, `peer_label` to advertise your current task, `peer_send` / `peer_ask` to message or ask a peer, `peer_receive` to read full messages or recent traffic, and `peer_tasks` to create/claim/complete shared tasks with leases & dependencies.",
 	"- Never send secrets, tokens, or credentials over `peer-bus`.",
 	"",
 ].join("\n");

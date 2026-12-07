@@ -1,0 +1,405 @@
+/**
+ * Core request/push/pump engine for the peer-bus daemon.
+ * Separated from process/socket/lock lifecycle in `src/daemon.ts` so every
+ * wire handler, push filter, and tick invariant can be unit-tested in-process.
+ */
+import type { Socket } from "node:net";
+import { formatMessage, formatRoster, formatTaskDetail, formatTasks } from "./format.ts";
+import {
+	REQUEST_CHARS,
+	encode,
+	excerpt,
+	type BeatMessage,
+	type DaemonHello,
+	type DaemonReply,
+	type FromDaemon,
+	type HelloMessage,
+	type PeerPush,
+	type SessionIdentity,
+	type TasksRequest,
+	type ToDaemon,
+	type WireMessage,
+} from "./protocol.ts";
+import { BusError, type BusStore, type Identity, type MessageRow } from "./store/index.ts";
+
+export interface DaemonSocketLike {
+	write(chunk: string): unknown;
+	destroy(): unknown;
+	end(): unknown;
+}
+
+export interface AttachedSession {
+	socket: DaemonSocketLike;
+	session: SessionIdentity;
+	label: string | null;
+	status: string;
+	activity: string | null;
+	delivering: boolean;
+}
+
+export interface DaemonEngineOptions {
+	reader?: string;
+	log?: (message: string) => void;
+}
+
+const PUSH_MEMORY = 500;
+const PUSH_SESSIONS = 64;
+
+export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions = {}) {
+	const READER = options.reader ?? "daemon";
+	const log = options.log ?? (() => {});
+	const attached = new Map<string, AttachedSession>();
+	const delivered = new Map<string, Set<number>>();
+	let lastEvent = Date.now();
+
+	function identity(conn: AttachedSession): Identity {
+		return {
+			id: conn.session.id,
+			name: conn.session.name,
+			host: conn.session.host,
+			agent: conn.session.agent ?? null,
+			cwd: conn.session.cwd ?? null,
+			model: conn.session.model ?? null,
+			pid: conn.session.pid ?? null,
+		};
+	}
+
+	function remember(sessionId: string, id: number): void {
+		let seen = delivered.get(sessionId);
+		if (seen) delivered.delete(sessionId);
+		else seen = new Set<number>();
+		delivered.set(sessionId, seen);
+		seen.add(id);
+		while (seen.size > PUSH_MEMORY) {
+			const oldest = seen.values().next().value;
+			if (oldest === undefined) break;
+			seen.delete(oldest);
+		}
+		while (delivered.size > PUSH_SESSIONS) {
+			const oldest = delivered.keys().next().value;
+			if (oldest === undefined) break;
+			delivered.delete(oldest);
+		}
+	}
+
+	function push(conn: AttachedSession, row: MessageRow): void {
+		if (!conn.delivering) return;
+		const request = row.kind === "ask" || row.kind === "steer";
+		const clipped = excerpt(row.text, request ? REQUEST_CHARS : undefined);
+		const payload: PeerPush = {
+			t: "msg",
+			id: row.id,
+			kind: row.kind,
+			from_id: row.from_id,
+			to_id: row.to_id,
+			from_name: row.from_name,
+			ts: row.ts,
+			reply_to: row.reply_to,
+			excerpt: clipped.text,
+			more: clipped.more,
+		};
+		conn.socket.write(encode(payload));
+		remember(conn.session.id, row.id);
+	}
+
+	function wireMessage(row: MessageRow): WireMessage {
+		return {
+			id: row.id,
+			ts: row.ts,
+			kind: row.kind,
+			from_id: row.from_id,
+			from_name: row.from_name,
+			to_id: row.to_id,
+			reply_to: row.reply_to,
+			text: row.text,
+		};
+	}
+
+	function requireSession(conn: AttachedSession | null): AttachedSession {
+		if (!conn) throw new Error("peer-bus: session not registered on the bus daemon");
+		return conn;
+	}
+
+	async function handleHello(socket: DaemonSocketLike, message: HelloMessage): Promise<DaemonHello> {
+		const previous = attached.get(message.session.id);
+		if (previous && previous.socket !== socket) previous.socket.destroy();
+		const conn: AttachedSession = {
+			socket,
+			session: message.session,
+			label: message.label?.trim() || null,
+			status: "idle",
+			activity: null,
+			delivering: true,
+		};
+		attached.set(message.session.id, conn);
+		lastEvent = Date.now();
+		try {
+			await bus.heartbeat(identity(conn), { status: conn.status, label: conn.label });
+			await bus.initCursor(READER, message.session.id);
+		} catch (error) {
+			if (attached.get(message.session.id) === conn) attached.delete(message.session.id);
+			const text = error instanceof Error ? error.message : String(error);
+			log(`hello ${conn.session.name} failed: ${text}`);
+			return { t: "hello", ok: false, error: text, close: true };
+		}
+		log(`hello ${conn.session.name} (${attached.size} attached)`);
+		return { t: "hello", ok: true };
+	}
+
+	async function handleSend(conn: AttachedSession, message: ToDaemon & { t: "send" }): Promise<DaemonReply> {
+		const me = { id: conn.session.id, name: conn.session.name };
+		const result = await bus.send(me, message.to, message.kind, message.text, { replyTo: message.replyTo });
+		const row = await bus.getMessage(result.id);
+		for (const recipient of result.recipients) {
+			const local = attached.get(recipient.id);
+			if (local && row) push(local, row);
+		}
+		const names = result.recipients.map((recipient) => recipient.name).join(", ") || "(broadcast)";
+		return { t: "reply", n: message.n, ok: true, messageId: result.id, text: `#${result.id} ${message.kind} -> ${names}` };
+	}
+
+	async function handleInbox(conn: AttachedSession, message: ToDaemon & { t: "inbox" }): Promise<DaemonReply> {
+		if (message.msgId !== undefined) {
+			const row = await bus.getMessage(message.msgId);
+			const visible = row && (row.from_id === conn.session.id || row.to_id === conn.session.id || row.to_id === null);
+			if (!visible) {
+				return { t: "reply", n: message.n, ok: false, error: `no peer-bus message #${message.msgId}` };
+			}
+			return {
+				t: "reply",
+				n: message.n,
+				ok: true,
+				body: row.text,
+				text: formatMessage(row, conn.session.id),
+				message: wireMessage(row),
+			};
+		}
+		const rows = await bus.recent(conn.session.id, message.limit ?? 15);
+		if (rows.length === 0) return { t: "reply", n: message.n, ok: true, text: "peer-bus: no traffic yet" };
+		const ordered = rows.reverse();
+		return {
+			t: "reply",
+			n: message.n,
+			ok: true,
+			text: ordered.map((row) => formatMessage(row, conn.session.id)).join("\n\n"),
+			message: ordered[ordered.length - 1] ? wireMessage(ordered[ordered.length - 1]!) : undefined,
+		};
+	}
+
+	async function handleSessions(conn: AttachedSession, message: ToDaemon & { t: "sessions" }): Promise<DaemonReply> {
+		const rows = await bus.listSessions(message.limit ?? 40);
+		const visible = message.includeSelf ? rows : rows.filter((row) => row.id !== conn.session.id);
+		return {
+			t: "reply",
+			n: message.n,
+			ok: true,
+			text: formatRoster(visible, conn.session.id),
+			rows: visible.map((row) => ({
+				id: row.id,
+				name: row.name,
+				host: row.host,
+				agent: row.agent,
+				model: row.model,
+				status: row.status,
+				label: row.label,
+				activity: row.activity,
+				age_seconds: row.age_seconds,
+			})),
+		};
+	}
+
+	async function handleTasks(conn: AttachedSession, message: TasksRequest): Promise<DaemonReply> {
+		const me = { id: conn.session.id, name: conn.session.name };
+		switch (message.action) {
+			case "create": {
+				const task = await bus.createTask(me, {
+					title: message.title ?? "",
+					body: message.body,
+					channel: message.channel,
+					labels: message.labels,
+					needs: message.needs,
+				});
+				return { t: "reply", n: message.n, ok: true, task, text: `created #${task.id}: ${task.title}` };
+			}
+			case "list": {
+				const all = await bus.listTasks({ status: "all", limit: 500 });
+				const rows = await bus.listTasks({
+					status: message.status ?? "all",
+					channel: message.channel,
+					labels: message.labels,
+					limit: message.limit ?? 50,
+				});
+				return { t: "reply", n: message.n, ok: true, tasks: rows, text: formatTasks(rows, all) };
+			}
+			case "get": {
+				const task = await bus.getTask(message.id ?? 0);
+				if (!task) throw new BusError("task_not_found", `task #${message.id} not found`);
+				const all = await bus.listTasks({ status: "all", limit: 500 });
+				return { t: "reply", n: message.n, ok: true, task, text: formatTaskDetail(task, all) };
+			}
+			case "claim": {
+				const task = await bus.claimTask(me, {
+					id: message.id,
+					channel: message.channel,
+					labels: message.labels,
+					leaseSeconds: message.leaseSeconds,
+				});
+				if (!task) {
+					return { t: "reply", n: message.n, ok: true, text: "peer-bus: no ready task available to claim" };
+				}
+				return {
+					t: "reply",
+					n: message.n,
+					ok: true,
+					task,
+					text: `claimed #${task.id} (epoch ${task.epoch}, lease until ${task.lease_expires_at}): ${task.title}`,
+				};
+			}
+			case "renew": {
+				if (message.id === undefined || message.epoch === undefined) {
+					throw new BusError("validation_error", "renew requires id and epoch");
+				}
+				const task = await bus.renewTask(message.id, message.epoch, me, message.leaseSeconds);
+				return {
+					t: "reply",
+					n: message.n,
+					ok: true,
+					task,
+					text: `renewed #${task.id} (epoch ${task.epoch}, lease until ${task.lease_expires_at})`,
+				};
+			}
+			case "complete": {
+				if (message.id === undefined || message.epoch === undefined) {
+					throw new BusError("validation_error", "complete requires id and epoch");
+				}
+				const task = await bus.completeTask(message.id, message.epoch, me, message.result);
+				return { t: "reply", n: message.n, ok: true, task, text: `completed #${task.id}: ${task.title}` };
+			}
+			case "fail": {
+				if (message.id === undefined || message.epoch === undefined) {
+					throw new BusError("validation_error", "fail requires id and epoch");
+				}
+				const task = await bus.failTask(message.id, message.epoch, me, message.result);
+				return { t: "reply", n: message.n, ok: true, task, text: `failed #${task.id}: ${task.title}` };
+			}
+			case "release": {
+				if (message.id === undefined || message.epoch === undefined) {
+					throw new BusError("validation_error", "release requires id and epoch");
+				}
+				const task = await bus.releaseTask(message.id, message.epoch, me);
+				return { t: "reply", n: message.n, ok: true, task, text: `released #${task.id}: ${task.title}` };
+			}
+			case "cancel": {
+				if (message.id === undefined) throw new BusError("validation_error", "cancel requires id");
+				const task = await bus.cancelTask(message.id, me);
+				return { t: "reply", n: message.n, ok: true, task, text: `cancelled #${task.id}: ${task.title}` };
+			}
+		}
+	}
+
+	async function handleBeat(conn: AttachedSession, message: BeatMessage): Promise<void> {
+		const label = message.label?.trim() ?? conn.label;
+		const changed = label !== conn.label;
+		conn.label = label || null;
+		conn.status = message.status ?? conn.status;
+		conn.activity = message.activity ?? null;
+		lastEvent = Date.now();
+		if (changed) {
+			await bus.heartbeat(identity(conn), { status: conn.status, label: conn.label, activity: conn.activity });
+		}
+	}
+
+	async function handleMessage(
+		socket: DaemonSocketLike,
+		conn: AttachedSession | null,
+		message: ToDaemon,
+	): Promise<{ conn: AttachedSession | null; out?: FromDaemon; close?: boolean }> {
+		switch (message.t) {
+			case "hello": {
+				const hello = await handleHello(socket, message);
+				return { conn: attached.get(message.session.id) ?? null, out: hello, close: hello.close === true };
+			}
+			case "beat":
+				await handleBeat(requireSession(conn), message);
+				return { conn };
+			case "watch": {
+				const session = requireSession(conn);
+				session.delivering = message.enabled;
+				return {
+					conn,
+					out: {
+						t: "reply",
+						n: message.n,
+						ok: true,
+						text: message.enabled ? "peer-bus: receiving" : "peer-bus: muted (messages queue on the bus)",
+					},
+				};
+			}
+			case "send":
+				return { conn, out: await handleSend(requireSession(conn), message) };
+			case "inbox":
+				return { conn, out: await handleInbox(requireSession(conn), message) };
+			case "sessions":
+				return { conn, out: await handleSessions(requireSession(conn), message) };
+			case "tasks":
+				return { conn, out: await handleTasks(requireSession(conn), message) };
+		}
+	}
+
+	async function dispatchFrame(
+		socket: DaemonSocketLike,
+		conn: AttachedSession | null,
+		message: ToDaemon,
+	): Promise<{ conn: AttachedSession | null; close?: boolean }> {
+		try {
+			const handled = await handleMessage(socket, conn, message);
+			if (handled.out) socket.write(encode(handled.out));
+			if (handled.close) socket.end();
+			return { conn: handled.conn, close: handled.close };
+		} catch (error) {
+			const n = "n" in message ? message.n : 0;
+			const text = error instanceof Error ? error.message : String(error);
+			const errorCode = error instanceof BusError ? error.code : undefined;
+			socket.write(encode({ t: "reply", n, ok: false, error: text, ...(errorCode ? { errorCode } : {}) }));
+			if (!conn) socket.end();
+			return { conn };
+		}
+	}
+
+	async function pump(): Promise<void> {
+		for (const [id, conn] of attached) {
+			if (!conn.delivering) continue;
+			const rows = await bus.poll(READER, id, 25);
+			const seen = delivered.get(id);
+			for (const row of rows) {
+				if (seen?.has(row.id)) continue;
+				push(conn, row);
+			}
+		}
+	}
+
+	async function publishRegistry(): Promise<void> {
+		for (const conn of attached.values()) {
+			await bus.heartbeat(identity(conn), { status: conn.status, label: conn.label, activity: conn.activity });
+		}
+	}
+
+	function detach(conn: AttachedSession | null, socket: Socket | DaemonSocketLike): void {
+		if (conn && attached.get(conn.session.id)?.socket === socket) {
+			attached.delete(conn.session.id);
+			void bus.setStatus(conn.session.id, "offline");
+			log(`bye ${conn.session.name} (${attached.size} attached)`);
+		}
+	}
+
+	return {
+		attached,
+		delivered,
+		getLastEvent: () => lastEvent,
+		dispatchFrame,
+		handleMessage,
+		pump,
+		publishRegistry,
+		detach,
+	};
+}

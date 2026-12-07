@@ -8,18 +8,37 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DB_QUERY_MS } from "../protocol.ts";
 import {
+	BusError,
 	KINDS,
 	alive,
+	canonicalIso,
+	channelMatchesPrefix,
+	clampLeaseSeconds,
+	isLeaseActive,
+	labelsMatch,
+	normalizeChannel,
+	normalizeLabels,
 	sleep,
+	taskEffectiveState,
+	taskMatchesFilter,
+	validateNeedsInput,
+	validateTaskResult,
+	validateTaskTitle,
 	type BusStats,
 	type BusStore,
+	type ClaimTaskOptions,
+	type CreateTaskOptions,
 	type HeartbeatOptions,
 	type Identity,
 	type Kind,
+	type ListTasksOptions,
 	type LivenessFields,
 	type MessageRow,
+	type PruneReport,
 	type SendResult,
 	type SessionRow,
+	type TaskRow,
+	type TaskStatus,
 } from "./types.ts";
 
 export interface DbClient {
@@ -95,15 +114,95 @@ function numeric(row: MessageRow): MessageRow {
 	return row;
 }
 
+function normalizePgJsonObj(raw: unknown): Record<string, unknown> {
+	if (raw && typeof raw === "object" && !Array.isArray(raw)) return raw as Record<string, unknown>;
+	if (typeof raw === "string") {
+		try {
+			const parsed = JSON.parse(raw);
+			if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
+		} catch {
+			// ignore
+		}
+	}
+	return {};
+}
+
+function normalizePgLabels(raw: unknown): Record<string, string> {
+	const obj = normalizePgJsonObj(raw);
+	const out: Record<string, string> = {};
+	for (const [k, v] of Object.entries(obj)) {
+		if (typeof v === "string") out[k] = v;
+	}
+	return out;
+}
+
+function normalizePgNumbers(raw: unknown): number[] {
+	if (Array.isArray(raw)) return raw.map(Number).filter((n) => Number.isInteger(n) && n > 0);
+	if (typeof raw === "string") {
+		try {
+			const parsed = JSON.parse(raw);
+			if (Array.isArray(parsed)) return parsed.map(Number).filter((n) => Number.isInteger(n) && n > 0);
+		} catch {
+			// ignore
+		}
+	}
+	return [];
+}
+
+function normalizePgTimestamp(raw: unknown): string {
+	if (raw instanceof Date) return raw.toISOString();
+	if (typeof raw === "string" && raw) {
+		const ms = Date.parse(raw);
+		return Number.isFinite(ms) ? new Date(ms).toISOString() : raw;
+	}
+	return new Date().toISOString();
+}
+
+function normalizePgTaskRow(raw: Record<string, unknown>): TaskRow {
+	const leaseRaw = raw.lease_expires_at;
+	return {
+		id: Number(raw.id),
+		ts: normalizePgTimestamp(raw.ts),
+		updated_at: normalizePgTimestamp(raw.updated_at ?? raw.ts),
+		title: String(raw.title ?? ""),
+		body: String(raw.body ?? ""),
+		channel: raw.channel === null || raw.channel === undefined ? null : String(raw.channel),
+		labels: normalizePgLabels(raw.labels),
+		status: String(raw.status ?? "open") as TaskStatus,
+		created_by_id: String(raw.created_by_id ?? ""),
+		created_by_name: String(raw.created_by_name ?? ""),
+		claimed_by_id: raw.claimed_by_id === null || raw.claimed_by_id === undefined ? null : String(raw.claimed_by_id),
+		claimed_by_name:
+			raw.claimed_by_name === null || raw.claimed_by_name === undefined ? null : String(raw.claimed_by_name),
+		lease_expires_at: leaseRaw === null || leaseRaw === undefined ? null : normalizePgTimestamp(leaseRaw),
+		epoch: Number(raw.epoch ?? 0),
+		needs: normalizePgNumbers(raw.needs),
+		result: raw.result === null || raw.result === undefined ? null : String(raw.result),
+		meta: normalizePgJsonObj(raw.meta),
+	};
+}
+
+function mapPgError(error: unknown): unknown {
+	const code = (error as { code?: string; errno?: string })?.code ?? (error as { errno?: string })?.errno;
+	const msg = error instanceof Error ? error.message : String(error);
+	if (code === "42P01" || code === "42703" || /relation "bus\.(tasks|scheduled_messages|reactions)" does not exist/i.test(msg)) {
+		return new Error(`peer-bus: Postgres schema outdated — run \`peer-bus migrate\` (${msg})`);
+	}
+	return error;
+}
+
 export class PostgresBusStore implements BusStore {
 	readonly kind = "postgres" as const;
 	private readonly explicitUrl?: string;
 	private readonly explicitEnvFile?: string;
+	private readonly injectedClient?: DbClient;
 	private client: DbClient | undefined;
 
-	constructor(explicitUrl?: string, explicitEnvFile?: string) {
+	constructor(explicitUrl?: string, explicitEnvFile?: string, injectedClient?: DbClient) {
 		this.explicitUrl = explicitUrl;
 		this.explicitEnvFile = explicitEnvFile;
+		this.injectedClient = injectedClient;
+		if (injectedClient) this.client = injectedClient;
 	}
 
 	private db(): DbClient {
@@ -114,26 +213,39 @@ export class PostgresBusStore implements BusStore {
 		return this.client;
 	}
 
-	private async query<T = Record<string, unknown>>(text: string, params: unknown[] = []): Promise<T[]> {
-		const run = this.db().unsafe<T>(text, params);
+	private async withTimeout<T>(run: Promise<T>): Promise<T> {
 		const giveUp = Promise.withResolvers<never>();
 		const timer = setTimeout(() => {
-			void this.close();
+			if (!this.injectedClient) void this.close();
 			giveUp.reject(
 				new Error(`peer-bus: no answer from Postgres within ${DB_QUERY_MS}ms — discarding the pool`),
 			);
 		}, DB_QUERY_MS);
 		try {
 			return await Promise.race([run, giveUp.promise]);
+		} catch (error) {
+			throw mapPgError(error);
 		} finally {
 			clearTimeout(timer);
 		}
 	}
 
+	private async query<T = Record<string, unknown>>(text: string, params: unknown[] = []): Promise<T[]> {
+		return await this.withTimeout(this.db().unsafe<T>(text, params));
+	}
+
+	private async withTx<T>(fn: (tx: DbClient) => Promise<T>): Promise<T> {
+		const client = this.db();
+		if (typeof client.begin === "function") {
+			return await this.withTimeout(client.begin(fn));
+		}
+		return await this.withTimeout(fn(client));
+	}
+
 	async close(): Promise<void> {
 		const current = this.client;
 		this.client = undefined;
-		if (!current) return;
+		if (!current || current === this.injectedClient) return;
 		try {
 			await current.close({ timeout: 1 });
 		} catch {
@@ -400,12 +512,267 @@ export class PostgresBusStore implements BusStore {
 		}
 	}
 
-	async prune(days = 14): Promise<number> {
-		const rows = await this.query<{ id: string }>(
+	async createTask(me: { id: string; name: string }, options: CreateTaskOptions): Promise<TaskRow> {
+		const title = validateTaskTitle(options.title);
+		const body = (options.body ?? "").trim();
+		const channel = normalizeChannel(options.channel);
+		const labels = normalizeLabels(options.labels);
+		const needs = validateNeedsInput(options.needs);
+		const meta = options.meta && typeof options.meta === "object" && !Array.isArray(options.meta) ? options.meta : {};
+
+		return await this.withTx(async (tx) => {
+			if (needs.length > 0) {
+				const found = await tx.unsafe<{ id: string }>(
+					`select id from bus.tasks where id = any(array(select (jsonb_array_elements_text($1::text::jsonb))::bigint))`,
+					[JSON.stringify(needs)],
+				);
+				const foundIds = new Set(found.map((r) => Number(r.id)));
+				for (const depId of needs) {
+					if (!foundIds.has(depId)) {
+						throw new BusError("invalid_dependency", `dependency task #${depId} does not exist`);
+					}
+				}
+			}
+			const rows = await tx.unsafe<Record<string, unknown>>(
+				`insert into bus.tasks (title, body, channel, labels, status, created_by_id, created_by_name, epoch, needs, meta)
+				 values ($1, $2, $3, $4::text::jsonb, 'open', $5, $6, 0, $7::text::jsonb, $8::text::jsonb)
+				 returning *`,
+				[title, body, channel, JSON.stringify(labels), me.id, me.name, JSON.stringify(needs), JSON.stringify(meta)],
+			);
+			return normalizePgTaskRow(rows[0]!);
+		});
+	}
+
+	async getTask(id: number): Promise<TaskRow | null> {
+		if (!Number.isInteger(id) || id <= 0) return null;
+		const rows = await this.query<Record<string, unknown>>("select * from bus.tasks where id = $1", [id]);
+		return rows[0] ? normalizePgTaskRow(rows[0]) : null;
+	}
+
+	async listTasks(options: ListTasksOptions = {}): Promise<TaskRow[]> {
+		const nowMs = options.nowMs ?? Date.now();
+		const limit = Math.max(1, Math.min(500, options.limit ?? 100));
+		const rows = (await this.query<Record<string, unknown>>("select * from bus.tasks order by id asc")).map(
+			normalizePgTaskRow,
+		);
+		const byId = new Map(rows.map((t) => [t.id, t]));
+		return rows.filter((t) => taskMatchesFilter(t, byId, options, nowMs)).slice(0, limit);
+	}
+
+	async claimTask(me: { id: string; name: string }, options: ClaimTaskOptions = {}): Promise<TaskRow | null> {
+		const leaseSec = clampLeaseSeconds(options.leaseSeconds);
+		const nowMs = options.nowMs ?? Date.now();
+		const nowIso = canonicalIso(nowMs);
+		const expiresIso = canonicalIso(nowMs + leaseSec * 1000);
+		const channelFilter = normalizeChannel(options.channel);
+		const labelsFilter = options.labels ? normalizeLabels(options.labels) : null;
+
+		return await this.withTx(async (tx) => {
+			const allRows = (
+				await tx.unsafe<Record<string, unknown>>("select * from bus.tasks order by id asc for update skip locked")
+			).map(normalizePgTaskRow);
+			const byId = new Map(allRows.map((t) => [t.id, t]));
+
+			let candidate: TaskRow | undefined;
+			if (options.id !== undefined && options.id !== null) {
+				candidate = byId.get(options.id);
+				if (!candidate) {
+					const check = await tx.unsafe<Record<string, unknown>>("select * from bus.tasks where id = $1", [options.id]);
+					if (!check[0]) throw new BusError("task_not_found", `task #${options.id} not found`);
+					throw new BusError("task_already_claimed", `task #${options.id} is locked by another claimer`);
+				}
+				const eff = taskEffectiveState(candidate, byId, nowMs);
+				if (eff === "completed" || eff === "failed" || eff === "cancelled") {
+					throw new BusError("validation_error", `task #${candidate.id} is already ${eff}`);
+				}
+				if (eff === "claimed") {
+					throw new BusError(
+						"task_already_claimed",
+						`task #${candidate.id} is claimed by ${candidate.claimed_by_name ?? candidate.claimed_by_id} until ${candidate.lease_expires_at}`,
+					);
+				}
+				if (eff === "blocked") {
+					throw new BusError("task_not_ready", `task #${candidate.id} is blocked by incomplete dependencies`);
+				}
+			} else {
+				candidate = allRows.find(
+					(t) =>
+						taskEffectiveState(t, byId, nowMs) === "ready" &&
+						channelMatchesPrefix(t.channel, channelFilter) &&
+						labelsMatch(t.labels, labelsFilter),
+				);
+				if (!candidate) return null;
+			}
+
+			const updated = await tx.unsafe<Record<string, unknown>>(
+				`update bus.tasks
+				    set status = 'claimed',
+				        claimed_by_id = $2,
+				        claimed_by_name = $3,
+				        lease_expires_at = $4::timestamptz,
+				        epoch = epoch + 1,
+				        updated_at = $5::timestamptz
+				  where id = $1
+				    and (status = 'open' or (status = 'claimed' and (lease_expires_at is null or lease_expires_at <= $5::timestamptz)))
+				  returning *`,
+				[candidate.id, me.id, me.name, expiresIso, nowIso],
+			);
+			if (!updated[0]) {
+				if (options.id !== undefined && options.id !== null) {
+					throw new BusError("task_already_claimed", `task #${candidate.id} was claimed concurrently`);
+				}
+				return null;
+			}
+			return normalizePgTaskRow(updated[0]);
+		});
+	}
+
+	private async fencedTaskUpdate(
+		id: number,
+		epoch: number,
+		me: { id: string; name: string },
+		nowMs: number,
+		sql: string,
+		params: unknown[],
+	): Promise<TaskRow> {
+		const updated = await this.query<Record<string, unknown>>(sql, params);
+		if (updated[0]) return normalizePgTaskRow(updated[0]);
+		const existing = await this.getTask(id);
+		if (!existing) throw new BusError("task_not_found", `task #${id} not found`);
+		throw new BusError(
+			"claim_lost",
+			`claim lost on task #${id} (expected epoch=${epoch} by ${me.id}; current status=${existing.status}, owner=${existing.claimed_by_id ?? "none"}, epoch=${existing.epoch})`,
+		);
+	}
+
+	async renewTask(
+		id: number,
+		epoch: number,
+		me: { id: string; name: string },
+		leaseSeconds?: number | null,
+		nowMs = Date.now(),
+	): Promise<TaskRow> {
+		const leaseSec = clampLeaseSeconds(leaseSeconds);
+		const nowIso = canonicalIso(nowMs);
+		const expiresIso = canonicalIso(nowMs + leaseSec * 1000);
+		return await this.fencedTaskUpdate(
+			id,
+			epoch,
+			me,
+			nowMs,
+			`update bus.tasks
+			    set lease_expires_at = $5::timestamptz, updated_at = $4::timestamptz
+			  where id = $1 and status = 'claimed' and claimed_by_id = $2 and epoch = $3 and lease_expires_at > $4::timestamptz
+			  returning *`,
+			[id, me.id, epoch, nowIso, expiresIso],
+		);
+	}
+
+	async completeTask(
+		id: number,
+		epoch: number,
+		me: { id: string; name: string },
+		result?: string | null,
+		nowMs = Date.now(),
+	): Promise<TaskRow> {
+		const nowIso = canonicalIso(nowMs);
+		const cleanResult = validateTaskResult(result);
+		return await this.fencedTaskUpdate(
+			id,
+			epoch,
+			me,
+			nowMs,
+			`update bus.tasks
+			    set status = 'completed', lease_expires_at = null, result = $5, updated_at = $4::timestamptz
+			  where id = $1 and status = 'claimed' and claimed_by_id = $2 and epoch = $3 and lease_expires_at > $4::timestamptz
+			  returning *`,
+			[id, me.id, epoch, nowIso, cleanResult],
+		);
+	}
+
+	async failTask(
+		id: number,
+		epoch: number,
+		me: { id: string; name: string },
+		result?: string | null,
+		nowMs = Date.now(),
+	): Promise<TaskRow> {
+		const nowIso = canonicalIso(nowMs);
+		const cleanResult = validateTaskResult(result);
+		return await this.fencedTaskUpdate(
+			id,
+			epoch,
+			me,
+			nowMs,
+			`update bus.tasks
+			    set status = 'failed', lease_expires_at = null, result = $5, updated_at = $4::timestamptz
+			  where id = $1 and status = 'claimed' and claimed_by_id = $2 and epoch = $3 and lease_expires_at > $4::timestamptz
+			  returning *`,
+			[id, me.id, epoch, nowIso, cleanResult],
+		);
+	}
+
+	async releaseTask(
+		id: number,
+		epoch: number,
+		me: { id: string; name: string },
+		nowMs = Date.now(),
+	): Promise<TaskRow> {
+		const nowIso = canonicalIso(nowMs);
+		return await this.fencedTaskUpdate(
+			id,
+			epoch,
+			me,
+			nowMs,
+			`update bus.tasks
+			    set status = 'open', claimed_by_id = null, claimed_by_name = null,
+			        lease_expires_at = null, updated_at = $4::timestamptz
+			  where id = $1 and status = 'claimed' and claimed_by_id = $2 and epoch = $3 and lease_expires_at > $4::timestamptz
+			  returning *`,
+			[id, me.id, epoch, nowIso],
+		);
+	}
+
+	async cancelTask(id: number, _me: { id: string; name: string }): Promise<TaskRow> {
+		const existing = await this.getTask(id);
+		if (!existing) throw new BusError("task_not_found", `task #${id} not found`);
+		if (existing.status === "completed" || existing.status === "failed") {
+			throw new BusError("validation_error", `cannot cancel task #${id}: already ${existing.status}`);
+		}
+		if (existing.status === "cancelled") return existing;
+		const rows = await this.query<Record<string, unknown>>(
+			`update bus.tasks
+			    set status = 'cancelled', claimed_by_id = null, claimed_by_name = null,
+			        lease_expires_at = null, updated_at = now()
+			  where id = $1
+			  returning *`,
+			[id],
+		);
+		return normalizePgTaskRow(rows[0]!);
+	}
+
+	async pruneAll(days = 14): Promise<PruneReport> {
+		const msgRows = await this.query<{ id: string }>(
 			`delete from bus.messages where ts < now() - ($1 || ' days')::interval returning id`,
 			[String(days)],
 		);
-		return rows.length;
+		const taskRows = await this.query<{ id: string }>(
+			`delete from bus.tasks
+			  where status in ('completed', 'failed', 'cancelled')
+			    and updated_at < now() - ($1 || ' days')::interval
+			    and id not in (
+			      select (elem)::bigint
+			        from bus.tasks, jsonb_array_elements_text(needs) as elem
+			    )
+			  returning id`,
+			[String(days)],
+		);
+		return { messages: msgRows.length, tasks: taskRows.length, scheduled: 0, reactions: 0, blobs: 0 };
+	}
+
+	async prune(days = 14): Promise<number> {
+		const report = await this.pruneAll(days);
+		return report.messages;
 	}
 
 	async sweepSessions(): Promise<number> {
@@ -427,12 +794,18 @@ export class PostgresBusStore implements BusStore {
 	}
 
 	async stats(): Promise<BusStats> {
-		const rows = await this.query<{ sessions: string; messages: string }>(
+		const rows = await this.query<{ sessions: string; messages: string; tasks?: string }>(
 			`select (select count(*) from bus.sessions) as sessions,
-			        (select count(*) from bus.messages) as messages`,
+			        (select count(*) from bus.messages) as messages,
+			        (select count(*) from bus.tasks) as tasks`,
 		);
 		const row = rows[0];
 		const live = (await this.listSessions(500)).length;
-		return { sessions: Number(row?.sessions ?? 0), live, messages: Number(row?.messages ?? 0) };
+		return {
+			sessions: Number(row?.sessions ?? 0),
+			live,
+			messages: Number(row?.messages ?? 0),
+			tasks: row?.tasks !== undefined ? Number(row.tasks) : undefined,
+		};
 	}
 }

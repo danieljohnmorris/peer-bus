@@ -22,9 +22,16 @@ import {
 	resolveLocalAgySessionById,
 	updateAgySessionLabel,
 } from "./agy.ts";
-import { formatMessage, formatRoster } from "./format.ts";
+import { formatMessage, formatRoster, formatTaskDetail, formatTasks } from "./format.ts";
 import { lineSplitter } from "./protocol.ts";
-import { createStore, localHost, type Identity, type Kind } from "./store/index.ts";
+import {
+	BusError,
+	createStore,
+	localHost,
+	type Identity,
+	type Kind,
+	type TaskFilterStatus,
+} from "./store/index.ts";
 
 interface JsonRpcRequest {
 	jsonrpc: "2.0";
@@ -37,8 +44,8 @@ const SUPPORTED_VERSIONS = new Set(["2024-11-05", "2025-03-26", "2025-06-18"]);
 const DEFAULT_PROTOCOL_VERSION = "2024-11-05";
 const SERVER_INFO = { name: "peer-bus", version: "1.3.0" };
 const SERVER_INSTRUCTIONS =
-	"You are connected to peer-bus, a shared message bus and live roster for coding agent sessions (Claude Code, Codex, Cursor, OpenCode, Antigravity/agy, VS Code, Claude Desktop, omp, Hermes, T3 Code). " +
-	"Use peer_sessions to see who is online and what they are working on, peer_label to advertise your current task, peer_send/peer_ask to coordinate or ask another agent, and peer_receive to check replies or unread messages. " +
+	"You are connected to peer-bus, a shared message bus, live roster, and claimable task queue for coding agent sessions (Claude Code, Codex, Cursor, OpenCode, Antigravity/agy, VS Code, Claude Desktop, omp, Hermes, T3 Code). " +
+	"Use peer_sessions to see who is online and what they are working on, peer_label to advertise your current task, peer_send/peer_ask to coordinate or ask another agent, peer_receive to check replies or unread messages, and peer_tasks to create/claim/renew/complete/fail shared tasks with leases and dependencies. " +
 	"Never send secrets or credentials over the bus.";
 
 const TOOLS = [
@@ -111,6 +118,48 @@ const TOOLS = [
 			},
 		},
 	},
+	{
+		name: "peer_tasks",
+		description:
+			"Manage the shared claimable task queue with TTL leases, fencing epochs (`claim_lost`), and `needs` dependencies.",
+		inputSchema: {
+			type: "object",
+			required: ["action"],
+			properties: {
+				action: {
+					type: "string",
+					enum: ["create", "list", "get", "claim", "renew", "complete", "fail", "release", "cancel"],
+					description: "Task operation to perform",
+				},
+				id: { type: "number", description: "Task id (for get/claim/renew/complete/fail/release/cancel)" },
+				title: { type: "string", description: "Short task title (for create)" },
+				body: { type: "string", description: "Detailed task description (for create)" },
+				channel: { type: "string", description: "Optional channel scope (for create/list/claim)" },
+				labels: {
+					type: "object",
+					additionalProperties: { type: "string" },
+					description: "Key-value labels (for create/list/claim)",
+				},
+				needs: {
+					type: "array",
+					items: { type: "number" },
+					description: "Prerequisite task ids that must complete first (for create)",
+				},
+				status: {
+					type: "string",
+					enum: ["open", "claimed", "ready", "blocked", "completed", "failed", "cancelled", "all"],
+					description: "Status filter for list (default 'all')",
+				},
+				limit: { type: "number", description: "Max tasks to list (default 50)" },
+				lease_seconds: { type: "number", description: "Lease duration in seconds (default 900, range 30..86400)" },
+				epoch: {
+					type: "number",
+					description: "Fencing epoch returned by claim (required for renew/complete/fail/release)",
+				},
+				result: { type: "string", description: "Completion summary or failure reason (for complete/fail)" },
+			},
+		},
+	},
 ];
 
 const MCP_BOOLEAN_FLAGS = new Set(["hook-managed"]);
@@ -120,7 +169,10 @@ function parseFlags(argv: string[]): Record<string, string> {
 	for (let i = 0; i < argv.length; i++) {
 		const token = argv[i]!;
 		if (!token.startsWith("--")) continue;
-		const [name, inline] = token.slice(2).split("=", 2) as [string, string | undefined];
+		const body = token.slice(2);
+		const eqIdx = body.indexOf("=");
+		const name = eqIdx === -1 ? body : body.slice(0, eqIdx);
+		const inline = eqIdx === -1 ? undefined : body.slice(eqIdx + 1);
 		if (inline !== undefined) flags[name] = inline;
 		else if (MCP_BOOLEAN_FLAGS.has(name)) flags[name] = "1";
 		else if (argv[i + 1] !== undefined && !argv[i + 1]!.startsWith("--")) flags[name] = argv[++i]!;
@@ -329,12 +381,109 @@ export function runMcpServer(argv: string[]): Promise<number> {
 					updateAgySessionLabel(me.id, currentLabel);
 					return { content: [{ type: "text", text: `${me.name}: label = ${currentLabel ?? "(cleared)"}` }] };
 				}
+				case "peer_tasks": {
+					const action = String(args.action ?? "").trim();
+					const id = typeof args.id === "number" ? args.id : undefined;
+					const epoch = typeof args.epoch === "number" ? args.epoch : undefined;
+					const channel = typeof args.channel === "string" ? args.channel : undefined;
+					const labels =
+						args.labels && typeof args.labels === "object" && !Array.isArray(args.labels)
+							? (args.labels as Record<string, string>)
+							: undefined;
+					const leaseSeconds = typeof args.lease_seconds === "number" ? args.lease_seconds : undefined;
+					switch (action) {
+						case "create": {
+							const needs = Array.isArray(args.needs) ? args.needs.map(Number) : undefined;
+							const task = await store.createTask(me, {
+								title: String(args.title ?? ""),
+								body: typeof args.body === "string" ? args.body : undefined,
+								channel,
+								labels,
+								needs,
+							});
+							return { content: [{ type: "text", text: `created #${task.id}: ${task.title}` }] };
+						}
+						case "list": {
+							const status = (typeof args.status === "string" ? args.status : "all") as TaskFilterStatus;
+							const limit = typeof args.limit === "number" ? args.limit : 50;
+							const all = await store.listTasks({ status: "all", limit: 500 });
+							const rows = await store.listTasks({ status, channel, labels, limit });
+							return { content: [{ type: "text", text: formatTasks(rows, all) }] };
+						}
+						case "get": {
+							if (id === undefined) throw new BusError("validation_error", "get requires id");
+							const task = await store.getTask(id);
+							if (!task) throw new BusError("task_not_found", `task #${id} not found`);
+							const all = await store.listTasks({ status: "all", limit: 500 });
+							return { content: [{ type: "text", text: formatTaskDetail(task, all) }] };
+						}
+						case "claim": {
+							const task = await store.claimTask(me, { id, channel, labels, leaseSeconds });
+							if (!task) return { content: [{ type: "text", text: "peer-bus: no ready task available to claim" }] };
+							return {
+								content: [
+									{
+										type: "text",
+										text: `claimed #${task.id} (epoch ${task.epoch}, lease until ${task.lease_expires_at}): ${task.title}`,
+									},
+								],
+							};
+						}
+						case "renew": {
+							if (id === undefined || epoch === undefined) {
+								throw new BusError("validation_error", "renew requires id and epoch");
+							}
+							const task = await store.renewTask(id, epoch, me, leaseSeconds);
+							return {
+								content: [
+									{ type: "text", text: `renewed #${task.id} (epoch ${task.epoch}, lease until ${task.lease_expires_at})` },
+								],
+							};
+						}
+						case "complete": {
+							if (id === undefined || epoch === undefined) {
+								throw new BusError("validation_error", "complete requires id and epoch");
+							}
+							const result = typeof args.result === "string" ? args.result : undefined;
+							const task = await store.completeTask(id, epoch, me, result);
+							return { content: [{ type: "text", text: `completed #${task.id}: ${task.title}` }] };
+						}
+						case "fail": {
+							if (id === undefined || epoch === undefined) {
+								throw new BusError("validation_error", "fail requires id and epoch");
+							}
+							const result = typeof args.result === "string" ? args.result : undefined;
+							const task = await store.failTask(id, epoch, me, result);
+							return { content: [{ type: "text", text: `failed #${task.id}: ${task.title}` }] };
+						}
+						case "release": {
+							if (id === undefined || epoch === undefined) {
+								throw new BusError("validation_error", "release requires id and epoch");
+							}
+							const task = await store.releaseTask(id, epoch, me);
+							return { content: [{ type: "text", text: `released #${task.id}: ${task.title}` }] };
+						}
+						case "cancel": {
+							if (id === undefined) throw new BusError("validation_error", "cancel requires id");
+							const task = await store.cancelTask(id, me);
+							return { content: [{ type: "text", text: `cancelled #${task.id}: ${task.title}` }] };
+						}
+						default:
+							throw new BusError("validation_error", `unknown peer_tasks action '${action}'`);
+					}
+				}
 				default:
 					return { content: [{ type: "text", text: `unknown tool '${name}'` }], isError: true };
 			}
 		} catch (error) {
+			const text =
+				error instanceof BusError
+					? `[${error.code}] ${error.message}`
+					: error instanceof Error
+						? error.message
+						: String(error);
 			return {
-				content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }],
+				content: [{ type: "text", text }],
 				isError: true,
 			};
 		}

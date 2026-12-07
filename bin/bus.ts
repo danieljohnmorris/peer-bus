@@ -14,8 +14,10 @@
  *   peer-bus label <text> --as <me>     set what this session is working on
  *   peer-bus migrate | prune | stats
  */
+import { spawn } from "node:child_process";
 import { runAgyHook, runAgySidecar, runAgyWatch } from "../src/agy.ts";
-import { formatMessage, formatRoster } from "../src/format.ts";
+import { flagList, flagString, parseCliArgs, type ParsedCliArgs } from "../src/cli-args.ts";
+import { formatMessage, formatRoster, formatTaskDetail, formatTasks } from "../src/format.ts";
 import { runMcpServer } from "../src/mcp.ts";
 import {
 	formatDoctorReport,
@@ -28,47 +30,24 @@ import {
 	runUninstall,
 	type InstallMode,
 } from "../src/setup.ts";
-import { cliIdentity, createStore, sleep, type BusStore, type Identity, type Kind } from "../src/store/index.ts";
+import {
+	BusError,
+	clampLeaseSeconds,
+	cliIdentity,
+	createStore,
+	parseDurationSeconds,
+	parseLabelPairs,
+	sleep,
+	type BusStore,
+	type Identity,
+	type Kind,
+	type TaskFilterStatus,
+} from "../src/store/index.ts";
 
 let store: BusStore | undefined;
 
-interface Args {
-	command: string;
-	positional: string[];
-	flags: Record<string, string | boolean>;
-}
-
-const BOOLEAN_FLAGS = new Set(["json", "dry-run", "all", "npx", "bunx", "local", "purge", "help"]);
-
-function parseArgs(argv: string[]): Args {
-	const positional: string[] = [];
-	const flags: Record<string, string | boolean> = {};
-	for (let i = 0; i < argv.length; i++) {
-		const token = argv[i]!;
-		if (token === "--") {
-			positional.push(...argv.slice(i + 1));
-			break;
-		}
-		if (token.startsWith("--")) {
-			const [name, inline] = token.slice(2).split("=", 2) as [string, string | undefined];
-			if (inline !== undefined) flags[name] = inline;
-			else if (!BOOLEAN_FLAGS.has(name) && argv[i + 1] !== undefined && !argv[i + 1]!.startsWith("--")) {
-				flags[name] = argv[++i]!;
-			} else flags[name] = true;
-			continue;
-		}
-		positional.push(token);
-	}
-	return { command: positional.shift() ?? "help", positional, flags };
-}
-
-const flagString = (args: Args, name: string): string | undefined => {
-	const value = args.flags[name];
-	return typeof value === "string" ? value : undefined;
-};
-
 /** Identity to act as: an existing session when `--as` is given, else a CLI one. */
-async function resolveIdentity(bus: BusStore, args: Args): Promise<Identity> {
+async function resolveIdentity(bus: BusStore, args: ParsedCliArgs): Promise<Identity> {
 	const reference = flagString(args, "as");
 	if (!reference) return cliIdentity(flagString(args, "name"));
 	const matches = await bus.findSessions(reference);
@@ -92,12 +71,285 @@ async function readStdin(): Promise<string> {
 }
 
 /** Positional text after the recipient, or stdin when the text is `-`. */
-async function messageText(args: Args): Promise<string> {
+async function messageText(args: ParsedCliArgs): Promise<string> {
 	const inline = flagString(args, "text");
 	const positional = args.positional.join(" ").trim();
 	const text = inline ?? positional;
 	if (text === "-") return (await readStdin()).trim();
 	return text;
+}
+
+function parseNeedsFlag(raw?: string): number[] | undefined {
+	if (!raw) return undefined;
+	return raw
+		.split(",")
+		.map((s) => s.trim())
+		.filter(Boolean)
+		.map((s) => Number(s));
+}
+
+async function runTasksCommand(bus: BusStore, args: ParsedCliArgs): Promise<number> {
+	const sub = args.positional.shift() ?? "list";
+	const rawLabels = flagList(args, "label");
+	const labels = rawLabels.length > 0 ? parseLabelPairs(rawLabels) : undefined;
+	const channel = flagString(args, "channel");
+	const leaseFlag = flagString(args, "lease");
+	const leaseSeconds = leaseFlag ? clampLeaseSeconds(leaseFlag) : undefined;
+
+	switch (sub) {
+		case "create": {
+			const title = args.positional.join(" ").trim();
+			let body = flagString(args, "body");
+			if (body === "-") body = (await readStdin()).trim();
+			const me = await resolveIdentity(bus, args);
+			const task = await bus.createTask(me, {
+				title,
+				body,
+				channel,
+				labels,
+				needs: parseNeedsFlag(flagString(args, "needs")),
+			});
+			if (args.flags.json) console.log(JSON.stringify(task, null, 2));
+			else console.log(`created task #${task.id}: ${task.title}`);
+			return 0;
+		}
+		case "list":
+		case "ls": {
+			const status = (flagString(args, "status") ?? "all") as TaskFilterStatus;
+			const limit = Number(flagString(args, "limit") ?? 100);
+			const all = await bus.listTasks({ status: "all", limit: 500 });
+			const rows = await bus.listTasks({ status, channel, labels, limit });
+			if (args.flags.json) console.log(JSON.stringify(rows, null, 2));
+			else console.log(formatTasks(rows, all));
+			return 0;
+		}
+		case "get": {
+			const id = Number(args.positional.shift() ?? 0);
+			if (!id) throw new Error("tasks get needs a task id: `peer-bus tasks get <id>`");
+			const task = await bus.getTask(id);
+			if (!task) throw new BusError("task_not_found", `task #${id} not found`);
+			const all = await bus.listTasks({ status: "all", limit: 500 });
+			if (args.flags.json) console.log(JSON.stringify(task, null, 2));
+			else console.log(formatTaskDetail(task, all));
+			return 0;
+		}
+		case "claim": {
+			const idTok = args.positional.shift();
+			const id = idTok ? Number(idTok) : undefined;
+			const me = await resolveIdentity(bus, args);
+			const waitFlag = flagString(args, "wait");
+			const waitMs = waitFlag ? parseDurationSeconds(waitFlag) * 1000 : 0;
+			const deadline = Date.now() + waitMs;
+			for (;;) {
+				try {
+					const task = await bus.claimTask(me, { id, channel, labels, leaseSeconds });
+					if (task) {
+						if (args.flags.json) console.log(JSON.stringify(task, null, 2));
+						else console.log(`claimed task #${task.id} (epoch ${task.epoch}, lease until ${task.lease_expires_at}): ${task.title}`);
+						return 0;
+					}
+				} catch (error) {
+					if (
+						waitMs > 0 &&
+						error instanceof BusError &&
+						(error.code === "task_not_ready" || error.code === "task_already_claimed")
+					) {
+						// wait and retry until deadline
+					} else {
+						throw error;
+					}
+				}
+				if (Date.now() >= deadline) {
+					if (args.flags.json) console.log("null");
+					else console.log("peer-bus: no ready task available to claim");
+					return 3;
+				}
+				await sleep(Math.min(500, Math.max(50, deadline - Date.now())));
+			}
+		}
+		case "renew": {
+			const id = Number(args.positional.shift() ?? 0);
+			const epoch = Number(flagString(args, "epoch") ?? NaN);
+			if (!id || !Number.isInteger(epoch)) {
+				throw new Error("tasks renew needs id and --epoch: `peer-bus tasks renew <id> --epoch <n>`");
+			}
+			const me = await resolveIdentity(bus, args);
+			const task = await bus.renewTask(id, epoch, me, leaseSeconds);
+			if (args.flags.json) console.log(JSON.stringify(task, null, 2));
+			else console.log(`renewed task #${task.id} (epoch ${task.epoch}, lease until ${task.lease_expires_at})`);
+			return 0;
+		}
+		case "complete":
+		case "fail": {
+			const id = Number(args.positional.shift() ?? 0);
+			const epoch = Number(flagString(args, "epoch") ?? NaN);
+			if (!id || !Number.isInteger(epoch)) {
+				throw new Error(`tasks ${sub} needs id and --epoch: \`peer-bus tasks ${sub} <id> --epoch <n> [<text>]\``);
+			}
+			const me = await resolveIdentity(bus, args);
+			const text = await messageText(args);
+			const task =
+				sub === "complete"
+					? await bus.completeTask(id, epoch, me, text || null)
+					: await bus.failTask(id, epoch, me, text || null);
+			if (args.flags.json) console.log(JSON.stringify(task, null, 2));
+			else console.log(`${sub === "complete" ? "completed" : "failed"} task #${task.id}: ${task.title}`);
+			return 0;
+		}
+		case "release": {
+			const id = Number(args.positional.shift() ?? 0);
+			const epoch = Number(flagString(args, "epoch") ?? NaN);
+			if (!id || !Number.isInteger(epoch)) {
+				throw new Error("tasks release needs id and --epoch: `peer-bus tasks release <id> --epoch <n>`");
+			}
+			const me = await resolveIdentity(bus, args);
+			const task = await bus.releaseTask(id, epoch, me);
+			if (args.flags.json) console.log(JSON.stringify(task, null, 2));
+			else console.log(`released task #${task.id}: ${task.title}`);
+			return 0;
+		}
+		case "cancel": {
+			const id = Number(args.positional.shift() ?? 0);
+			if (!id) throw new Error("tasks cancel needs a task id: `peer-bus tasks cancel <id>`");
+			const me = await resolveIdentity(bus, args);
+			const task = await bus.cancelTask(id, me);
+			if (args.flags.json) console.log(JSON.stringify(task, null, 2));
+			else console.log(`cancelled task #${task.id}: ${task.title}`);
+			return 0;
+		}
+		case "run": {
+			const cmd = args.afterDash;
+			if (cmd.length === 0) {
+				throw new Error("tasks run requires a command after `--`: `peer-bus tasks run [<id>] -- <cmd...>`");
+			}
+			const idTok = args.positional.shift();
+			const id = idTok ? Number(idTok) : undefined;
+			const me = await resolveIdentity(bus, args);
+			const effectiveLease = leaseSeconds ?? clampLeaseSeconds(undefined);
+			const task = await bus.claimTask(me, { id, channel, labels, leaseSeconds: effectiveLease });
+			if (!task) {
+				console.log("peer-bus: no ready task available to run");
+				return 3;
+			}
+			const envRenew = Number(process.env.PEER_BUS_TASK_RENEW_MS ?? "");
+			const renewMs =
+				Number.isFinite(envRenew) && envRenew >= 50
+					? envRenew
+					: Math.max(5000, Math.floor(effectiveLease / 3) * 1000);
+
+			let claimLost = false;
+			let interrupted = false;
+			let killTimer: ReturnType<typeof setTimeout> | null = null;
+			let child: ReturnType<typeof spawn> | null = null;
+
+			const killChild = () => {
+				if (!child || child.killed || child.exitCode !== null) return;
+				try {
+					child.kill("SIGTERM");
+				} catch {
+					// ignore
+				}
+				killTimer = setTimeout(() => {
+					if (child && child.exitCode === null) {
+						try {
+							child.kill("SIGKILL");
+						} catch {
+							// ignore
+						}
+					}
+				}, 2000);
+				killTimer.unref?.();
+			};
+
+			const onSignal = () => {
+				interrupted = true;
+				killChild();
+			};
+			process.once("SIGINT", onSignal);
+			process.once("SIGTERM", onSignal);
+
+			let outputTail = "";
+			const appendOut = (chunk: Buffer | string) => {
+				outputTail += chunk.toString();
+				if (outputTail.length > 8000) outputTail = outputTail.slice(-4000);
+			};
+
+			if (interrupted) {
+				process.removeListener("SIGINT", onSignal);
+				process.removeListener("SIGTERM", onSignal);
+				try {
+					await bus.releaseTask(task.id, task.epoch, me);
+				} catch {
+					// best effort
+				}
+				return 130;
+			}
+
+			child = spawn(cmd[0]!, cmd.slice(1), {
+				stdio: ["inherit", "pipe", "pipe"],
+				env: {
+					...process.env,
+					PEER_BUS_TASK_ID: String(task.id),
+					PEER_BUS_TASK_EPOCH: String(task.epoch),
+					PEER_BUS_TASK_TITLE: task.title,
+				},
+			});
+			child.stdout?.on("data", (chunk: Buffer) => {
+				process.stdout.write(chunk);
+				appendOut(chunk);
+			});
+			child.stderr?.on("data", (chunk: Buffer) => {
+				process.stderr.write(chunk);
+				appendOut(chunk);
+			});
+
+			const renewTimer = setInterval(() => {
+				void bus.renewTask(task.id, task.epoch, me, effectiveLease).catch((error) => {
+					if (error instanceof BusError && error.code === "claim_lost") {
+						claimLost = true;
+						process.stderr.write(`peer-bus: ${error.message} — terminating child process\n`);
+						killChild();
+					}
+				});
+			}, renewMs);
+			renewTimer.unref?.();
+
+			const activeChild = child;
+			const exitCode = await new Promise<number>((resolveExit) => {
+				activeChild.once("error", (err) => {
+					appendOut(`\n${err.message}`);
+					resolveExit(1);
+				});
+				activeChild.once("exit", (code) => {
+					resolveExit(code ?? 1);
+				});
+			});
+
+			clearInterval(renewTimer);
+			if (killTimer) clearTimeout(killTimer);
+			process.removeListener("SIGINT", onSignal);
+			process.removeListener("SIGTERM", onSignal);
+
+			if (claimLost) return 1;
+			if (interrupted) {
+				try {
+					await bus.releaseTask(task.id, task.epoch, me);
+				} catch {
+					// best effort
+				}
+				return 130;
+			}
+			const tail = outputTail.trim().slice(-4000) || null;
+			if (exitCode === 0) {
+				await bus.completeTask(task.id, task.epoch, me, tail);
+				return 0;
+			}
+			await bus.failTask(task.id, task.epoch, me, tail ?? `exited with code ${exitCode}`);
+			return exitCode;
+		}
+		default:
+			throw new Error(`unknown tasks subcommand '${sub}' (use create, list, get, claim, renew, complete, fail, release, cancel, run)`);
+	}
 }
 
 const USAGE = [
@@ -120,15 +372,21 @@ const USAGE = [
 	"  tail [--as <session>] [--interval seconds]",
 	"  label <text> --as <session>",
 	"  whoami --as <session>",
+	"  tasks create <title> [--body <text|->] [--channel <ch>] [--label k=v] [--needs 1,2]",
+	"  tasks list [--status ready|open|claimed|blocked|completed|failed|cancelled|all] [--channel <ch>] [--label k=v]",
+	"  tasks get <id> | tasks cancel <id>",
+	"  tasks claim [<id>] [--channel <ch>] [--label k=v] [--lease 15m] [--wait 10m]",
+	"  tasks renew|complete|fail|release <id> --epoch <n> [<text|->]",
+	"  tasks run [<id>] [--channel <ch>] [--label k=v] [--lease 15m] -- <command...>",
 	"  migrate | stats",
-	"  prune [--days n]         old messages + rows for sessions that are gone",
+	"  prune [--days n]         old messages, unreferenced terminal tasks, and gone sessions",
 	"",
 	"backend flags: --backend sqlite|md|postgres  --path <file-or-dir>  --url <pg-url>",
 ].join("\n");
 
 async function main(argv: string[]): Promise<number> {
 	if (argv[0] === "mcp") {
-		const mcpArgs = parseArgs(argv.slice(1));
+		const mcpArgs = parseCliArgs(argv.slice(1));
 		const reexec = await maybeReexecUnderBun({
 			backend: flagString(mcpArgs, "backend"),
 			path: flagString(mcpArgs, "path"),
@@ -138,7 +396,7 @@ async function main(argv: string[]): Promise<number> {
 		if (reexec !== null) return reexec;
 		return await runMcpServer(argv.slice(1));
 	}
-	const args = parseArgs(argv);
+	const args = parseCliArgs(argv);
 	if (args.command === "help" || args.command === "--help" || args.command === "-h" || args.flags.help) {
 		console.log(USAGE);
 		return 0;
@@ -296,6 +554,10 @@ async function main(argv: string[]): Promise<number> {
 			console.log(JSON.stringify(me, null, 2));
 			return 0;
 		}
+		case "tasks":
+		case "task": {
+			return await runTasksCommand(bus, args);
+		}
 		case "migrate": {
 			await bus.migrate();
 			console.log("bus schema applied");
@@ -303,10 +565,16 @@ async function main(argv: string[]): Promise<number> {
 		}
 		case "prune": {
 			const days = Number(flagString(args, "days") ?? 14);
-			const messages = await bus.prune(days);
+			const report = await bus.pruneAll(days);
 			const sessions = await bus.sweepSessions();
+			const extras: string[] = [];
+			if (report.tasks > 0) extras.push(`${report.tasks} task(s)`);
+			if (report.scheduled > 0) extras.push(`${report.scheduled} scheduled item(s)`);
+			if (report.reactions > 0) extras.push(`${report.reactions} reaction(s)`);
+			if (report.blobs > 0) extras.push(`${report.blobs} attachment blob(s)`);
+			const extraStr = extras.length > 0 ? `, ${extras.join(", ")}` : "";
 			console.log(
-				`deleted ${messages} message(s) older than ${days} days, ${sessions} registry row(s) for sessions that are gone`,
+				`deleted ${report.messages} message(s)${extraStr} older than ${days} days, ${sessions} registry row(s) for sessions that are gone`,
 			);
 			return 0;
 		}

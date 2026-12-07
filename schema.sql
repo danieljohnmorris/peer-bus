@@ -50,3 +50,26 @@ create table if not exists bus.cursors (
   updated_at timestamptz not null default now(),
   primary key (reader, session_id)
 );
+
+create table if not exists bus.tasks (
+  id              bigserial primary key,
+  ts              timestamptz not null default now(),
+  updated_at      timestamptz not null default now(),
+  title           text not null,
+  body            text not null default '',
+  channel         text,
+  labels          jsonb not null default '{}'::jsonb,
+  status          text not null default 'open',
+  created_by_id   text not null,
+  created_by_name text not null,
+  claimed_by_id   text,
+  claimed_by_name text,
+  lease_expires_at timestamptz,
+  epoch           integer not null default 0,
+  needs           jsonb not null default '[]'::jsonb,
+  result          text,
+  meta            jsonb not null default '{}'::jsonb
+);
+
+create index if not exists tasks_status_lease_idx on bus.tasks (status, lease_expires_at);
+create index if not exists tasks_channel_idx on bus.tasks (channel, id);

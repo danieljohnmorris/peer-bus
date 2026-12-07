@@ -50,10 +50,12 @@ import {
 	type RequestMessage,
 	type SessionIdentity,
 	type SendRequest,
+	type TasksRequest,
 	type ToDaemon,
 	type WireMessage,
 	type WireSession,
 } from "./protocol.ts";
+import { BusError, type BusErrorCode } from "./store/types.ts";
 
 const DAEMON_PATH = fileURLToPath(new URL("./daemon.ts", import.meta.url));
 const BEAT_MS = Math.min(
@@ -300,7 +302,12 @@ export default function peerBus(pi: ExtensionAPI): void {
 	};
 
 	const expect = (reply: DaemonReply): DaemonReply => {
-		if (!reply.ok) throw new Error(reply.error ?? "peer-bus: the request failed");
+		if (!reply.ok) {
+			if (reply.errorCode) {
+				throw new BusError(reply.errorCode as BusErrorCode, reply.error ?? "peer-bus: the request failed");
+			}
+			throw new Error(reply.error ?? "peer-bus: the request failed");
+		}
 		return reply;
 	};
 
@@ -710,6 +717,117 @@ export default function peerBus(pi: ExtensionAPI): void {
 		},
 	});
 
+	pi.registerTool({
+		name: "peer_tasks",
+		label: "Shared task queue",
+		description:
+			"Create, list, inspect, claim (with TTL lease and fencing epoch), renew, complete, fail, release, or cancel shared peer-bus tasks with `needs` dependencies.",
+		parameters: pi.zod.object({
+			action: pi.zod.enum(["create", "list", "get", "claim", "renew", "complete", "fail", "release", "cancel"]),
+			id: pi.zod.number().optional().describe("task id"),
+			title: pi.zod.string().optional().describe("short task title (for create)"),
+			body: pi.zod.string().optional().describe("task details (for create)"),
+			channel: pi.zod.string().optional().describe("optional channel scope"),
+			labels: pi.zod.record(pi.zod.string()).optional().describe("key-value labels"),
+			needs: pi.zod.array(pi.zod.number()).optional().describe("prerequisite task ids (for create)"),
+			status: pi.zod
+				.enum(["open", "claimed", "ready", "blocked", "completed", "failed", "cancelled", "all"])
+				.optional()
+				.describe("status filter for list"),
+			limit: pi.zod.number().optional().describe("max tasks to list"),
+			lease_seconds: pi.zod.number().optional().describe("lease duration in seconds (default 900)"),
+			epoch: pi.zod.number().optional().describe("fencing epoch returned by claim (required for renew/complete/fail/release)"),
+			result: pi.zod.string().optional().describe("completion summary or failure reason"),
+		}),
+		async execute(
+			_id,
+			params: {
+				action: TasksRequest["action"];
+				id?: number;
+				title?: string;
+				body?: string;
+				channel?: string;
+				labels?: Record<string, string>;
+				needs?: number[];
+				status?: TasksRequest["status"];
+				limit?: number;
+				lease_seconds?: number;
+				epoch?: number;
+				result?: string;
+			},
+		) {
+			const reply = expect(
+				await request({
+					t: "tasks",
+					n: 0,
+					action: params.action,
+					id: params.id,
+					title: params.title,
+					body: params.body,
+					channel: params.channel,
+					labels: params.labels,
+					needs: params.needs,
+					status: params.status,
+					limit: params.limit,
+					leaseSeconds: params.lease_seconds,
+					epoch: params.epoch,
+					result: params.result,
+				}),
+			);
+			return {
+				content: [{ type: "text" as const, text: reply.text ?? "(ok)" }],
+				details: { task: reply.task, tasks: reply.tasks },
+			};
+		},
+	});
+
+	pi.registerCommand("tasks", {
+		description: "Inspect or act on peer-bus tasks: /tasks [all] | /tasks claim [<id>] | /tasks create <title>",
+		handler: async (args: string, ctx: ExtensionContext) => {
+			const [verb, ...rest] = args.trim().split(/\s+/).filter(Boolean);
+			try {
+				switch (verb) {
+					case "all": {
+						const reply = expect(await request({ t: "tasks", n: 0, action: "list", status: "all", limit: 50 }));
+						ctx.ui.notify(reply.text ?? "peer-bus: no tasks", "info");
+						return;
+					}
+					case "claim": {
+						const id = rest[0] ? Number(rest[0]) : undefined;
+						const reply = expect(
+							await request({ t: "tasks", n: 0, action: "claim", id: id && Number.isInteger(id) ? id : undefined }),
+						);
+						ctx.ui.notify(reply.text ?? "peer-bus: no ready task available", "info");
+						return;
+					}
+					case "create": {
+						const title = rest.join(" ").trim();
+						if (!title) {
+							ctx.ui.notify("usage: /tasks create <title>", "warning");
+							return;
+						}
+						const reply = expect(await request({ t: "tasks", n: 0, action: "create", title }));
+						ctx.ui.notify(reply.text ?? "task created", "info");
+						return;
+					}
+					default: {
+						const reply = expect(await request({ t: "tasks", n: 0, action: "list", status: "open", limit: 30 }));
+						const claimed = expect(await request({ t: "tasks", n: 0, action: "list", status: "claimed", limit: 30 }));
+						const combined = [...(claimed.tasks ?? []), ...(reply.tasks ?? [])];
+						if (combined.length === 0) {
+							ctx.ui.notify("peer-bus: no open or claimed tasks", "info");
+						} else {
+							const allReply = expect(await request({ t: "tasks", n: 0, action: "list", status: "all", limit: 50 }));
+							ctx.ui.notify(allReply.text ?? "peer-bus: no tasks", "info");
+						}
+					}
+				}
+			} catch (error) {
+				ctx.ui.notify(`peer-bus: ${error instanceof Error ? error.message : String(error)}`, "error");
+			}
+		},
+	});
+
 	pi.registerCommand("peers", {
 		description: "List peer sessions, or act on the bus: /peers label <text> | /peers send <to> <text> | /peers mute | /peers listen",
 		handler: async (args: string, ctx: ExtensionContext) => {
@@ -830,7 +948,7 @@ export default function peerBus(pi: ExtensionAPI): void {
 							content: [
 								"[peer-bus] You are on a shared message bus with other coding agent sessions.",
 								`On the bus now: ${names}.`,
-								"Talk to them with peer_send({ to, text, kind? }) — 'note' informs, 'ask' asks a question, 'steer' redirects. peer_ask({ to, question }) blocks for a reply; peer_sessions() lists who is live and what they are doing; peer_receive() catches up. Messages from peers arrive as [peer-bus …] injections — answer asks with peer_send({ to, reply_to }).",
+								"Talk to them with peer_send({ to, text, kind? }) — 'note' informs, 'ask' asks a question, 'steer' redirects. peer_ask({ to, question }) blocks for a reply; peer_sessions() lists who is live and what they are doing; peer_receive() catches up; peer_tasks({ action }) coordinates claimable tasks with leases & dependencies. Messages from peers arrive as [peer-bus …] injections — answer asks with peer_send({ to, reply_to }).",
 								"Use it for coordination between agents: handovers, questions, 'is the port free', 'what changed in X'. Don't spam; don't send secrets.",
 							].join("\n"),
 							display: true,

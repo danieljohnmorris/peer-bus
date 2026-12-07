@@ -2,7 +2,7 @@
  * Roster and message rendering, shared by the CLI and the extension so the
  * human sees the same thing in both.
  */
-import type { MessageRow, SessionRow } from "./store/types.ts";
+import { taskEffectiveState, type MessageRow, type SessionRow, type TaskRow } from "./store/types.ts";
 
 export function formatAge(seconds: number): string {
 	if (!Number.isFinite(seconds)) return "?";
@@ -46,4 +46,65 @@ export function formatMessage(row: MessageRow, meId?: string): string {
 	}`;
 	const reply = row.reply_to ? ` (reply to #${row.reply_to})` : "";
 	return `#${row.id} ${when} ${row.kind} ${direction}${reply}\n${wrapIndent(row.text)}`;
+}
+
+function formatLeaseRemaining(task: TaskRow, nowMs = Date.now()): string {
+	if (task.status !== "claimed" || !task.lease_expires_at) return "-";
+	const remSec = Math.floor((Date.parse(task.lease_expires_at) - nowMs) / 1000);
+	if (remSec <= 0) return "expired";
+	return `${formatAge(remSec)} left`;
+}
+
+export function formatTasks(rows: TaskRow[], allTasks?: TaskRow[], nowMs = Date.now()): string {
+	if (rows.length === 0) return "peer-bus: no tasks";
+	const byId = new Map((allTasks ?? rows).map((t) => [t.id, t]));
+	const header = ["id", "state", "ep", "owner", "lease", "channel", "needs", "title"];
+	const table = rows.map((t) => {
+		const eff = taskEffectiveState(t, byId, nowMs);
+		return [
+			`#${t.id}`,
+			eff,
+			String(t.epoch),
+			eff === "claimed" ? (t.claimed_by_name ?? t.claimed_by_id ?? "-") : "-",
+			eff === "claimed" ? formatLeaseRemaining(t, nowMs) : "-",
+			t.channel ? `#${t.channel}` : "-",
+			t.needs.length ? t.needs.map((n) => `#${n}`).join(",") : "-",
+			t.title,
+		];
+	});
+	const widths = header.map((heading, column) =>
+		Math.max(heading.length, ...table.map((row) => row[column]!.length)),
+	);
+	const line = (cells: string[]) =>
+		cells.map((cell, column) => cell.slice(0, widths[column]!).padEnd(widths[column]!)).join("  ");
+	return [line(header), ...table.map(line)].join("\n");
+}
+
+export function formatTaskDetail(task: TaskRow, allTasks?: TaskRow[], nowMs = Date.now()): string {
+	const byId = new Map((allTasks ?? [task]).map((t) => [t.id, t]));
+	const eff = taskEffectiveState(task, byId, nowMs);
+	const lines = [
+		`#${task.id} [${eff}] ${task.title}`,
+		`  created: ${task.ts} by ${task.created_by_name} (${task.created_by_id})`,
+		`  epoch: ${task.epoch}${task.channel ? `  channel: #${task.channel}` : ""}`,
+	];
+	const labelEntries = Object.entries(task.labels);
+	if (labelEntries.length > 0) {
+		lines.push(`  labels: ${labelEntries.map(([k, v]) => `${k}=${v}`).join(", ")}`);
+	}
+	if (task.needs.length > 0) {
+		lines.push(`  needs: ${task.needs.map((n) => `#${n}`).join(", ")}`);
+	}
+	if (task.claimed_by_id) {
+		lines.push(
+			`  claimed_by: ${task.claimed_by_name ?? task.claimed_by_id} (${formatLeaseRemaining(task, nowMs)})`,
+		);
+	}
+	if (task.body) {
+		lines.push(`  body:\n${wrapIndent(task.body, "    ")}`);
+	}
+	if (task.result) {
+		lines.push(`  result:\n${wrapIndent(task.result, "    ")}`);
+	}
+	return lines.join("\n");
 }

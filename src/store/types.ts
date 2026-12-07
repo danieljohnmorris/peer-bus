@@ -1,5 +1,5 @@
 /**
- * Shared types and liveness rules for peer-bus storage backends
+ * Shared types, validators, and liveness rules for peer-bus storage backends
  * (SQLite, Markdown, and Postgres).
  */
 import { hostname } from "node:os";
@@ -8,6 +8,25 @@ export type Kind = "note" | "ask" | "reply" | "steer";
 export const KINDS: readonly Kind[] = ["note", "ask", "reply", "steer"];
 
 export type BackendKind = "sqlite" | "md" | "postgres";
+
+export type BusErrorCode =
+	| "claim_lost"
+	| "task_not_found"
+	| "task_not_ready"
+	| "task_already_claimed"
+	| "invalid_dependency"
+	| "sensitive_attachment_blocked"
+	| "validation_error";
+
+export class BusError extends Error {
+	readonly code: BusErrorCode;
+
+	constructor(code: BusErrorCode, message: string) {
+		super(message);
+		this.name = "BusError";
+		this.code = code;
+	}
+}
 
 export interface Identity {
 	id: string;
@@ -61,10 +80,81 @@ export interface SendResult {
 	recipients: { id: string; name: string; host: string }[];
 }
 
+export type TaskStatus = "open" | "claimed" | "completed" | "failed" | "cancelled";
+export const TASK_STATUSES: readonly TaskStatus[] = ["open", "claimed", "completed", "failed", "cancelled"];
+export type TaskFilterStatus = TaskStatus | "ready" | "blocked" | "all";
+export const TASK_FILTER_STATUSES: readonly TaskFilterStatus[] = [
+	"open",
+	"claimed",
+	"ready",
+	"blocked",
+	"completed",
+	"failed",
+	"cancelled",
+	"all",
+];
+
+export interface TaskRow {
+	id: number;
+	ts: string;
+	updated_at: string;
+	title: string;
+	body: string;
+	channel: string | null;
+	labels: Record<string, string>;
+	status: TaskStatus;
+	created_by_id: string;
+	created_by_name: string;
+	claimed_by_id: string | null;
+	claimed_by_name: string | null;
+	lease_expires_at: string | null;
+	epoch: number;
+	needs: number[];
+	result: string | null;
+	meta: Record<string, unknown>;
+}
+
+export interface CreateTaskOptions {
+	title: string;
+	body?: string | null;
+	channel?: string | null;
+	labels?: Record<string, string> | null;
+	needs?: number[] | null;
+	meta?: Record<string, unknown> | null;
+}
+
+export interface ListTasksOptions {
+	status?: TaskFilterStatus;
+	channel?: string | null;
+	labels?: Record<string, string> | null;
+	limit?: number;
+	nowMs?: number;
+}
+
+export interface ClaimTaskOptions {
+	id?: number | null;
+	channel?: string | null;
+	labels?: Record<string, string> | null;
+	leaseSeconds?: number | null;
+	nowMs?: number;
+}
+
+export interface PruneReport {
+	messages: number;
+	tasks: number;
+	scheduled: number;
+	reactions: number;
+	blobs: number;
+}
+
 export interface BusStats {
 	sessions: number;
 	live: number;
 	messages: number;
+	tasks?: number;
+	open_tasks?: number;
+	claimed_tasks?: number;
+	pending_scheduled?: number;
 }
 
 export interface BusStore {
@@ -94,9 +184,274 @@ export interface BusStore {
 		timeoutMs: number,
 		intervalMs?: number,
 	): Promise<MessageRow | null>;
+	createTask(me: { id: string; name: string }, options: CreateTaskOptions): Promise<TaskRow>;
+	getTask(id: number): Promise<TaskRow | null>;
+	listTasks(options?: ListTasksOptions): Promise<TaskRow[]>;
+	claimTask(me: { id: string; name: string }, options?: ClaimTaskOptions): Promise<TaskRow | null>;
+	renewTask(
+		id: number,
+		epoch: number,
+		me: { id: string; name: string },
+		leaseSeconds?: number | null,
+		nowMs?: number,
+	): Promise<TaskRow>;
+	completeTask(
+		id: number,
+		epoch: number,
+		me: { id: string; name: string },
+		result?: string | null,
+		nowMs?: number,
+	): Promise<TaskRow>;
+	failTask(
+		id: number,
+		epoch: number,
+		me: { id: string; name: string },
+		result?: string | null,
+		nowMs?: number,
+	): Promise<TaskRow>;
+	releaseTask(id: number, epoch: number, me: { id: string; name: string }, nowMs?: number): Promise<TaskRow>;
+	cancelTask(id: number, me: { id: string; name: string }): Promise<TaskRow>;
 	prune(days?: number): Promise<number>;
+	pruneAll(days?: number): Promise<PruneReport>;
 	sweepSessions(): Promise<number>;
 	stats(): Promise<BusStats>;
+}
+
+// ── Normalizers, validators, and task state helpers ──────────────────────────
+
+export const CHANNEL_RE = /^[a-z0-9][a-z0-9/_-]{0,63}$/;
+export const LABEL_KEY_RE = /^[a-z0-9_.-]{1,32}$/;
+export const MAX_LABELS = 16;
+export const MAX_LABEL_VALUE_CHARS = 64;
+export const MAX_TASK_TITLE_CHARS = 200;
+export const MAX_TASK_RESULT_CHARS = 4000;
+export const DEFAULT_LEASE_SECONDS = 900;
+export const MIN_LEASE_SECONDS = 30;
+export const MAX_LEASE_SECONDS = 86_400;
+
+export function canonicalIso(ms = Date.now()): string {
+	if (!Number.isFinite(ms)) throw new BusError("validation_error", "invalid timestamp");
+	return new Date(ms).toISOString();
+}
+
+export function normalizeChannel(raw?: string | null): string | null {
+	if (raw === undefined || raw === null) return null;
+	const trimmed = raw.trim().replace(/^#/, "").replace(/^channel:/i, "").toLowerCase();
+	if (!trimmed) return null;
+	if (!CHANNEL_RE.test(trimmed) || trimmed.includes("//") || trimmed.endsWith("/")) {
+		throw new BusError(
+			"validation_error",
+			`invalid channel '${raw}' (must match ${CHANNEL_RE.source}, no trailing or double slashes)`,
+		);
+	}
+	return trimmed;
+}
+
+export function normalizeLabels(raw?: Record<string, unknown> | null): Record<string, string> {
+	if (!raw) return {};
+	if (typeof raw !== "object" || Array.isArray(raw)) {
+		throw new BusError("validation_error", "labels must be a key-value object");
+	}
+	const out: Record<string, string> = {};
+	const entries = Object.entries(raw);
+	if (entries.length > MAX_LABELS) {
+		throw new BusError("validation_error", `too many labels (${entries.length}; max ${MAX_LABELS})`);
+	}
+	for (const [rawKey, rawVal] of entries) {
+		const key = rawKey.trim().toLowerCase();
+		if (!LABEL_KEY_RE.test(key)) {
+			throw new BusError("validation_error", `invalid label key '${rawKey}' (must match ${LABEL_KEY_RE.source})`);
+		}
+		if (rawVal === undefined || rawVal === null) {
+			throw new BusError("validation_error", `label '${key}' cannot be empty`);
+		}
+		const val = String(rawVal).trim();
+		if (!val || val.length > MAX_LABEL_VALUE_CHARS) {
+			throw new BusError(
+				"validation_error",
+				`label '${key}' value must be 1..${MAX_LABEL_VALUE_CHARS} chars`,
+			);
+		}
+		out[key] = val;
+	}
+	return out;
+}
+
+export function parseLabelPairs(pairs: readonly string[]): Record<string, string> {
+	const raw: Record<string, string> = {};
+	for (const pair of pairs) {
+		const eq = pair.indexOf("=");
+		if (eq <= 0) {
+			throw new BusError("validation_error", `invalid label '${pair}' (expected key=value)`);
+		}
+		raw[pair.slice(0, eq)] = pair.slice(eq + 1);
+	}
+	return normalizeLabels(raw);
+}
+
+export function parseDurationSeconds(raw: string | number): number {
+	if (typeof raw === "number") {
+		if (!Number.isFinite(raw) || raw <= 0) {
+			throw new BusError("validation_error", `invalid duration '${raw}'`);
+		}
+		return Math.round(raw);
+	}
+	const trimmed = raw.trim().toLowerCase();
+	if (!trimmed) throw new BusError("validation_error", "empty duration");
+	if (/^\d+$/.test(trimmed)) {
+		const seconds = Number(trimmed);
+		if (seconds <= 0) throw new BusError("validation_error", `invalid duration '${raw}'`);
+		return seconds;
+	}
+	const tokenRe = /(\d+)\s*([smhd])/g;
+	let total = 0;
+	let matched = "";
+	for (const match of trimmed.matchAll(tokenRe)) {
+		const amount = Number(match[1]);
+		const unit = match[2];
+		matched += match[0];
+		if (unit === "s") total += amount;
+		else if (unit === "m") total += amount * 60;
+		else if (unit === "h") total += amount * 3600;
+		else if (unit === "d") total += amount * 86_400;
+	}
+	if (!matched || matched.replace(/\s+/g, "") !== trimmed.replace(/\s+/g, "") || total <= 0) {
+		throw new BusError("validation_error", `invalid duration '${raw}' (examples: 30s, 5m, 1h30m, 1d)`);
+	}
+	return total;
+}
+
+export function clampLeaseSeconds(raw?: number | string | null): number {
+	if (raw === undefined || raw === null) return DEFAULT_LEASE_SECONDS;
+	const parsed = typeof raw === "string" ? parseDurationSeconds(raw) : Math.round(raw);
+	if (!Number.isFinite(parsed) || parsed <= 0) {
+		throw new BusError("validation_error", `invalid lease duration '${raw}'`);
+	}
+	return Math.min(MAX_LEASE_SECONDS, Math.max(MIN_LEASE_SECONDS, parsed));
+}
+
+export function validateTaskTitle(raw: string): string {
+	const title = (raw ?? "").replace(/\s+/g, " ").trim();
+	if (!title) throw new BusError("validation_error", "task title cannot be empty");
+	if (title.length > MAX_TASK_TITLE_CHARS) {
+		throw new BusError("validation_error", `task title exceeds ${MAX_TASK_TITLE_CHARS} chars`);
+	}
+	return title;
+}
+
+export function validateTaskResult(raw?: string | null): string | null {
+	if (raw === undefined || raw === null) return null;
+	const text = raw.trim();
+	if (!text) return null;
+	return text.length <= MAX_TASK_RESULT_CHARS ? text : `${text.slice(0, MAX_TASK_RESULT_CHARS - 1)}…`;
+}
+
+export function validateNeedsInput(raw?: readonly number[] | null): number[] {
+	if (!raw || raw.length === 0) return [];
+	const seen = new Set<number>();
+	const out: number[] = [];
+	for (const id of raw) {
+		if (!Number.isInteger(id) || id <= 0) {
+			throw new BusError("invalid_dependency", `invalid dependency task id '${id}' (must be a positive integer)`);
+		}
+		if (seen.has(id)) {
+			throw new BusError("invalid_dependency", `duplicate dependency task id #${id}`);
+		}
+		seen.add(id);
+		out.push(id);
+	}
+	return out;
+}
+
+/**
+ * Detect whether setting `nodeId`'s dependencies to `newNeeds` introduces a
+ * direct or transitive cycle in the dependency graph.
+ */
+export function detectDependencyCycle(
+	edges: Map<number, readonly number[]>,
+	nodeId: number,
+	newNeeds: readonly number[],
+): boolean {
+	if (newNeeds.includes(nodeId)) return true;
+	const visited = new Set<number>();
+	const stack = [...newNeeds];
+	while (stack.length > 0) {
+		const current = stack.pop()!;
+		if (current === nodeId) return true;
+		if (visited.has(current)) continue;
+		visited.add(current);
+		const deps = edges.get(current);
+		if (deps) {
+			for (const next of deps) stack.push(next);
+		}
+	}
+	return false;
+}
+
+export function labelsMatch(
+	itemLabels: Record<string, string>,
+	filter?: Record<string, string> | null,
+): boolean {
+	if (!filter) return true;
+	for (const [k, v] of Object.entries(filter)) {
+		if (itemLabels[k] !== v) return false;
+	}
+	return true;
+}
+
+export function channelMatchesPrefix(
+	itemChannel: string | null,
+	filterChannel?: string | null,
+): boolean {
+	if (!filterChannel) return true;
+	if (!itemChannel) return false;
+	return itemChannel === filterChannel || itemChannel.startsWith(`${filterChannel}/`);
+}
+
+export function isLeaseActive(task: Pick<TaskRow, "status" | "lease_expires_at">, nowMs = Date.now()): boolean {
+	if (task.status !== "claimed" || !task.lease_expires_at) return false;
+	const exp = Date.parse(task.lease_expires_at);
+	return Number.isFinite(exp) && exp > nowMs;
+}
+
+export function taskEffectiveState(
+	task: TaskRow,
+	allById: Map<number, Pick<TaskRow, "status">>,
+	nowMs = Date.now(),
+): "ready" | "blocked" | "claimed" | "completed" | "failed" | "cancelled" {
+	if (task.status === "completed" || task.status === "failed" || task.status === "cancelled") {
+		return task.status;
+	}
+	if (isLeaseActive(task, nowMs)) return "claimed";
+	for (const depId of task.needs) {
+		const dep = allById.get(depId);
+		if (!dep || dep.status !== "completed") return "blocked";
+	}
+	return "ready";
+}
+
+export function taskMatchesFilter(
+	task: TaskRow,
+	allById: Map<number, Pick<TaskRow, "status">>,
+	options: ListTasksOptions = {},
+	nowMs = options.nowMs ?? Date.now(),
+): boolean {
+	const statusFilter = options.status ?? "all";
+	const eff = taskEffectiveState(task, allById, nowMs);
+	if (statusFilter !== "all") {
+		if (statusFilter === "open") {
+			if (eff !== "ready" && eff !== "blocked") return false;
+		} else if (eff !== statusFilter) {
+			return false;
+		}
+	}
+	if (options.channel && !channelMatchesPrefix(task.channel, normalizeChannel(options.channel))) {
+		return false;
+	}
+	if (options.labels && !labelsMatch(task.labels, normalizeLabels(options.labels))) {
+		return false;
+	}
+	return true;
 }
 
 export function localHost(): string {

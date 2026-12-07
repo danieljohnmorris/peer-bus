@@ -95,9 +95,11 @@ async function runTwoAgentExchange(
 
 		const list = await claude.request("tools/list");
 		const toolNames = (list.result as { tools: { name: string }[] }).tools.map((t) => t.name);
+		expect(toolNames).toHaveLength(6);
 		expect(toolNames).toContain("peer_sessions");
 		expect(toolNames).toContain("peer_send");
 		expect(toolNames).toContain("peer_receive");
+		expect(toolNames).toContain("peer_tasks");
 
 		await claude.request("tools/call", { name: "peer_label", arguments: { label: "refactoring auth" } });
 
@@ -199,6 +201,66 @@ for (const backend of ["sqlite", "md"] as const) {
 				await alice.close();
 				await bob.close();
 				await charlie.close();
+			}
+		});
+
+		test("peer_tasks round-trips create -> list -> get -> claim -> renew -> complete and returns claim_lost", async () => {
+			const dir = makeTempDir();
+			const path = backend === "sqlite" ? join(dir, "bus.sqlite") : join(dir, "bus.md");
+			const alice = new McpClient(process.execPath, [BUS_TS_BIN, "mcp", "--backend", backend, "--path", path, "--agent", "agy", "--name", "alice"]);
+			const bob = new McpClient(process.execPath, [BUS_TS_BIN, "mcp", "--backend", backend, "--path", path, "--agent", "codex", "--name", "bob"]);
+
+			try {
+				await alice.request("initialize", {});
+				await bob.request("initialize", {});
+
+				const created = await alice.request("tools/call", {
+					name: "peer_tasks",
+					arguments: { action: "create", title: "Verify MCP task", channel: "auth", labels: { kind: "bug" } },
+				});
+				expect((created.result as { isError?: boolean }).isError).toBeUndefined();
+				expect((created.result as { content: { text: string }[] }).content[0]!.text).toContain("created #1");
+
+				const listed = await bob.request("tools/call", {
+					name: "peer_tasks",
+					arguments: { action: "list", status: "ready", channel: "auth" },
+				});
+				expect((listed.result as { content: { text: string }[] }).content[0]!.text).toContain("Verify MCP task");
+
+				const got = await bob.request("tools/call", {
+					name: "peer_tasks",
+					arguments: { action: "get", id: 1 },
+				});
+				expect((got.result as { content: { text: string }[] }).content[0]!.text).toContain("#1 [ready]");
+
+				const claimed = await bob.request("tools/call", {
+					name: "peer_tasks",
+					arguments: { action: "claim", id: 1, lease_seconds: 120 },
+				});
+				expect((claimed.result as { content: { text: string }[] }).content[0]!.text).toContain("epoch 1");
+
+				// Wrong owner / wrong epoch fails with [claim_lost]
+				const stale = await alice.request("tools/call", {
+					name: "peer_tasks",
+					arguments: { action: "complete", id: 1, epoch: 1, result: "hijack" },
+				});
+				expect((stale.result as { isError?: boolean }).isError).toBe(true);
+				expect((stale.result as { content: { text: string }[] }).content[0]!.text).toContain("[claim_lost]");
+
+				const renewed = await bob.request("tools/call", {
+					name: "peer_tasks",
+					arguments: { action: "renew", id: 1, epoch: 1, lease_seconds: 180 },
+				});
+				expect((renewed.result as { isError?: boolean }).isError).toBeUndefined();
+
+				const completed = await bob.request("tools/call", {
+					name: "peer_tasks",
+					arguments: { action: "complete", id: 1, epoch: 1, result: "all green" },
+				});
+				expect((completed.result as { content: { text: string }[] }).content[0]!.text).toContain("completed #1");
+			} finally {
+				await alice.close();
+				await bob.close();
 			}
 		});
 	});
