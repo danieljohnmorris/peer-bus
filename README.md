@@ -314,9 +314,14 @@ peer-bus stats --backend md --path /tmp/bus.md
 
 ```sh
 bun install
+bun run typecheck
 bun run build
 bun run test          # Node
 bun --bun run test    # Bun
+# Real Postgres integration + concurrency stress:
+PEER_BUS_TEST_PG_URL=postgres://... bun --bun run test -- --no-file-parallelism
+# Isolated live multi-harness E2E (SQLite in /tmp; never touches prod DB):
+bun scripts/e2e-harnesses.ts --only core,omp,opencode,hermes,agy
 ```
 
 MIT licensed.
