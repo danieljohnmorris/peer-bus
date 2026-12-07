@@ -59,12 +59,14 @@ export interface HelloMessage {
 	label?: string | null;
 }
 
-/** Registration refresh: label, status and what the session is doing now. */
+/** Registration refresh: label, status, activity, and optional channel subscriptions. */
 export interface BeatMessage {
 	t: "beat";
 	label?: string | null;
 	status?: string | null;
 	activity?: string | null;
+	channels?: string[] | null;
+	channelsSet?: boolean;
 }
 
 export interface SendRequest {
@@ -74,6 +76,8 @@ export interface SendRequest {
 	kind: "note" | "ask" | "reply" | "steer";
 	text: string;
 	replyTo?: number;
+	channel?: string;
+	labels?: Record<string, string>;
 }
 
 export interface InboxRequest {
@@ -81,6 +85,10 @@ export interface InboxRequest {
 	n: number;
 	limit?: number;
 	msgId?: number;
+	channel?: string;
+	threadId?: number;
+	labels?: Record<string, string>;
+	search?: string;
 }
 
 export interface SessionsRequest {
@@ -141,6 +149,9 @@ export interface WireMessage {
 	from_name: string;
 	to_id: string | null;
 	reply_to: number | null;
+	channel?: string | null;
+	thread_id?: number | null;
+	labels?: Record<string, string>;
 	text: string;
 }
 
@@ -154,6 +165,9 @@ export interface PeerPush {
 	from_name: string;
 	ts: string;
 	reply_to: number | null;
+	channel?: string | null;
+	thread_id?: number | null;
+	labels?: Record<string, string>;
 	excerpt: string;
 	more: boolean;
 }

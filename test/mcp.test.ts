@@ -263,5 +263,73 @@ for (const backend of ["sqlite", "md"] as const) {
 				await bob.close();
 			}
 		});
+
+		test("channels, channel-preserving replies, DM thread isolation, cursor-safe receive, and unified peer_label", async () => {
+			const dir = makeTempDir();
+			const path = backend === "sqlite" ? join(dir, "bus.sqlite") : join(dir, "bus.md");
+			const alice = new McpClient(process.execPath, [BUS_TS_BIN, "mcp", "--backend", backend, "--path", path, "--agent", "agy", "--name", "alice"]);
+			const bob = new McpClient(process.execPath, [BUS_TS_BIN, "mcp", "--backend", backend, "--path", path, "--agent", "codex", "--name", "bob"]);
+			const charlie = new McpClient(process.execPath, [BUS_TS_BIN, "mcp", "--backend", backend, "--path", path, "--agent", "claude-code", "--name", "charlie"]);
+
+			try {
+				await alice.request("initialize", {});
+				await bob.request("initialize", {});
+				await charlie.request("initialize", {});
+
+				// Confirm zero new MCP tools added in Slice 2 (still 6 tools)
+				const list = await alice.request("tools/list");
+				expect((list.result as { tools: unknown[] }).tools).toHaveLength(6);
+
+				// Unified peer_label: set label then channels -> label is preserved
+				await bob.request("tools/call", { name: "peer_label", arguments: { label: "auth work" } });
+				await bob.request("tools/call", { name: "peer_label", arguments: { channels: ["auth"] } });
+				const roster = await alice.request("tools/call", { name: "peer_sessions", arguments: {} });
+				expect((roster.result as { content: { text: string }[] }).content[0]!.text).toContain("auth work");
+
+				// Alice posts #1 to #auth/api; Bob replies with to: "#auth/api", reply_to -> stays in #auth/api (Charlie sees it!)
+				const root = await alice.request("tools/call", {
+					name: "peer_send",
+					arguments: { to: "#auth/api", text: "root channel post", labels: { kind: "bug" } },
+				});
+				const rootId = Number(/#(\d+)/.exec((root.result as { content: { text: string }[] }).content[0]!.text)![1]);
+				const chReply = await bob.request("tools/call", {
+					name: "peer_send",
+					arguments: { to: "#auth/api", reply_to: rootId, text: "bob channel reply" },
+				});
+				expect((chReply.result as { isError?: boolean }).isError).toBeUndefined();
+
+				const charlieThread = await charlie.request("tools/call", {
+					name: "peer_receive",
+					arguments: { thread_id: rootId },
+				});
+				const threadText = (charlieThread.result as { content: { text: string }[] }).content[0]!.text;
+				expect(threadText).toContain("root channel post");
+				expect(threadText).toContain("bob channel reply");
+
+				// Private DM thread is hidden from Charlie via thread_id
+				const dm = await alice.request("tools/call", {
+					name: "peer_send",
+					arguments: { to: "bob", text: "private dm root" },
+				});
+				const dmId = Number(/#(\d+)/.exec((dm.result as { content: { text: string }[] }).content[0]!.text)![1]);
+				const charlieDmThread = await charlie.request("tools/call", {
+					name: "peer_receive",
+					arguments: { thread_id: dmId },
+				});
+				expect((charlieDmThread.result as { isError?: boolean }).isError).toBe(true);
+
+				// Cursor safety: unread_only + channel filter is rejected
+				const badUnread = await bob.request("tools/call", {
+					name: "peer_receive",
+					arguments: { unread_only: true, channel: "auth" },
+				});
+				expect((badUnread.result as { isError?: boolean }).isError).toBe(true);
+				expect((badUnread.result as { content: { text: string }[] }).content[0]!.text).toContain("unread_only");
+			} finally {
+				await alice.close();
+				await bob.close();
+				await charlie.close();
+			}
+		});
 	});
 }

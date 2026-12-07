@@ -2,7 +2,7 @@
  * Roster and message rendering, shared by the CLI and the extension so the
  * human sees the same thing in both.
  */
-import { taskEffectiveState, type MessageRow, type SessionRow, type TaskRow } from "./store/types.ts";
+import { taskEffectiveState, type ChannelSummary, type MessageRow, type SessionRow, type TaskRow } from "./store/types.ts";
 
 export function formatAge(seconds: number): string {
 	if (!Number.isFinite(seconds)) return "?";
@@ -41,11 +41,38 @@ const wrapIndent = (text: string, indent = "  ", width = 100): string =>
 
 export function formatMessage(row: MessageRow, meId?: string): string {
 	const when = new Date(row.ts).toISOString().replace("T", " ").slice(0, 19);
-	const direction = `${row.from_id === meId ? "me" : row.from_name} -> ${
-		row.to_id === null ? "all" : row.to_id === meId ? "me" : row.to_id
-	}`;
+	const dest =
+		row.to_id === null
+			? row.channel
+				? `#${row.channel}`
+				: "all"
+			: row.to_id === meId
+				? "me"
+				: row.to_id;
+	const direction = `${row.from_id === meId ? "me" : row.from_name} -> ${dest}`;
+	const chTag = row.to_id !== null && row.channel ? ` [#${row.channel}]` : "";
 	const reply = row.reply_to ? ` (reply to #${row.reply_to})` : "";
-	return `#${row.id} ${when} ${row.kind} ${direction}${reply}\n${wrapIndent(row.text)}`;
+	const thread = row.thread_id && row.thread_id !== row.reply_to ? ` (thread #${row.thread_id})` : "";
+	const labelEntries = Object.entries(row.labels ?? {});
+	const labelTag = labelEntries.length > 0 ? ` [${labelEntries.map(([k, v]) => `${k}=${v}`).join(", ")}]` : "";
+	return `#${row.id} ${when} ${row.kind} ${direction}${chTag}${reply}${thread}${labelTag}\n${wrapIndent(row.text)}`;
+}
+
+export function formatChannels(rows: ChannelSummary[]): string {
+	if (rows.length === 0) return "peer-bus: no channels yet";
+	const header = ["channel", "messages", "last_id", "last_ts"];
+	const table = rows.map((r) => [
+		`#${r.channel}`,
+		String(r.count),
+		`#${r.last_id}`,
+		new Date(r.last_ts).toISOString().replace("T", " ").slice(0, 19),
+	]);
+	const widths = header.map((heading, column) =>
+		Math.max(heading.length, ...table.map((row) => row[column]!.length)),
+	);
+	const line = (cells: string[]) =>
+		cells.map((cell, column) => cell.slice(0, widths[column]!).padEnd(widths[column]!)).join("  ");
+	return [line(header), ...table.map(line)].join("\n");
 }
 
 function formatLeaseRemaining(task: TaskRow, nowMs = Date.now()): string {

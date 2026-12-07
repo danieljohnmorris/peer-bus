@@ -60,6 +60,7 @@ export interface SessionRow {
 	started_at: string;
 	last_seen: string;
 	age_seconds: number;
+	channels?: string[] | null;
 }
 
 export interface MessageRow {
@@ -71,7 +72,31 @@ export interface MessageRow {
 	kind: Kind;
 	text: string;
 	reply_to: number | null;
+	channel?: string | null;
+	thread_id?: number | null;
+	labels?: Record<string, string>;
 	meta: Record<string, unknown>;
+}
+
+export interface SendOptions {
+	replyTo?: number | null;
+	channel?: string | null;
+	labels?: Record<string, string> | null;
+	meta?: Record<string, unknown>;
+}
+
+export interface MessageFilter {
+	channel?: string | null;
+	threadId?: number | null;
+	labels?: Record<string, string> | null;
+	search?: string | null;
+}
+
+export interface ChannelSummary {
+	channel: string;
+	count: number;
+	last_ts: string;
+	last_id: number;
 }
 
 export interface SendResult {
@@ -163,6 +188,7 @@ export interface BusStore {
 	close(): Promise<void>;
 	heartbeat(me: Identity, options?: HeartbeatOptions): Promise<void>;
 	setStatus(id: string, status: string): Promise<void>;
+	setSessionChannels(sessionId: string, channels: string[] | null): Promise<void>;
 	listSessions(limit?: number): Promise<SessionRow[]>;
 	findSessions(reference: string): Promise<SessionRow[]>;
 	lastCounterpart(meId: string): Promise<{ id: string; name: string } | null>;
@@ -171,12 +197,14 @@ export interface BusStore {
 		to: string,
 		kind: Kind,
 		text: string,
-		options?: { replyTo?: number | null; meta?: Record<string, unknown> },
+		options?: SendOptions,
 	): Promise<SendResult>;
 	poll(reader: string, sessionId: string, limit?: number, options?: { all?: boolean }): Promise<MessageRow[]>;
 	initCursor(reader: string, sessionId: string): Promise<void>;
-	recent(sessionId: string, limit?: number): Promise<MessageRow[]>;
+	recent(sessionId: string, limit?: number, filter?: MessageFilter): Promise<MessageRow[]>;
 	getMessage(id: number): Promise<MessageRow | null>;
+	getThread(messageId: number): Promise<MessageRow[]>;
+	listChannels(): Promise<ChannelSummary[]>;
 	awaitReply(
 		reader: string,
 		sessionId: string,
@@ -400,12 +428,74 @@ export function labelsMatch(
 }
 
 export function channelMatchesPrefix(
-	itemChannel: string | null,
+	itemChannel: string | null | undefined,
 	filterChannel?: string | null,
 ): boolean {
 	if (!filterChannel) return true;
 	if (!itemChannel) return false;
 	return itemChannel === filterChannel || itemChannel.startsWith(`${filterChannel}/`);
+}
+
+export function parseChannelRef(to: string): string | null {
+	const trimmed = (to ?? "").trim();
+	if (trimmed.startsWith("#") || /^channel:/i.test(trimmed)) {
+		const ch = normalizeChannel(trimmed);
+		if (!ch) throw new BusError("validation_error", `invalid channel target '${to}'`);
+		return ch;
+	}
+	return null;
+}
+
+export function normalizeChannelList(channels?: readonly string[] | null): string[] | null {
+	if (!channels || channels.length === 0) return null;
+	const seen = new Set<string>();
+	const out: string[] = [];
+	for (const raw of channels) {
+		const norm = normalizeChannel(raw);
+		if (!norm) continue;
+		if (!seen.has(norm)) {
+			seen.add(norm);
+			out.push(norm);
+		}
+	}
+	return out.length > 0 ? out : null;
+}
+
+export function channelMatchesSubscription(
+	channel: string | null | undefined,
+	subscriptions: readonly string[] | null | undefined,
+): boolean {
+	if (!channel) return true;
+	if (!subscriptions || subscriptions.length === 0) return true;
+	return subscriptions.some((sub) => channel === sub || channel.startsWith(`${sub}/`));
+}
+
+export function extractSessionChannels(meta: unknown): string[] | null {
+	if (!meta || typeof meta !== "object" || Array.isArray(meta)) return null;
+	const raw = (meta as Record<string, unknown>).channels;
+	if (!Array.isArray(raw)) return null;
+	const out = raw.filter((v): v is string => typeof v === "string" && v.trim().length > 0);
+	return out.length > 0 ? out : null;
+}
+
+export function messageMatchesFilter(row: MessageRow, filter?: MessageFilter): boolean {
+	if (!filter) return true;
+	if (filter.channel) {
+		const norm = normalizeChannel(filter.channel);
+		if (!channelMatchesPrefix(row.channel ?? null, norm)) return false;
+	}
+	if (filter.threadId !== undefined && filter.threadId !== null) {
+		const root = row.thread_id ?? row.id;
+		if (root !== filter.threadId && row.id !== filter.threadId) return false;
+	}
+	if (filter.labels && Object.keys(filter.labels).length > 0) {
+		if (!labelsMatch(row.labels ?? {}, normalizeLabels(filter.labels))) return false;
+	}
+	if (filter.search && filter.search.trim()) {
+		const q = filter.search.trim().toLowerCase();
+		if (!row.text.toLowerCase().includes(q)) return false;
+	}
+	return true;
 }
 
 export function isLeaseActive(task: Pick<TaskRow, "status" | "lease_expires_at">, nowMs = Date.now()): boolean {

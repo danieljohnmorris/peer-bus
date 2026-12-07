@@ -76,6 +76,7 @@ interface PendingBroadcast {
 	ts: string;
 	kind: string;
 	from_name: string;
+	channel?: string | null;
 	text: string;
 }
 
@@ -399,6 +400,7 @@ function queueBroadcasts(conversationId: string, rows: MessageRow[], stateDir = 
 			ts: row.ts,
 			kind: row.kind,
 			from_name: row.from_name,
+			channel: row.channel ?? null,
 			text: excerpt(row.text, EXCERPT_CHARS).text,
 		});
 	}
@@ -422,9 +424,10 @@ function drainQueuedBroadcasts(conversationId: string, stateDir = STATE_DIR): Pe
 export function formatPushMessage(row: MessageRow): { title: string; content: string } {
 	const isRequest = row.kind === "ask" || row.kind === "steer";
 	const body = excerpt(row.text, isRequest ? REQUEST_CHARS : Math.max(EXCERPT_CHARS, 400));
+	const chTag = row.channel ? ` [#${row.channel}]` : "";
 	const title = `peer-bus: ${row.from_name} (${row.kind})`;
 	const lines = [
-		`[peer-bus #${row.id} ${row.kind} from ${row.from_name}]`,
+		`[peer-bus #${row.id} ${row.kind}${chTag} from ${row.from_name}]`,
 		body.text,
 	];
 	if (body.more) {
@@ -624,7 +627,7 @@ export async function handleAgyHookPayload(
 				injectSteps: [
 					{
 						systemMessage: {
-							systemMessage: `[peer-bus] Live as ${me.name} (${me.id}). Incoming peer messages are delivered automatically; use peer-bus MCP tools (peer_sessions, peer_send, peer_ask, peer_receive, peer_label, peer_tasks) to coordinate with other coding agents.`,
+							systemMessage: `[peer-bus] Live as ${me.name} (${me.id}). Incoming peer messages are delivered automatically; use peer-bus MCP tools (peer_sessions, peer_send with #channel/labels/reply_to, peer_ask, peer_receive with channel/thread_id/labels/search, peer_label for task/channel subscriptions, peer_tasks) to coordinate with other coding agents.`,
 						},
 					},
 				],
@@ -642,7 +645,8 @@ export async function handleAgyHookPayload(
 		// 1. Drain any broadcasts queued by agy-watch / agy-sidecar so they surface on this turn
 		const queued = drainQueuedBroadcasts(conversationId, stateDir);
 		for (const item of queued) {
-			injectLines.push(`#${item.id} ${item.kind} from ${item.from_name} (broadcast): ${item.text}`);
+			const chTag = item.channel ? ` [#${item.channel}]` : "";
+			injectLines.push(`#${item.id} ${item.kind}${chTag} from ${item.from_name} (broadcast): ${item.text}`);
 		}
 
 		// 2. If no background watcher/sidecar is active, poll unread messages directly here

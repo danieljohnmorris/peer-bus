@@ -150,10 +150,25 @@ describe("Antigravity (agy) hooks & push helpers", () => {
 			kind: "ask",
 			reply_to: null,
 			text: "Can you check port 3000?",
+			meta: {},
 		});
 		expect(pushed.title).toBe("peer-bus: codex@mac#c3d4 (ask)");
 		expect(pushed.content).toContain("#42 ask from codex@mac#c3d4");
 		expect(pushed.content).toContain("reply_to: 42");
+
+		const chPushed = formatPushMessage({
+			id: 43,
+			ts: "2026-12-05T18:01:00Z",
+			from_id: "codex:1",
+			from_name: "codex@mac#c3d4",
+			to_id: null,
+			kind: "note",
+			reply_to: null,
+			channel: "auth/api",
+			text: "Updated auth router",
+			meta: {},
+		});
+		expect(chPushed.content).toContain("[#auth/api]");
 	});
 
 	test("setup/uninstall manages agy hooks.json, rule, and sidecar while preserving user hooks", () => {

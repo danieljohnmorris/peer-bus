@@ -17,7 +17,7 @@
 import { spawn } from "node:child_process";
 import { runAgyHook, runAgySidecar, runAgyWatch } from "../src/agy.ts";
 import { flagList, flagString, parseCliArgs, type ParsedCliArgs } from "../src/cli-args.ts";
-import { formatMessage, formatRoster, formatTaskDetail, formatTasks } from "../src/format.ts";
+import { formatChannels, formatMessage, formatRoster, formatTaskDetail, formatTasks } from "../src/format.ts";
 import { runMcpServer } from "../src/mcp.ts";
 import {
 	formatDoctorReport,
@@ -35,12 +35,15 @@ import {
 	clampLeaseSeconds,
 	cliIdentity,
 	createStore,
+	messageMatchesFilter,
+	normalizeChannelList,
 	parseDurationSeconds,
 	parseLabelPairs,
 	sleep,
 	type BusStore,
 	type Identity,
 	type Kind,
+	type MessageFilter,
 	type TaskFilterStatus,
 } from "../src/store/index.ts";
 
@@ -365,11 +368,14 @@ const USAGE = [
 	"  agy-watch | agy-sidecar  push incoming peer messages into Antigravity via agentapi",
 	"",
 	"  roster [--limit n] [--json]",
-	"  send <to|all|last> <text|-> [--kind note|ask|steer] [--reply-to n] [--as <session>]",
+	"  send <to|#ch|all|last> <text|-> [--kind note|ask|steer] [--channel <ch>] [--label k=v] [--reply-to n] [--as <session>]",
 	"  ask  <to> <text|-> [--wait seconds]",
 	"  reply <id> <text|->",
-	"  inbox [--limit n] [--as <session>]",
-	"  tail [--as <session>] [--interval seconds]",
+	"  inbox [--limit n] [--channel <ch>] [--thread <id>] [--label k=v] [--search <q>] [--as <session>]",
+	"  tail [--channel <ch>] [--label k=v] [--search <q>] [--as <session>] [--interval seconds]",
+	"  channels [--json]",
+	"  thread <id> [--json]",
+	"  subscribe <ch1,ch2|all> --as <session>",
 	"  label <text> --as <session>",
 	"  whoami --as <session>",
 	"  tasks create <title> [--body <text|->] [--channel <ch>] [--label k=v] [--needs 1,2]",
@@ -492,8 +498,13 @@ async function main(argv: string[]): Promise<number> {
 			const me = await resolveIdentity(bus, args);
 			const kind = (flagString(args, "kind") ?? (args.command === "ask" ? "ask" : "note")) as Kind;
 			const replyTo = flagString(args, "reply-to");
+			const channel = flagString(args, "channel");
+			const rawLabels = flagList(args, "label");
+			const labels = rawLabels.length > 0 ? parseLabelPairs(rawLabels) : undefined;
 			const result = await bus.send(me, to, kind, await messageText(args), {
 				replyTo: replyTo ? Number(replyTo) : null,
+				channel,
+				labels,
 			});
 			const who = result.broadcast
 				? `broadcast to ${result.recipients.length} live session(s)`
@@ -516,17 +527,69 @@ async function main(argv: string[]): Promise<number> {
 			const question = await bus.getMessage(replyTo);
 			if (!question) throw new Error(`no message #${replyTo}`);
 			const me = await resolveIdentity(bus, args);
-			// Address the question's sender, not whoever wrote last: with several
-			// sessions on the bus those are different sessions.
-			const to = question.from_id === me.id ? question.to_id ?? "last" : question.from_id;
-			const result = await bus.send(me, to, "reply", await messageText(args), { replyTo });
-			console.log(`sent reply #${result.id} to ${result.recipients[0]?.name ?? "?"}`);
+			// Preserve channel/all broadcast routing when replying to a broadcast; route to sender for DMs.
+			const to =
+				question.to_id === null
+					? question.channel
+						? `#${question.channel}`
+						: "all"
+					: question.from_id === me.id
+						? (question.to_id ?? "last")
+						: question.from_id;
+			const rawLabels = flagList(args, "label");
+			const labels = rawLabels.length > 0 ? parseLabelPairs(rawLabels) : undefined;
+			const result = await bus.send(me, to, "reply", await messageText(args), {
+				replyTo,
+				channel: flagString(args, "channel") ?? question.channel ?? undefined,
+				labels,
+			});
+			const targetDesc = result.broadcast ? to : (result.recipients[0]?.name ?? "?");
+			console.log(`sent reply #${result.id} to ${targetDesc}`);
 			return 0;
 		}
 		case "inbox": {
 			const me = await resolveIdentity(bus, args);
-			const rows = await bus.recent(me.id, Number(flagString(args, "limit") ?? 20));
-			console.log(rows.reverse().map((row) => formatMessage(row, me.id)).join("\n\n") || "(no traffic)");
+			const threadFlag = flagString(args, "thread");
+			if (threadFlag) {
+				const rows = await bus.getThread(Number(threadFlag));
+				if (args.flags.json) console.log(JSON.stringify(rows, null, 2));
+				else console.log(rows.map((row) => formatMessage(row, me.id)).join("\n\n") || "(no traffic)");
+				return 0;
+			}
+			const rawLabels = flagList(args, "label");
+			const filter: MessageFilter = {
+				channel: flagString(args, "channel"),
+				labels: rawLabels.length > 0 ? parseLabelPairs(rawLabels) : undefined,
+				search: flagString(args, "search"),
+			};
+			const rows = await bus.recent(me.id, Number(flagString(args, "limit") ?? 20), filter);
+			if (args.flags.json) console.log(JSON.stringify(rows.reverse(), null, 2));
+			else console.log(rows.reverse().map((row) => formatMessage(row, me.id)).join("\n\n") || "(no traffic)");
+			return 0;
+		}
+		case "channels": {
+			const rows = await bus.listChannels();
+			if (args.flags.json) console.log(JSON.stringify(rows, null, 2));
+			else console.log(formatChannels(rows));
+			return 0;
+		}
+		case "thread": {
+			const id = Number(args.positional.shift() ?? 0);
+			if (!id) throw new Error("thread needs a message id: `peer-bus thread <id>`");
+			const rows = await bus.getThread(id);
+			if (args.flags.json) console.log(JSON.stringify(rows, null, 2));
+			else console.log(rows.map((row) => formatMessage(row)).join("\n\n") || `peer-bus: no thread #${id}`);
+			return 0;
+		}
+		case "subscribe": {
+			const spec = args.positional.shift()?.trim();
+			if (!spec) throw new Error("subscribe needs channels or 'all': `peer-bus subscribe auth,dev --as <session>`");
+			const me = await resolveIdentity(bus, args);
+			const channels = /^(all|\*|none|clear)$/i.test(spec)
+				? null
+				: normalizeChannelList(spec.split(",").map((s) => s.trim()).filter(Boolean));
+			await bus.setSessionChannels(me.id, channels);
+			console.log(`${me.name}: channels = ${channels ? channels.map((c) => `#${c}`).join(", ") : "(all)"}`);
 			return 0;
 		}
 		case "tail": {
@@ -534,11 +597,19 @@ async function main(argv: string[]): Promise<number> {
 			const me = as ? await resolveIdentity(bus, args) : null;
 			const reader = flagString(args, "reader") ?? (me ? "cli-tail" : "tail-all");
 			const interval = Math.max(1, Number(flagString(args, "interval") ?? 5)) * 1000;
+			const rawLabels = flagList(args, "label");
+			const filter: MessageFilter = {
+				channel: flagString(args, "channel"),
+				labels: rawLabels.length > 0 ? parseLabelPairs(rawLabels) : undefined,
+				search: flagString(args, "search"),
+			};
 			await bus.initCursor(reader, me?.id ?? "*");
 			console.log(`tailing ${me ? `messages to ${me.name}` : "all traffic"} (ctrl-c to stop)`);
 			for (;;) {
 				const rows = await bus.poll(reader, me?.id ?? "*", 50, { all: !me });
-				for (const row of rows) console.log(formatMessage(row, me?.id));
+				for (const row of rows) {
+					if (messageMatchesFilter(row, filter)) console.log(formatMessage(row, me?.id));
+				}
 				await sleep(interval);
 			}
 		}

@@ -37,11 +37,25 @@ create table if not exists bus.messages (
   kind       text not null,
   text       text not null,
   reply_to   bigint references bus.messages (id) on delete set null,
+  channel    text,
+  thread_id  bigint,
+  labels     jsonb not null default '{}'::jsonb,
   meta       jsonb not null default '{}'::jsonb
 );
 
+alter table if exists bus.messages
+  add column if not exists channel text;
+
+alter table if exists bus.messages
+  add column if not exists thread_id bigint;
+
+alter table if exists bus.messages
+  add column if not exists labels jsonb not null default '{}'::jsonb;
+
 create index if not exists messages_to_idx on bus.messages (to_id, id);
 create index if not exists messages_ts_idx on bus.messages (ts desc);
+create index if not exists messages_channel_idx on bus.messages (channel, id);
+create index if not exists messages_thread_idx on bus.messages (thread_id, id);
 
 create table if not exists bus.cursors (
   reader     text not null,

@@ -20,7 +20,14 @@ import {
 	type ToDaemon,
 	type WireMessage,
 } from "./protocol.ts";
-import { BusError, type BusStore, type Identity, type MessageRow } from "./store/index.ts";
+import {
+	BusError,
+	channelMatchesSubscription,
+	normalizeChannelList,
+	type BusStore,
+	type Identity,
+	type MessageRow,
+} from "./store/index.ts";
 
 export interface DaemonSocketLike {
 	write(chunk: string): unknown;
@@ -34,6 +41,7 @@ export interface AttachedSession {
 	label: string | null;
 	status: string;
 	activity: string | null;
+	channels: string[] | null;
 	delivering: boolean;
 }
 
@@ -95,6 +103,9 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 			from_name: row.from_name,
 			ts: row.ts,
 			reply_to: row.reply_to,
+			channel: row.channel ?? null,
+			thread_id: row.thread_id ?? null,
+			labels: row.labels ?? {},
 			excerpt: clipped.text,
 			more: clipped.more,
 		};
@@ -111,6 +122,9 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 			from_name: row.from_name,
 			to_id: row.to_id,
 			reply_to: row.reply_to,
+			channel: row.channel ?? null,
+			thread_id: row.thread_id ?? null,
+			labels: row.labels ?? {},
 			text: row.text,
 		};
 	}
@@ -129,6 +143,7 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 			label: message.label?.trim() || null,
 			status: "idle",
 			activity: null,
+			channels: null,
 			delivering: true,
 		};
 		attached.set(message.session.id, conn);
@@ -148,21 +163,31 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 
 	async function handleSend(conn: AttachedSession, message: ToDaemon & { t: "send" }): Promise<DaemonReply> {
 		const me = { id: conn.session.id, name: conn.session.name };
-		const result = await bus.send(me, message.to, message.kind, message.text, { replyTo: message.replyTo });
+		const result = await bus.send(me, message.to, message.kind, message.text, {
+			replyTo: message.replyTo,
+			channel: message.channel,
+			labels: message.labels,
+		});
 		const row = await bus.getMessage(result.id);
 		for (const recipient of result.recipients) {
 			const local = attached.get(recipient.id);
-			if (local && row) push(local, row);
+			if (!local || !row) continue;
+			if (row.to_id === null && !channelMatchesSubscription(row.channel, local.channels)) continue;
+			push(local, row);
 		}
-		const names = result.recipients.map((recipient) => recipient.name).join(", ") || "(broadcast)";
+		const names =
+			result.recipients.map((recipient) => recipient.name).join(", ") ||
+			(row?.channel ? `#${row.channel}` : "(broadcast)");
 		return { t: "reply", n: message.n, ok: true, messageId: result.id, text: `#${result.id} ${message.kind} -> ${names}` };
 	}
 
 	async function handleInbox(conn: AttachedSession, message: ToDaemon & { t: "inbox" }): Promise<DaemonReply> {
+		const canAccess = (row: MessageRow) =>
+			row.from_id === conn.session.id || row.to_id === conn.session.id || row.to_id === null;
+
 		if (message.msgId !== undefined) {
 			const row = await bus.getMessage(message.msgId);
-			const visible = row && (row.from_id === conn.session.id || row.to_id === conn.session.id || row.to_id === null);
-			if (!visible) {
+			if (!row || !canAccess(row)) {
 				return { t: "reply", n: message.n, ok: false, error: `no peer-bus message #${message.msgId}` };
 			}
 			return {
@@ -174,7 +199,24 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 				message: wireMessage(row),
 			};
 		}
-		const rows = await bus.recent(conn.session.id, message.limit ?? 15);
+		if (message.threadId !== undefined) {
+			const thread = (await bus.getThread(message.threadId)).filter(canAccess);
+			if (thread.length === 0) {
+				return { t: "reply", n: message.n, ok: false, error: `no peer-bus thread #${message.threadId}` };
+			}
+			return {
+				t: "reply",
+				n: message.n,
+				ok: true,
+				text: thread.map((row) => formatMessage(row, conn.session.id)).join("\n\n"),
+				message: thread[thread.length - 1] ? wireMessage(thread[thread.length - 1]!) : undefined,
+			};
+		}
+		const rows = await bus.recent(conn.session.id, message.limit ?? 15, {
+			channel: message.channel,
+			labels: message.labels,
+			search: message.search,
+		});
 		if (rows.length === 0) return { t: "reply", n: message.n, ok: true, text: "peer-bus: no traffic yet" };
 		const ordered = rows.reverse();
 		return {
@@ -298,14 +340,18 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 	}
 
 	async function handleBeat(conn: AttachedSession, message: BeatMessage): Promise<void> {
-		const label = message.label?.trim() ?? conn.label;
-		const changed = label !== conn.label;
-		conn.label = label || null;
+		const nextLabel = message.label !== undefined ? (message.label?.trim() || null) : conn.label;
+		const labelChanged = nextLabel !== conn.label;
+		conn.label = nextLabel;
 		conn.status = message.status ?? conn.status;
 		conn.activity = message.activity ?? null;
 		lastEvent = Date.now();
-		if (changed) {
+		if (labelChanged) {
 			await bus.heartbeat(identity(conn), { status: conn.status, label: conn.label, activity: conn.activity });
+		}
+		if (message.channelsSet) {
+			conn.channels = normalizeChannelList(message.channels ?? null);
+			await bus.setSessionChannels(conn.session.id, conn.channels);
 		}
 	}
 

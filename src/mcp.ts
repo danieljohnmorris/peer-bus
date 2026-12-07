@@ -28,6 +28,7 @@ import {
 	BusError,
 	createStore,
 	localHost,
+	normalizeChannelList,
 	type Identity,
 	type Kind,
 	type TaskFilterStatus,
@@ -45,7 +46,7 @@ const DEFAULT_PROTOCOL_VERSION = "2024-11-05";
 const SERVER_INFO = { name: "peer-bus", version: "1.3.0" };
 const SERVER_INSTRUCTIONS =
 	"You are connected to peer-bus, a shared message bus, live roster, and claimable task queue for coding agent sessions (Claude Code, Codex, Cursor, OpenCode, Antigravity/agy, VS Code, Claude Desktop, omp, Hermes, T3 Code). " +
-	"Use peer_sessions to see who is online and what they are working on, peer_label to advertise your current task, peer_send/peer_ask to coordinate or ask another agent, peer_receive to check replies or unread messages, and peer_tasks to create/claim/renew/complete/fail shared tasks with leases and dependencies. " +
+	"Use peer_sessions to see who is online, peer_label to advertise your task and/or subscribe to channels, peer_send/peer_ask (supporting '#channel', labels, and reply_to threads) to coordinate, peer_receive (supporting channel/thread_id/labels/search filters) to read traffic, and peer_tasks to create/claim/renew/complete/fail shared tasks with leases and dependencies. " +
 	"Never send secrets or credentials over the bus.";
 
 const TOOLS = [
@@ -63,13 +64,13 @@ const TOOLS = [
 	{
 		name: "peer_send",
 		description:
-			"Send a message (note, ask, reply, or steer) to another session, 'host:<host>', 'last', or 'all'. " +
-			"Setting reply_to automatically sends kind='reply' to the original sender. Don't send secrets.",
+			"Send a message (note, ask, reply, or steer) to another session, '#channel', 'host:<host>', 'last', or 'all'. " +
+			"Setting reply_to sets kind='reply', links into the thread, and preserves channel broadcast or DM routing. Don't send secrets.",
 		inputSchema: {
 			type: "object",
 			required: ["to", "text"],
 			properties: {
-				to: { type: "string", description: "Recipient: session name, id, 'host:<host>', 'last', or 'all'" },
+				to: { type: "string", description: "Recipient: session name, id, '#channel', 'host:<host>', 'last', or 'all'" },
 				text: { type: "string", description: "Message body (markdown supported)" },
 				kind: {
 					type: "string",
@@ -77,6 +78,12 @@ const TOOLS = [
 					description: "Message kind (default 'note'; auto-set to 'reply' when reply_to is set)",
 				},
 				reply_to: { type: "number", description: "Optional message id this replies to" },
+				channel: { type: "string", description: "Optional channel slug (e.g. 'dev', 'auth/api')" },
+				labels: {
+					type: "object",
+					additionalProperties: { type: "string" },
+					description: "Optional key-value labels (e.g. { kind: 'bug' })",
+				},
 			},
 		},
 	},
@@ -97,24 +104,41 @@ const TOOLS = [
 	},
 	{
 		name: "peer_receive",
-		description: "Read unread or recent messages for this session, or fetch one message by id.",
+		description:
+			"Read unread or recent messages for this session, fetch one message by id, read a full thread by thread_id, or filter by channel/labels/search.",
 		inputSchema: {
 			type: "object",
 			properties: {
 				id: { type: "number", description: "Fetch a specific message by id" },
-				unread_only: { type: "boolean", description: "Only return unread messages and advance cursor (default false)" },
+				thread_id: { type: "number", description: "Fetch the full ordered thread containing this message id" },
+				unread_only: {
+					type: "boolean",
+					description: "Only return unread messages and advance cursor (default false; cannot be combined with ad-hoc filters)",
+				},
+				channel: { type: "string", description: "Filter by channel prefix (e.g. 'auth')" },
+				labels: {
+					type: "object",
+					additionalProperties: { type: "string" },
+					description: "Filter by exact key-value labels",
+				},
+				search: { type: "string", description: "Case-insensitive substring search on message text" },
 				limit: { type: "number", description: "Max messages to return (default 15)" },
 			},
 		},
 	},
 	{
 		name: "peer_label",
-		description: "Set a short label describing what this session is currently working on.",
+		description:
+			"Set a short label describing what this session is working on and/or configure channel subscriptions (pass channels: null to clear). Updating one preserves the other.",
 		inputSchema: {
 			type: "object",
-			required: ["label"],
 			properties: {
 				label: { type: "string", description: "Short description of current task" },
+				channels: {
+					type: ["array", "null"],
+					items: { type: "string" },
+					description: "Channel prefixes to subscribe to (e.g. ['auth']); null clears subscription filter",
+				},
 			},
 		},
 	},
@@ -315,6 +339,11 @@ export function runMcpServer(argv: string[]): Promise<number> {
 					const text = String(args.text ?? "");
 					let kind = (typeof args.kind === "string" ? args.kind : "note") as Kind;
 					const replyTo = typeof args.reply_to === "number" ? args.reply_to : null;
+					let channel = typeof args.channel === "string" ? args.channel : undefined;
+					const labels =
+						args.labels && typeof args.labels === "object" && !Array.isArray(args.labels)
+							? (args.labels as Record<string, string>)
+							: undefined;
 					if (replyTo !== null) {
 						const original = await store.getMessage(replyTo);
 						let allowed = Boolean(original && canAccessMessage(original));
@@ -326,12 +355,28 @@ export function runMcpServer(argv: string[]): Promise<number> {
 							}
 						}
 						if (!original || !allowed) throw new Error(`no peer-bus message #${replyTo}`);
-						to = original.from_id;
+						if (original.to_id === null) {
+							// Preserve broadcast / #channel delivery unless caller explicitly targets a direct session
+							const isBroadcastTo =
+								!to ||
+								/^(all|broadcast|\*)$/i.test(to) ||
+								to.startsWith("#") ||
+								/^channel:/i.test(to);
+							if (isBroadcastTo) {
+								const ch = channel ?? original.channel ?? null;
+								to = ch ? `#${ch}` : "all";
+							}
+							if (!channel && original.channel) channel = original.channel;
+						} else {
+							to = original.from_id;
+						}
 						kind = "reply";
 					}
-					const res = await store.send(sender, to, kind, text, { replyTo });
-					const names = res.recipients.map((r) => r.name).join(", ") || "(broadcast)";
-					return { content: [{ type: "text", text: `#${res.id} ${kind} -> ${names}` }] };
+					const res = await store.send(sender, to, kind, text, { replyTo, channel, labels });
+					const destLabel =
+						res.recipients.map((r) => r.name).join(", ") ||
+						(channel ? `#${channel.replace(/^#/, "")}` : "(broadcast)");
+					return { content: [{ type: "text", text: `#${res.id} ${kind} -> ${destLabel}` }] };
 				}
 				case "peer_ask": {
 					const to = String(args.to ?? "").trim();
@@ -353,15 +398,58 @@ export function runMcpServer(argv: string[]): Promise<number> {
 					return { content: [{ type: "text", text: formatMessage(reply, me.id) }] };
 				}
 				case "peer_receive": {
+					const canSeeRow = (row: { from_id: string; to_id: string | null }): string | null => {
+						if (canAccessMessage(row)) return me.id;
+						if (agent === "agy" && row.to_id) {
+							const localRecipient = resolveLocalAgySessionById(row.to_id);
+							if (localRecipient) return localRecipient.id;
+						}
+						return null;
+					};
+
 					if (typeof args.id === "number") {
 						const row = await store.getMessage(args.id);
-						const localRecipient =
-							row && agent === "agy" && row.to_id ? resolveLocalAgySessionById(row.to_id) : null;
-						if (!row || (!canAccessMessage(row) && !localRecipient)) {
+						const viewerId = row ? canSeeRow(row) : null;
+						if (!row || !viewerId) {
 							return { content: [{ type: "text", text: `no message #${args.id}` }], isError: true };
 						}
-						return { content: [{ type: "text", text: formatMessage(row, localRecipient?.id ?? me.id) }] };
+						return { content: [{ type: "text", text: formatMessage(row, viewerId) }] };
 					}
+
+					const channel = typeof args.channel === "string" ? args.channel : undefined;
+					const threadId = typeof args.thread_id === "number" ? args.thread_id : undefined;
+					const labels =
+						args.labels && typeof args.labels === "object" && !Array.isArray(args.labels)
+							? (args.labels as Record<string, string>)
+							: undefined;
+					const search = typeof args.search === "string" ? args.search : undefined;
+					const hasAdHocFilter = Boolean(
+						channel ||
+							threadId !== undefined ||
+							(labels && Object.keys(labels).length > 0) ||
+							(search && search.trim()),
+					);
+
+					if (args.unread_only && hasAdHocFilter) {
+						throw new BusError(
+							"validation_error",
+							"unread_only cannot be combined with ad-hoc filters (channel/thread_id/labels/search) because advancing the shared cursor would skip unread DMs; omit unread_only for filtered reads or set persistent channels via peer_label",
+						);
+					}
+
+					if (threadId !== undefined) {
+						const thread = await store.getThread(threadId);
+						const visible = thread
+							.map((r) => ({ row: r, viewerId: canSeeRow(r) }))
+							.filter((entry): entry is { row: (typeof thread)[number]; viewerId: string } => entry.viewerId !== null);
+						if (visible.length === 0) {
+							return { content: [{ type: "text", text: `no thread #${threadId}` }], isError: true };
+						}
+						return {
+							content: [{ type: "text", text: visible.map((v) => formatMessage(v.row, v.viewerId)).join("\n\n") }],
+						};
+					}
+
 					const limit = typeof args.limit === "number" ? args.limit : 15;
 					if (args.unread_only) {
 						await store.initCursor(reader, me.id);
@@ -369,17 +457,32 @@ export function runMcpServer(argv: string[]): Promise<number> {
 						const text = rows.length ? rows.map((r) => formatMessage(r, me.id)).join("\n\n") : "(no unread messages)";
 						return { content: [{ type: "text", text }] };
 					}
-					const rows = await store.recent(me.id, limit);
+					const rows = await store.recent(me.id, limit, { channel, labels, search });
 					const text = rows.length
 						? rows.reverse().map((r) => formatMessage(r, me.id)).join("\n\n")
 						: "(no traffic yet)";
 					return { content: [{ type: "text", text }] };
 				}
 				case "peer_label": {
-					currentLabel = String(args.label ?? "").trim() || null;
-					await store.heartbeat(me, { label: currentLabel });
-					updateAgySessionLabel(me.id, currentLabel);
-					return { content: [{ type: "text", text: `${me.name}: label = ${currentLabel ?? "(cleared)"}` }] };
+					const hasLabel = args.label !== undefined;
+					const hasChannels = args.channels !== undefined;
+					if (!hasLabel && !hasChannels) {
+						throw new BusError("validation_error", "peer_label requires label and/or channels");
+					}
+					const parts: string[] = [];
+					if (hasLabel) {
+						currentLabel = String(args.label ?? "").trim() || null;
+						await store.heartbeat(me, { label: currentLabel });
+						updateAgySessionLabel(me.id, currentLabel);
+						parts.push(`label = ${currentLabel ?? "(cleared)"}`);
+					}
+					if (hasChannels) {
+						const rawCh = args.channels === null ? null : Array.isArray(args.channels) ? args.channels.map(String) : null;
+						const norm = normalizeChannelList(rawCh);
+						await store.setSessionChannels(me.id, norm);
+						parts.push(`channels = ${norm ? norm.map((c) => `#${c}`).join(", ") : "(all)"}`);
+					}
+					return { content: [{ type: "text", text: `${me.name}: ${parts.join("; ")}` }] };
 				}
 				case "peer_tasks": {
 					const action = String(args.action ?? "").trim();

@@ -12,11 +12,16 @@ import {
 	alive,
 	canonicalIso,
 	channelMatchesPrefix,
+	channelMatchesSubscription,
 	clampLeaseSeconds,
+	extractSessionChannels,
 	isLeaseActive,
 	labelsMatch,
+	messageMatchesFilter,
 	normalizeChannel,
+	normalizeChannelList,
 	normalizeLabels,
+	parseChannelRef,
 	sleep,
 	taskEffectiveState,
 	taskMatchesFilter,
@@ -25,14 +30,17 @@ import {
 	validateTaskTitle,
 	type BusStats,
 	type BusStore,
+	type ChannelSummary,
 	type ClaimTaskOptions,
 	type CreateTaskOptions,
 	type HeartbeatOptions,
 	type Identity,
 	type Kind,
 	type ListTasksOptions,
+	type MessageFilter,
 	type MessageRow,
 	type PruneReport,
+	type SendOptions,
 	type SendResult,
 	type SessionRow,
 	type TaskRow,
@@ -106,6 +114,9 @@ CREATE TABLE IF NOT EXISTS messages (
   kind       TEXT NOT NULL,
   text       TEXT NOT NULL,
   reply_to   INTEGER REFERENCES messages (id) ON DELETE SET NULL,
+  channel    TEXT,
+  thread_id  INTEGER,
+  labels     TEXT NOT NULL DEFAULT '{}',
   meta       TEXT NOT NULL DEFAULT '{}'
 );
 
@@ -158,6 +169,7 @@ interface RawSessionRow {
 	version: string | null;
 	started_at: string;
 	last_seen: string;
+	meta?: string | null;
 }
 
 interface RawMessageRow {
@@ -169,6 +181,9 @@ interface RawMessageRow {
 	kind: string;
 	text: string;
 	reply_to: number | null;
+	channel?: string | null;
+	thread_id?: number | null;
+	labels?: string | null;
 	meta: string;
 }
 
@@ -252,19 +267,27 @@ function toTaskRow(raw: RawTaskRow): TaskRow {
 function toSessionRow(raw: RawSessionRow, nowMs = Date.now()): SessionRow {
 	const seenMs = Date.parse(raw.last_seen);
 	const age_seconds = Number.isFinite(seenMs) ? Math.max(0, Math.floor((nowMs - seenMs) / 1000)) : 0;
-	return { ...raw, agent: raw.agent ?? null, age_seconds };
+	const metaObj = parseJsonObject(raw.meta);
+	return {
+		id: raw.id,
+		name: raw.name,
+		host: raw.host,
+		agent: raw.agent ?? null,
+		cwd: raw.cwd ?? null,
+		model: raw.model ?? null,
+		label: raw.label ?? null,
+		activity: raw.activity ?? null,
+		status: raw.status,
+		pid: raw.pid ?? null,
+		version: raw.version ?? null,
+		started_at: raw.started_at,
+		last_seen: raw.last_seen,
+		age_seconds,
+		channels: extractSessionChannels(metaObj),
+	};
 }
 
 function toMessageRow(raw: RawMessageRow): MessageRow {
-	let meta: Record<string, unknown> = {};
-	try {
-		const parsed = JSON.parse(raw.meta);
-		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-			meta = parsed as Record<string, unknown>;
-		}
-	} catch {
-		meta = {};
-	}
 	return {
 		id: Number(raw.id),
 		ts: raw.ts,
@@ -274,7 +297,10 @@ function toMessageRow(raw: RawMessageRow): MessageRow {
 		kind: raw.kind as Kind,
 		text: raw.text,
 		reply_to: raw.reply_to === null ? null : Number(raw.reply_to),
-		meta,
+		channel: raw.channel ?? null,
+		thread_id: raw.thread_id === null || raw.thread_id === undefined ? null : Number(raw.thread_id),
+		labels: parseJsonLabels(raw.labels),
+		meta: parseJsonObject(raw.meta),
 	};
 }
 
@@ -307,12 +333,28 @@ export class SqliteBusStore implements BusStore {
 	}
 
 	private ensureSchema(): void {
+		// Strict order: (1) CREATE TABLE IF NOT EXISTS, (2) PRAGMA table_info + ALTER TABLE, (3) CREATE INDEX on new cols
 		this.db.exec(SQLITE_SCHEMA);
-		try {
+		const sessionCols = new Set(
+			this.db.prepare<{ name: string }>("PRAGMA table_info(sessions)").all().map((c) => c.name),
+		);
+		if (!sessionCols.has("agent")) {
 			this.db.exec("ALTER TABLE sessions ADD COLUMN agent TEXT;");
-		} catch {
-			// column already exists
 		}
+		const msgCols = new Set(
+			this.db.prepare<{ name: string }>("PRAGMA table_info(messages)").all().map((c) => c.name),
+		);
+		if (!msgCols.has("channel")) {
+			this.db.exec("ALTER TABLE messages ADD COLUMN channel TEXT;");
+		}
+		if (!msgCols.has("thread_id")) {
+			this.db.exec("ALTER TABLE messages ADD COLUMN thread_id INTEGER;");
+		}
+		if (!msgCols.has("labels")) {
+			this.db.exec("ALTER TABLE messages ADD COLUMN labels TEXT NOT NULL DEFAULT '{}';");
+		}
+		this.db.exec("CREATE INDEX IF NOT EXISTS messages_channel_idx ON messages (channel, id);");
+		this.db.exec("CREATE INDEX IF NOT EXISTS messages_thread_idx ON messages (thread_id, id);");
 	}
 
 	async migrate(): Promise<void> {
@@ -368,10 +410,27 @@ export class SqliteBusStore implements BusStore {
 			.run(id, status, new Date().toISOString());
 	}
 
+	async setSessionChannels(sessionId: string, channels: string[] | null): Promise<void> {
+		const norm = normalizeChannelList(channels);
+		const existing = this.db.prepare<{ meta: string }>("SELECT meta FROM sessions WHERE id = ?1").get(sessionId);
+		if (!existing) return;
+		const meta = parseJsonObject(existing.meta);
+		if (norm === null) delete meta.channels;
+		else meta.channels = norm;
+		this.db
+			.prepare("UPDATE sessions SET meta = ?2, last_seen = ?3 WHERE id = ?1")
+			.run(sessionId, JSON.stringify(meta), canonicalIso());
+	}
+
+	private getSessionChannelsSync(sessionId: string): string[] | null {
+		const row = this.db.prepare<{ meta: string }>("SELECT meta FROM sessions WHERE id = ?1").get(sessionId);
+		return row ? extractSessionChannels(parseJsonObject(row.meta)) : null;
+	}
+
 	async listSessions(limit = 40): Promise<SessionRow[]> {
 		const rows = this.db
 			.prepare<RawSessionRow>(
-				`SELECT id, name, host, agent, cwd, model, label, activity, status, pid, version, started_at, last_seen
+				`SELECT id, name, host, agent, cwd, model, label, activity, status, pid, version, started_at, last_seen, meta
 				   FROM sessions
 				  ORDER BY last_seen DESC
 				  LIMIT ?1`,
@@ -388,13 +447,13 @@ export class SqliteBusStore implements BusStore {
 		const rows = hostRef
 			? this.db
 					.prepare<RawSessionRow>(
-						`SELECT id, name, host, agent, cwd, model, label, activity, status, pid, version, started_at, last_seen
+						`SELECT id, name, host, agent, cwd, model, label, activity, status, pid, version, started_at, last_seen, meta
 						   FROM sessions WHERE lower(host) = lower(?1) ORDER BY last_seen DESC`,
 					)
 					.all(hostRef[1]!)
 			: this.db
 					.prepare<RawSessionRow>(
-						`SELECT id, name, host, agent, cwd, model, label, activity, status, pid, version, started_at, last_seen
+						`SELECT id, name, host, agent, cwd, model, label, activity, status, pid, version, started_at, last_seen, meta
 						   FROM sessions
 						  WHERE id = ?1 OR lower(name) = lower(?1) OR lower(name) LIKE lower(?1) || '%'
 						  ORDER BY (id = ?1) DESC, (lower(name) = lower(?1)) DESC, last_seen DESC
@@ -435,30 +494,53 @@ export class SqliteBusStore implements BusStore {
 		to: string,
 		kind: Kind,
 		text: string,
-		options: { replyTo?: number | null; meta?: Record<string, unknown> } = {},
+		options: SendOptions = {},
 	): Promise<SendResult> {
 		if (!KINDS.includes(kind)) throw new Error(`peer-bus: unknown kind '${kind}' (use ${KINDS.join(", ")})`);
 		const body = text?.trim();
 		if (!body) throw new Error("peer-bus: empty message");
 
+		const ref = (to ?? "").trim();
+		if (!ref) {
+			throw new Error("peer-bus: send needs a recipient — a session name or id, '#channel', 'host:<host>', or 'all'");
+		}
+
+		const channelFromTo = parseChannelRef(ref);
+		const channelFromOpt = normalizeChannel(options.channel);
+		if (channelFromTo && channelFromOpt && channelFromTo !== channelFromOpt) {
+			throw new BusError(
+				"validation_error",
+				`conflicting channels: target '#${channelFromTo}' vs channel '${channelFromOpt}'`,
+			);
+		}
+		let channel: string | null = channelFromTo ?? channelFromOpt;
+		const labels = normalizeLabels(options.labels);
+
+		let threadId: number | null = null;
+		const replyTo = options.replyTo ?? null;
+		if (replyTo !== null) {
+			const parent = await this.getMessage(replyTo);
+			if (!parent) {
+				throw new BusError("validation_error", `reply_to message #${replyTo} does not exist`);
+			}
+			threadId = parent.thread_id ?? parent.id;
+			if (channel === null && parent.channel) channel = parent.channel;
+		}
+
 		let target: string | null = null;
 		let recipients: { id: string; name: string; host: string }[] = [];
-		const ref = (to ?? "").trim();
 
-		if (!ref) {
-			throw new Error("peer-bus: send needs a recipient — a session name or id, 'host:<host>', or 'all' to broadcast");
-		}
-		if (/^(all|broadcast|\*)$/i.test(ref)) {
+		if (channelFromTo !== null || /^(all|broadcast|\*)$/i.test(ref)) {
 			const now = Date.now();
 			const peers = this.db
 				.prepare<RawSessionRow>(
-					`SELECT id, name, host, agent, cwd, model, label, activity, status, pid, version, started_at, last_seen
+					`SELECT id, name, host, agent, cwd, model, label, activity, status, pid, version, started_at, last_seen, meta
 					   FROM sessions WHERE id <> ?1`,
 				)
 				.all(me.id);
 			recipients = peers
 				.map((row) => toSessionRow(row, now))
-				.filter(alive)
+				.filter((row) => alive(row) && channelMatchesSubscription(channel, row.channels))
 				.map((row) => ({ id: row.id, name: row.name, host: row.host }));
 		} else if (/^last$/i.test(ref)) {
 			const other = await this.lastCounterpart(me.id);
@@ -492,17 +574,20 @@ export class SqliteBusStore implements BusStore {
 
 		const result = this.db
 			.prepare(
-				`INSERT INTO messages (ts, from_id, from_name, to_id, kind, text, reply_to, meta)
-				 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`,
+				`INSERT INTO messages (ts, from_id, from_name, to_id, kind, text, reply_to, channel, thread_id, labels, meta)
+				 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`,
 			)
 			.run(
-				new Date().toISOString(),
+				canonicalIso(),
 				me.id,
 				me.name,
 				target,
 				kind,
 				body,
-				options.replyTo ?? null,
+				replyTo,
+				channel,
+				threadId,
+				JSON.stringify(labels),
 				JSON.stringify(options.meta ?? {}),
 			);
 
@@ -521,7 +606,7 @@ export class SqliteBusStore implements BusStore {
 		const last = Number(cursor?.last_id ?? 0);
 		const rows = this.db
 			.prepare<RawMessageRow>(
-				`SELECT id, ts, from_id, from_name, to_id, kind, text, reply_to, meta
+				`SELECT id, ts, from_id, from_name, to_id, kind, text, reply_to, channel, thread_id, labels, meta
 				   FROM messages WHERE id > ?1 ORDER BY id ASC LIMIT ?2`,
 			)
 			.all(last, limit)
@@ -534,10 +619,15 @@ export class SqliteBusStore implements BusStore {
 					 VALUES (?1, ?2, ?3, ?4)
 					 ON CONFLICT (reader, session_id) DO UPDATE SET last_id = ?3, updated_at = ?4`,
 				)
-				.run(reader, sessionId, newest, new Date().toISOString());
+				.run(reader, sessionId, newest, canonicalIso());
 		}
 		if (options.all) return rows;
-		return rows.filter((row) => row.from_id !== sessionId && (row.to_id === null || row.to_id === sessionId));
+		const subs = this.getSessionChannelsSync(sessionId);
+		return rows.filter(
+			(row) =>
+				row.from_id !== sessionId &&
+				(row.to_id === sessionId || (row.to_id === null && channelMatchesSubscription(row.channel, subs))),
+		);
 	}
 
 	async initCursor(reader: string, sessionId: string): Promise<void> {
@@ -549,29 +639,72 @@ export class SqliteBusStore implements BusStore {
 				 VALUES (?1, ?2, ?3, ?4)
 				 ON CONFLICT (reader, session_id) DO NOTHING`,
 			)
-			.run(reader, sessionId, maxId, new Date().toISOString());
+			.run(reader, sessionId, maxId, canonicalIso());
 	}
 
-	async recent(sessionId: string, limit = 20): Promise<MessageRow[]> {
-		return this.db
+	async recent(sessionId: string, limit = 20, filter?: MessageFilter): Promise<MessageRow[]> {
+		const hasFilter = Boolean(
+			filter &&
+				(filter.channel ||
+					filter.threadId !== undefined ||
+					(filter.labels && Object.keys(filter.labels).length > 0) ||
+					filter.search?.trim()),
+		);
+		const fetchLimit = hasFilter ? Math.max(limit * 20, 500) : limit;
+		const rows = this.db
 			.prepare<RawMessageRow>(
-				`SELECT id, ts, from_id, from_name, to_id, kind, text, reply_to, meta
+				`SELECT id, ts, from_id, from_name, to_id, kind, text, reply_to, channel, thread_id, labels, meta
 				   FROM messages
 				  WHERE from_id = ?1 OR to_id = ?1 OR to_id IS NULL
 				  ORDER BY id DESC LIMIT ?2`,
 			)
-			.all(sessionId, limit)
+			.all(sessionId, fetchLimit)
 			.map(toMessageRow);
+		if (!hasFilter) return rows;
+		return rows.filter((row) => messageMatchesFilter(row, filter)).slice(0, limit);
 	}
 
 	async getMessage(id: number): Promise<MessageRow | null> {
 		const row = this.db
 			.prepare<RawMessageRow>(
-				`SELECT id, ts, from_id, from_name, to_id, kind, text, reply_to, meta
+				`SELECT id, ts, from_id, from_name, to_id, kind, text, reply_to, channel, thread_id, labels, meta
 				   FROM messages WHERE id = ?1`,
 			)
 			.get(id);
 		return row ? toMessageRow(row) : null;
+	}
+
+	async getThread(messageId: number): Promise<MessageRow[]> {
+		if (!Number.isInteger(messageId) || messageId <= 0) return [];
+		const target = await this.getMessage(messageId);
+		const rootId = target ? (target.thread_id ?? target.id) : messageId;
+		return this.db
+			.prepare<RawMessageRow>(
+				`SELECT id, ts, from_id, from_name, to_id, kind, text, reply_to, channel, thread_id, labels, meta
+				   FROM messages
+				  WHERE id = ?1 OR thread_id = ?1
+				  ORDER BY id ASC`,
+			)
+			.all(rootId)
+			.map(toMessageRow);
+	}
+
+	async listChannels(): Promise<ChannelSummary[]> {
+		return this.db
+			.prepare<{ channel: string; count: number; last_ts: string; last_id: number }>(
+				`SELECT channel, COUNT(*) AS count, MAX(ts) AS last_ts, MAX(id) AS last_id
+				   FROM messages
+				  WHERE channel IS NOT NULL AND channel <> ''
+				  GROUP BY channel
+				  ORDER BY last_id DESC`,
+			)
+			.all()
+			.map((r) => ({
+				channel: r.channel,
+				count: Number(r.count),
+				last_ts: r.last_ts,
+				last_id: Number(r.last_id),
+			}));
 	}
 
 	async awaitReply(
@@ -589,7 +722,7 @@ export class SqliteBusStore implements BusStore {
 			const last = Number(cursor?.last_id ?? 0);
 			const hit = this.db
 				.prepare<RawMessageRow>(
-					`SELECT id, ts, from_id, from_name, to_id, kind, text, reply_to, meta
+					`SELECT id, ts, from_id, from_name, to_id, kind, text, reply_to, channel, thread_id, labels, meta
 					   FROM messages
 					  WHERE reply_to = ?1 AND id > ?2
 					  ORDER BY id ASC LIMIT 1`,

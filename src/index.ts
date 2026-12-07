@@ -253,6 +253,7 @@ export default function peerBus(pi: ExtensionAPI): void {
 
 	let me: SessionIdentity | null = null;
 	let label: string | null = null;
+	let subscribedChannels: string[] | null = null;
 	let activity: string | null = null;
 	let busy = false;
 	let socket: Socket | null = null;
@@ -596,34 +597,64 @@ export default function peerBus(pi: ExtensionAPI): void {
 		name: "peer_send",
 		label: "Message a peer session",
 		description:
-			"Send a message to another omp session. It arrives in that session's context as an internal peer message. " +
-			"kind='note' is information and does not interrupt the peer — it is read on that session's next turn; 'ask' is a question and 'steer' redirects what the peer is doing, and both start a turn.",
+			"Send a message to another session, '#channel', 'host:<host>', 'all', or 'last'. " +
+			"kind='note' informs without interrupting; 'ask' asks a question and 'steer' redirects (both start a turn). Supports optional channel & key-value labels.",
 		parameters: pi.zod.object({
-			to: pi.zod.string().describe("session name, id, 'host:<host>', 'all' to broadcast, or 'last'"),
+			to: pi.zod.string().describe("session name, id, '#channel', 'host:<host>', 'all' to broadcast, or 'last'"),
 			text: pi.zod.string().describe("the message body — complete and self-contained; the peer has no access to this conversation"),
 			kind: pi.zod.enum(["note", "ask", "steer"]).optional().describe("default note"),
 			reply_to: pi.zod
 				.number()
 				.optional()
-				.describe("set when answering a peer's message: routes this as a reply to that #id's sender"),
+				.describe("set when answering a peer's message: links into its thread and preserves channel broadcast or DM routing"),
+			channel: pi.zod.string().optional().describe("optional channel slug (e.g. 'dev', 'auth/api')"),
+			labels: pi.zod.record(pi.zod.string()).optional().describe("optional key-value labels"),
 		}),
 		async execute(
 			_id,
-			params: { to: string; text: string; kind?: "note" | "ask" | "steer"; reply_to?: number },
-			_signal,
-			_update,
-			ctx,
+			params: {
+				to: string;
+				text: string;
+				kind?: "note" | "ask" | "steer";
+				reply_to?: number;
+				channel?: string;
+				labels?: Record<string, string>;
+			},
 		) {
 			let to = params.to;
 			let kind: SendRequest["kind"] = params.kind ?? "note";
+			let channel = params.channel;
 			if (params.reply_to !== undefined) {
 				const question = await fetchMessage(params.reply_to);
 				if (!question) throw new Error(`no peer-bus message #${params.reply_to}`);
-				to = question.from_id;
+				if (question.to_id === null) {
+					const trimmedTo = (to ?? "").trim();
+					const isBroadcastTo =
+						!trimmedTo ||
+						/^(all|broadcast|\*)$/i.test(trimmedTo) ||
+						trimmedTo.startsWith("#") ||
+						/^channel:/i.test(trimmedTo);
+					if (isBroadcastTo) {
+						const ch = channel ?? question.channel ?? null;
+						to = ch ? `#${ch}` : "all";
+					}
+					if (!channel && question.channel) channel = question.channel;
+				} else {
+					to = question.from_id;
+				}
 				kind = "reply";
 			}
 			const reply = expect(
-				await request({ t: "send", n: 0, to, kind, text: params.text, replyTo: params.reply_to }),
+				await request({
+					t: "send",
+					n: 0,
+					to,
+					kind,
+					text: params.text,
+					replyTo: params.reply_to,
+					channel,
+					labels: params.labels,
+				}),
 			);
 			return {
 				content: [{ type: "text" as const, text: reply.text ?? `Delivered #${reply.messageId}` }],
@@ -666,13 +697,38 @@ export default function peerBus(pi: ExtensionAPI): void {
 		name: "peer_receive",
 		label: "Receive peer messages",
 		description:
-			"Recent peer-bus messages involving this session, newest last — the receive side of peer_send. Use to catch up after being away or to check whether a peer answered. Pass id to read one message's full body instead of a batch.",
+			"Recent peer-bus messages involving this session, newest last — supports filtering by channel, thread_id, labels, or search text, or fetching one message by id.",
 		parameters: pi.zod.object({
 			limit: pi.zod.number().optional().describe("default 15"),
 			id: pi.zod.number().optional().describe("read just this message, full body, no batch"),
+			channel: pi.zod.string().optional().describe("filter by channel prefix (e.g. 'auth')"),
+			thread_id: pi.zod.number().optional().describe("read an entire ordered thread containing this message id"),
+			labels: pi.zod.record(pi.zod.string()).optional().describe("filter by exact key-value labels"),
+			search: pi.zod.string().optional().describe("case-insensitive text substring filter"),
 		}),
-		async execute(_id, params: { limit?: number; id?: number }, _signal, _update, ctx) {
-			const reply = expect(await request({ t: "inbox", n: 0, limit: params.limit, msgId: params.id }));
+		async execute(
+			_id,
+			params: {
+				limit?: number;
+				id?: number;
+				channel?: string;
+				thread_id?: number;
+				labels?: Record<string, string>;
+				search?: string;
+			},
+		) {
+			const reply = expect(
+				await request({
+					t: "inbox",
+					n: 0,
+					limit: params.limit,
+					msgId: params.id,
+					channel: params.channel,
+					threadId: params.thread_id,
+					labels: params.labels,
+					search: params.search,
+				}),
+			);
 			return {
 				content: [{ type: "text" as const, text: reply.text ?? "(no traffic yet)" }],
 				details: { message: reply.message },
@@ -682,16 +738,40 @@ export default function peerBus(pi: ExtensionAPI): void {
 
 	pi.registerTool({
 		name: "peer_label",
-		label: "Set my bus label",
+		label: "Set my bus label or channel subscriptions",
 		description:
-			"Set the one-line label other sessions see for this one in the roster. Use when starting a distinct piece of work, so peers can tell sessions apart at a glance.",
+			"Set the one-line label other sessions see in the roster and/or subscribe this session to specific channels (pass channels: null to clear filter). Updating one preserves the other.",
 		parameters: pi.zod.object({
-			label: pi.zod.string().describe("what this session is working on, one line"),
+			label: pi.zod.string().optional().describe("what this session is working on, one line"),
+			channels: pi.zod
+				.array(pi.zod.string())
+				.nullable()
+				.optional()
+				.describe("channel subscriptions (prefix-matched, e.g. ['auth']); null clears filter"),
 		}),
-		async execute(_id, params: { label: string }, _signal, _update, ctx) {
-			label = params.label.trim();
-			await beat();
-			return { content: [{ type: "text" as const, text: `Label set: ${label}` }], details: { label } };
+		async execute(_id, params: { label?: string; channels?: string[] | null }) {
+			if (params.label === undefined && params.channels === undefined) {
+				throw new Error("peer_label requires label and/or channels");
+			}
+			if (params.label !== undefined) {
+				label = params.label.trim() || null;
+			}
+			const channelsSet = params.channels !== undefined;
+			if (channelsSet) {
+				subscribedChannels = params.channels && params.channels.length > 0 ? params.channels : null;
+			}
+			await beat(channelsSet);
+			const parts: string[] = [];
+			if (params.label !== undefined) parts.push(`label = ${label ?? "(cleared)"}`);
+			if (channelsSet) {
+				parts.push(
+					`channels = ${subscribedChannels ? subscribedChannels.map((c) => `#${c}`).join(", ") : "(all)"}`,
+				);
+			}
+			return {
+				content: [{ type: "text" as const, text: parts.join("; ") }],
+				details: { label, channels: subscribedChannels },
+			};
 		},
 	});
 
@@ -896,7 +976,7 @@ export default function peerBus(pi: ExtensionAPI): void {
 		return answer.promise;
 	};
 
-	const beat = async () => {
+	const beat = async (channelsSet = false) => {
 		const ctx = lastCtx;
 		if (!ctx || !me) return;
 		try {
@@ -911,7 +991,15 @@ export default function peerBus(pi: ExtensionAPI): void {
 		if (!socket) return;
 		// The daemon knows which session this is from the socket, so a beat
 		// carries only what changed.
-		socket.write(encode({ t: "beat", label, status: busy ? "working" : "idle", activity }));
+		socket.write(
+			encode({
+				t: "beat",
+				label,
+				status: busy ? "working" : "idle",
+				activity,
+				...(channelsSet ? { channels: subscribedChannels, channelsSet: true } : {}),
+			}),
+		);
 	};
 
 	pi.on("session_start", async (_event, ctx) => {
@@ -948,7 +1036,7 @@ export default function peerBus(pi: ExtensionAPI): void {
 							content: [
 								"[peer-bus] You are on a shared message bus with other coding agent sessions.",
 								`On the bus now: ${names}.`,
-								"Talk to them with peer_send({ to, text, kind? }) — 'note' informs, 'ask' asks a question, 'steer' redirects. peer_ask({ to, question }) blocks for a reply; peer_sessions() lists who is live and what they are doing; peer_receive() catches up; peer_tasks({ action }) coordinates claimable tasks with leases & dependencies. Messages from peers arrive as [peer-bus …] injections — answer asks with peer_send({ to, reply_to }).",
+								"Talk to them with peer_send({ to, text, kind?, channel?, labels? }) — target a session, '#channel', or 'all'; 'note' informs, 'ask' asks a question, 'steer' redirects. peer_ask({ to, question }) blocks for a reply; peer_sessions() lists who is live; peer_receive({ channel?, thread_id?, labels?, search? }) catches up; peer_label({ label?, channels? }) sets task/channel subscriptions; peer_tasks({ action }) coordinates claimable tasks with leases & dependencies. Messages from peers arrive as [peer-bus …] injections — answer asks with peer_send({ to, reply_to }).",
 								"Use it for coordination between agents: handovers, questions, 'is the port free', 'what changed in X'. Don't spam; don't send secrets.",
 							].join("\n"),
 							display: true,

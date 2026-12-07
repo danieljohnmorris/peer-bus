@@ -13,11 +13,16 @@ import {
 	alive,
 	canonicalIso,
 	channelMatchesPrefix,
+	channelMatchesSubscription,
 	clampLeaseSeconds,
+	extractSessionChannels,
 	isLeaseActive,
 	labelsMatch,
+	messageMatchesFilter,
 	normalizeChannel,
+	normalizeChannelList,
 	normalizeLabels,
+	parseChannelRef,
 	sleep,
 	taskEffectiveState,
 	taskMatchesFilter,
@@ -26,6 +31,7 @@ import {
 	validateTaskTitle,
 	type BusStats,
 	type BusStore,
+	type ChannelSummary,
 	type ClaimTaskOptions,
 	type CreateTaskOptions,
 	type HeartbeatOptions,
@@ -33,8 +39,10 @@ import {
 	type Kind,
 	type ListTasksOptions,
 	type LivenessFields,
+	type MessageFilter,
 	type MessageRow,
 	type PruneReport,
+	type SendOptions,
 	type SendResult,
 	type SessionRow,
 	type TaskRow,
@@ -110,8 +118,19 @@ export function resolvePostgresUrl(explicitUrl?: string, explicitEnvFile?: strin
 
 function numeric(row: MessageRow): MessageRow {
 	row.id = Number(row.id);
-	row.reply_to = row.reply_to === null ? null : Number(row.reply_to);
+	row.reply_to = row.reply_to === null || row.reply_to === undefined ? null : Number(row.reply_to);
+	row.channel = row.channel ?? null;
+	row.thread_id = row.thread_id === null || row.thread_id === undefined ? null : Number(row.thread_id);
+	row.labels = normalizePgLabels(row.labels);
+	row.meta = normalizePgJsonObj(row.meta);
 	return row;
+}
+
+function normalizePgSession(row: SessionRow & { meta?: unknown }): SessionRow {
+	return {
+		...row,
+		channels: extractSessionChannels(normalizePgJsonObj(row.meta)),
+	};
 }
 
 function normalizePgJsonObj(raw: unknown): Record<string, unknown> {
@@ -300,9 +319,26 @@ export class PostgresBusStore implements BusStore {
 		await this.query("update bus.sessions set status = $2, last_seen = now() where id = $1", [id, status]);
 	}
 
+	async setSessionChannels(sessionId: string, channels: string[] | null): Promise<void> {
+		const norm = normalizeChannelList(channels);
+		if (norm === null) {
+			await this.query("update bus.sessions set meta = meta - 'channels', last_seen = now() where id = $1", [sessionId]);
+		} else {
+			await this.query(
+				"update bus.sessions set meta = jsonb_set(coalesce(meta, '{}'::jsonb), '{channels}', $2::text::jsonb, true), last_seen = now() where id = $1",
+				[sessionId, JSON.stringify(norm)],
+			);
+		}
+	}
+
+	private async getSessionChannels(sessionId: string): Promise<string[] | null> {
+		const rows = await this.query<{ meta?: unknown }>("select meta from bus.sessions where id = $1", [sessionId]);
+		return rows[0] ? extractSessionChannels(normalizePgJsonObj(rows[0].meta)) : null;
+	}
+
 	async listSessions(limit = 40): Promise<SessionRow[]> {
-		const rows = await this.query<SessionRow>(
-			`select id, name, host, agent, cwd, model, label, activity, status, pid, version,
+		const rows = await this.query<SessionRow & { meta?: unknown }>(
+			`select id, name, host, agent, cwd, model, label, activity, status, pid, version, meta,
 			        started_at, last_seen,
 			        extract(epoch from (now() - last_seen))::int as age_seconds
 			   from bus.sessions
@@ -310,7 +346,7 @@ export class PostgresBusStore implements BusStore {
 			  limit $1`,
 			[limit],
 		);
-		return rows.filter(alive);
+		return rows.map(normalizePgSession).filter(alive);
 	}
 
 	async findSessions(reference: string): Promise<SessionRow[]> {
@@ -318,14 +354,14 @@ export class PostgresBusStore implements BusStore {
 		if (!ref) return [];
 		const hostRef = /^host:(.+)$/i.exec(ref);
 		const rows = hostRef
-			? await this.query<SessionRow>(
-					`select id, name, host, agent, cwd, model, label, activity, status, pid, version,
+			? await this.query<SessionRow & { meta?: unknown }>(
+					`select id, name, host, agent, cwd, model, label, activity, status, pid, version, meta,
 					        started_at, last_seen, extract(epoch from (now() - last_seen))::int as age_seconds
 					   from bus.sessions where lower(host) = lower($1) order by last_seen desc`,
 					[hostRef[1]],
 				)
-			: await this.query<SessionRow>(
-					`select id, name, host, agent, cwd, model, label, activity, status, pid, version,
+			: await this.query<SessionRow & { meta?: unknown }>(
+					`select id, name, host, agent, cwd, model, label, activity, status, pid, version, meta,
 					        started_at, last_seen, extract(epoch from (now() - last_seen))::int as age_seconds
 					   from bus.sessions
 					  where id = $1 or lower(name) = lower($1) or lower(name) like lower($1) || '%'
@@ -333,7 +369,7 @@ export class PostgresBusStore implements BusStore {
 					  limit 5`,
 					[ref],
 				);
-		return rows.filter(alive);
+		return rows.map(normalizePgSession).filter(alive);
 	}
 
 	async lastCounterpart(meId: string): Promise<{ id: string; name: string } | null> {
@@ -366,27 +402,52 @@ export class PostgresBusStore implements BusStore {
 		to: string,
 		kind: Kind,
 		text: string,
-		options: { replyTo?: number | null; meta?: Record<string, unknown> } = {},
+		options: SendOptions = {},
 	): Promise<SendResult> {
 		if (!KINDS.includes(kind)) throw new Error(`peer-bus: unknown kind '${kind}' (use ${KINDS.join(", ")})`);
 		const body = text?.trim();
 		if (!body) throw new Error("peer-bus: empty message");
 
+		const ref = (to ?? "").trim();
+		if (!ref) {
+			throw new Error("peer-bus: send needs a recipient — a session name or id, '#channel', 'host:<host>', or 'all'");
+		}
+
+		const channelFromTo = parseChannelRef(ref);
+		const channelFromOpt = normalizeChannel(options.channel);
+		if (channelFromTo && channelFromOpt && channelFromTo !== channelFromOpt) {
+			throw new BusError(
+				"validation_error",
+				`conflicting channels: target '#${channelFromTo}' vs channel '${channelFromOpt}'`,
+			);
+		}
+		let channel: string | null = channelFromTo ?? channelFromOpt;
+		const labels = normalizeLabels(options.labels);
+
+		let threadId: number | null = null;
+		const replyTo = options.replyTo ?? null;
+		if (replyTo !== null) {
+			const parent = await this.getMessage(replyTo);
+			if (!parent) {
+				throw new BusError("validation_error", `reply_to message #${replyTo} does not exist`);
+			}
+			threadId = parent.thread_id ?? parent.id;
+			if (channel === null && parent.channel) channel = parent.channel;
+		}
+
 		let target: string | null = null;
 		let recipients: { id: string; name: string; host: string }[] = [];
-		const ref = (to ?? "").trim();
 
-		if (!ref) {
-			throw new Error("peer-bus: send needs a recipient — a session name or id, 'host:<host>', or 'all' to broadcast");
-		}
-		if (/^(all|broadcast|\*)$/i.test(ref)) {
-			const peers = await this.query<LivenessFields & { id: string; name: string; host: string }>(
-				`select id, name, host, status, pid,
+		if (channelFromTo !== null || /^(all|broadcast|\*)$/i.test(ref)) {
+			const peers = await this.query<LivenessFields & { id: string; name: string; host: string; meta?: unknown }>(
+				`select id, name, host, status, pid, meta,
 				        extract(epoch from (now() - last_seen))::int as age_seconds
 				   from bus.sessions where id <> $1`,
 				[me.id],
 			);
-			recipients = peers.filter(alive).map((row) => ({ id: row.id, name: row.name, host: row.host }));
+			recipients = peers
+				.filter((row) => alive(row) && channelMatchesSubscription(channel, extractSessionChannels(normalizePgJsonObj(row.meta))))
+				.map((row) => ({ id: row.id, name: row.name, host: row.host }));
 		} else if (/^last$/i.test(ref)) {
 			const other = await this.lastCounterpart(me.id);
 			if (!other) throw new Error("peer-bus: no previous counterpart to reply to");
@@ -418,10 +479,21 @@ export class PostgresBusStore implements BusStore {
 		}
 
 		const rows = await this.query<{ id: string }>(
-			`insert into bus.messages (from_id, from_name, to_id, kind, text, reply_to, meta)
-			 values ($1, $2, $3, $4, $5, $6, $7::text::jsonb)
+			`insert into bus.messages (from_id, from_name, to_id, kind, text, reply_to, channel, thread_id, labels, meta)
+			 values ($1, $2, $3, $4, $5, $6, $7, $8, $9::text::jsonb, $10::text::jsonb)
 			 returning id`,
-			[me.id, me.name, target, kind, body, options.replyTo ?? null, JSON.stringify(options.meta ?? {})],
+			[
+				me.id,
+				me.name,
+				target,
+				kind,
+				body,
+				replyTo,
+				channel,
+				threadId,
+				JSON.stringify(labels),
+				JSON.stringify(options.meta ?? {}),
+			],
 		);
 		return { id: Number(rows[0]?.id ?? 0), broadcast: target === null, recipients };
 	}
@@ -439,7 +511,7 @@ export class PostgresBusStore implements BusStore {
 		const last = Number(cursor[0]?.last_id ?? 0);
 		const rows = (
 			await this.query<MessageRow>(
-				`select id, ts, from_id, from_name, to_id, kind, text, reply_to, meta
+				`select id, ts, from_id, from_name, to_id, kind, text, reply_to, channel, thread_id, labels, meta
 				   from bus.messages where id > $1 order by id asc limit $2`,
 				[last, limit],
 			)
@@ -454,7 +526,12 @@ export class PostgresBusStore implements BusStore {
 			);
 		}
 		if (options.all) return rows;
-		return rows.filter((row) => row.from_id !== sessionId && (row.to_id === null || row.to_id === sessionId));
+		const subs = await this.getSessionChannels(sessionId);
+		return rows.filter(
+			(row) =>
+				row.from_id !== sessionId &&
+				(row.to_id === sessionId || (row.to_id === null && channelMatchesSubscription(row.channel, subs))),
+		);
 	}
 
 	async initCursor(reader: string, sessionId: string): Promise<void> {
@@ -466,24 +543,65 @@ export class PostgresBusStore implements BusStore {
 		);
 	}
 
-	async recent(sessionId: string, limit = 20): Promise<MessageRow[]> {
-		const rows = await this.query<MessageRow>(
-			`select id, ts, from_id, from_name, to_id, kind, text, reply_to, meta
-			   from bus.messages
-			  where from_id = $1 or to_id = $1 or to_id is null
-			  order by id desc limit $2`,
-			[sessionId, limit],
+	async recent(sessionId: string, limit = 20, filter?: MessageFilter): Promise<MessageRow[]> {
+		const hasFilter = Boolean(
+			filter &&
+				(filter.channel ||
+					filter.threadId !== undefined ||
+					(filter.labels && Object.keys(filter.labels).length > 0) ||
+					filter.search?.trim()),
 		);
-		return rows.map(numeric);
+		const fetchLimit = hasFilter ? Math.max(limit * 20, 500) : limit;
+		const rows = (
+			await this.query<MessageRow>(
+				`select id, ts, from_id, from_name, to_id, kind, text, reply_to, channel, thread_id, labels, meta
+				   from bus.messages
+				  where from_id = $1 or to_id = $1 or to_id is null
+				  order by id desc limit $2`,
+				[sessionId, fetchLimit],
+			)
+		).map(numeric);
+		if (!hasFilter) return rows;
+		return rows.filter((row) => messageMatchesFilter(row, filter)).slice(0, limit);
 	}
 
 	async getMessage(id: number): Promise<MessageRow | null> {
 		const rows = await this.query<MessageRow>(
-			`select id, ts, from_id, from_name, to_id, kind, text, reply_to, meta
+			`select id, ts, from_id, from_name, to_id, kind, text, reply_to, channel, thread_id, labels, meta
 			   from bus.messages where id = $1`,
 			[id],
 		);
 		return rows[0] ? numeric(rows[0]) : null;
+	}
+
+	async getThread(messageId: number): Promise<MessageRow[]> {
+		if (!Number.isInteger(messageId) || messageId <= 0) return [];
+		const target = await this.getMessage(messageId);
+		const rootId = target ? (target.thread_id ?? target.id) : messageId;
+		const rows = await this.query<MessageRow>(
+			`select id, ts, from_id, from_name, to_id, kind, text, reply_to, channel, thread_id, labels, meta
+			   from bus.messages
+			  where id = $1 or thread_id = $1
+			  order by id asc`,
+			[rootId],
+		);
+		return rows.map(numeric);
+	}
+
+	async listChannels(): Promise<ChannelSummary[]> {
+		const rows = await this.query<{ channel: string; count: string; last_ts: unknown; last_id: string }>(
+			`select channel, count(*) as count, max(ts) as last_ts, max(id) as last_id
+			   from bus.messages
+			  where channel is not null and channel <> ''
+			  group by channel
+			  order by max(id) desc`,
+		);
+		return rows.map((r) => ({
+			channel: r.channel,
+			count: Number(r.count),
+			last_ts: normalizePgTimestamp(r.last_ts),
+			last_id: Number(r.last_id),
+		}));
 	}
 
 	async awaitReply(
@@ -496,7 +614,7 @@ export class PostgresBusStore implements BusStore {
 		const deadline = Date.now() + timeoutMs;
 		for (;;) {
 			const rows = await this.query<MessageRow>(
-				`select id, ts, from_id, from_name, to_id, kind, text, reply_to, meta
+				`select id, ts, from_id, from_name, to_id, kind, text, reply_to, channel, thread_id, labels, meta
 				   from bus.messages
 				  where reply_to = $1 and id > coalesce((select last_id from bus.cursors where reader = $2 and session_id = $3), 0)
 				  order by id asc limit 1`,

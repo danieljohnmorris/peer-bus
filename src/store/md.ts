@@ -18,11 +18,15 @@ import {
 	alive,
 	canonicalIso,
 	channelMatchesPrefix,
+	channelMatchesSubscription,
 	clampLeaseSeconds,
 	isLeaseActive,
 	labelsMatch,
+	messageMatchesFilter,
 	normalizeChannel,
+	normalizeChannelList,
 	normalizeLabels,
+	parseChannelRef,
 	pidAlive,
 	sleep,
 	taskEffectiveState,
@@ -32,14 +36,17 @@ import {
 	validateTaskTitle,
 	type BusStats,
 	type BusStore,
+	type ChannelSummary,
 	type ClaimTaskOptions,
 	type CreateTaskOptions,
 	type HeartbeatOptions,
 	type Identity,
 	type Kind,
 	type ListTasksOptions,
+	type MessageFilter,
 	type MessageRow,
 	type PruneReport,
+	type SendOptions,
 	type SendResult,
 	type SessionRow,
 	type TaskRow,
@@ -60,6 +67,7 @@ interface StoredSession {
 	version: string | null;
 	started_at: string;
 	last_seen: string;
+	channels?: string[] | null;
 }
 
 interface StoredCursor {
@@ -129,7 +137,7 @@ async function withFileLock<T>(filePath: string, fn: () => Promise<T> | T): Prom
 function toSessionRow(raw: StoredSession, nowMs = Date.now()): SessionRow {
 	const seenMs = Date.parse(raw.last_seen);
 	const age_seconds = Number.isFinite(seenMs) ? Math.max(0, Math.floor((nowMs - seenMs) / 1000)) : 0;
-	return { ...raw, agent: raw.agent ?? null, age_seconds };
+	return { ...raw, agent: raw.agent ?? null, channels: raw.channels ?? null, age_seconds };
 }
 
 function serializeSessions(sessions: StoredSession[]): string {
@@ -144,6 +152,7 @@ function serializeSessions(sessions: StoredSession[]): string {
 		if (s.model) lines.push(`- **model**: ${s.model}`);
 		if (s.cwd) lines.push(`- **cwd**: \`${s.cwd}\``);
 		if (s.label) lines.push(`- **label**: ${s.label}`);
+		if (s.channels && s.channels.length > 0) lines.push(`- **channels**: ${s.channels.map((c) => `#${c}`).join(", ")}`);
 		if (s.activity) lines.push(`- **activity**: ${s.activity}`);
 		lines.push(`- **last_seen**: ${s.last_seen}`);
 		lines.push("");
@@ -159,7 +168,11 @@ function parseSessions(content: string): StoredSession[] {
 		try {
 			const parsed = JSON.parse(match[1]!) as StoredSession;
 			if (parsed && typeof parsed.id === "string") {
-				sessions.push({ ...parsed, agent: parsed.agent ?? null });
+				sessions.push({
+					...parsed,
+					agent: parsed.agent ?? null,
+					channels: Array.isArray(parsed.channels) ? parsed.channels : null,
+				});
 			}
 		} catch {
 			// skip malformed metadata line
@@ -177,12 +190,17 @@ function serializeMessage(msg: MessageRow): string {
 		to_id: msg.to_id,
 		kind: msg.kind,
 		reply_to: msg.reply_to,
+		channel: msg.channel ?? null,
+		thread_id: msg.thread_id ?? null,
+		labels: msg.labels ?? {},
 		meta: msg.meta,
 	};
-	const target = msg.to_id ?? "all";
+	const target = msg.to_id ?? (msg.channel ? `#${msg.channel}` : "all");
 	const reply = msg.reply_to ? ` (reply to #${msg.reply_to})` : "";
+	const labelEntries = Object.entries(msg.labels ?? {});
+	const labelTag = labelEntries.length > 0 ? ` [${labelEntries.map(([k, v]) => `${k}=${v}`).join(", ")}]` : "";
 	return [
-		`## #${msg.id} | ${msg.ts} | ${msg.kind} | ${msg.from_name} -> ${target}${reply}`,
+		`## #${msg.id} | ${msg.ts} | ${msg.kind} | ${msg.from_name} -> ${target}${reply}${labelTag}`,
 		`<!-- bus:${JSON.stringify(meta)} -->`,
 		"",
 		escapeBody(msg.text),
@@ -226,6 +244,11 @@ function parseMessages(content: string): MessageRow[] {
 			bodyLines.pop();
 		}
 		if (header && typeof header.id === "number") {
+			const rawLabels = header.labels && typeof header.labels === "object" && !Array.isArray(header.labels) ? header.labels : {};
+			const labels: Record<string, string> = {};
+			for (const [k, v] of Object.entries(rawLabels)) {
+				if (typeof v === "string") labels[k] = v;
+			}
 			messages.push({
 				id: Number(header.id),
 				ts: header.ts,
@@ -234,6 +257,9 @@ function parseMessages(content: string): MessageRow[] {
 				to_id: header.to_id ?? null,
 				kind: header.kind as Kind,
 				reply_to: header.reply_to === null || header.reply_to === undefined ? null : Number(header.reply_to),
+				channel: typeof header.channel === "string" && header.channel ? header.channel : null,
+				thread_id: header.thread_id === null || header.thread_id === undefined ? null : Number(header.thread_id),
+				labels,
 				meta: header.meta && typeof header.meta === "object" ? header.meta : {},
 				text: unescapeBody(bodyLines),
 			});
@@ -468,6 +494,7 @@ export class MarkdownBusStore implements BusStore {
 					version: options.version ?? prev.version,
 					started_at: prev.started_at,
 					last_seen: now,
+					channels: prev.channels ?? null,
 				};
 			} else {
 				sessions.push({
@@ -484,6 +511,7 @@ export class MarkdownBusStore implements BusStore {
 					version: options.version ?? null,
 					started_at: now,
 					last_seen: now,
+					channels: null,
 				});
 			}
 			this.writeSessions(sessions);
@@ -496,7 +524,19 @@ export class MarkdownBusStore implements BusStore {
 			const target = sessions.find((s) => s.id === id);
 			if (!target) return;
 			target.status = status;
-			target.last_seen = new Date().toISOString();
+			target.last_seen = canonicalIso();
+			this.writeSessions(sessions);
+		});
+	}
+
+	async setSessionChannels(sessionId: string, channels: string[] | null): Promise<void> {
+		const norm = normalizeChannelList(channels);
+		await withFileLock(this.sessionsFile, () => {
+			const sessions = this.readSessions();
+			const target = sessions.find((s) => s.id === sessionId);
+			if (!target) return;
+			target.channels = norm;
+			target.last_seen = canonicalIso();
 			this.writeSessions(sessions);
 		});
 	}
@@ -570,25 +610,48 @@ export class MarkdownBusStore implements BusStore {
 		to: string,
 		kind: Kind,
 		text: string,
-		options: { replyTo?: number | null; meta?: Record<string, unknown> } = {},
+		options: SendOptions = {},
 	): Promise<SendResult> {
 		if (!KINDS.includes(kind)) throw new Error(`peer-bus: unknown kind '${kind}' (use ${KINDS.join(", ")})`);
 		const body = text?.trim();
 		if (!body) throw new Error("peer-bus: empty message");
 
+		const ref = (to ?? "").trim();
+		if (!ref) {
+			throw new Error("peer-bus: send needs a recipient — a session name or id, '#channel', 'host:<host>', or 'all'");
+		}
+
+		const channelFromTo = parseChannelRef(ref);
+		const channelFromOpt = normalizeChannel(options.channel);
+		if (channelFromTo && channelFromOpt && channelFromTo !== channelFromOpt) {
+			throw new BusError(
+				"validation_error",
+				`conflicting channels: target '#${channelFromTo}' vs channel '${channelFromOpt}'`,
+			);
+		}
+		let channel: string | null = channelFromTo ?? channelFromOpt;
+		const labels = normalizeLabels(options.labels);
+
+		let threadId: number | null = null;
+		const replyTo = options.replyTo ?? null;
+		if (replyTo !== null) {
+			const parent = await this.getMessage(replyTo);
+			if (!parent) {
+				throw new BusError("validation_error", `reply_to message #${replyTo} does not exist`);
+			}
+			threadId = parent.thread_id ?? parent.id;
+			if (channel === null && parent.channel) channel = parent.channel;
+		}
+
 		let target: string | null = null;
 		let recipients: { id: string; name: string; host: string }[] = [];
-		const ref = (to ?? "").trim();
 
-		if (!ref) {
-			throw new Error("peer-bus: send needs a recipient — a session name or id, 'host:<host>', or 'all' to broadcast");
-		}
-		if (/^(all|broadcast|\*)$/i.test(ref)) {
+		if (channelFromTo !== null || /^(all|broadcast|\*)$/i.test(ref)) {
 			const now = Date.now();
 			recipients = this.readSessions()
 				.filter((s) => s.id !== me.id)
 				.map((s) => toSessionRow(s, now))
-				.filter(alive)
+				.filter((s) => alive(s) && channelMatchesSubscription(channel, s.channels))
 				.map((s) => ({ id: s.id, name: s.name, host: s.host }));
 		} else if (/^last$/i.test(ref)) {
 			const other = await this.lastCounterpart(me.id);
@@ -625,13 +688,16 @@ export class MarkdownBusStore implements BusStore {
 			const nextId = messages.reduce((max, m) => Math.max(max, m.id), 0) + 1;
 			const row: MessageRow = {
 				id: nextId,
-				ts: new Date().toISOString(),
+				ts: canonicalIso(),
 				from_id: me.id,
 				from_name: me.name,
 				to_id: target,
 				kind,
 				text: body,
-				reply_to: options.replyTo ?? null,
+				reply_to: replyTo,
+				channel,
+				thread_id: threadId,
+				labels,
 				meta: options.meta ?? {},
 			};
 			messages.push(row);
@@ -646,6 +712,7 @@ export class MarkdownBusStore implements BusStore {
 		limit = 25,
 		options: { all?: boolean } = {},
 	): Promise<MessageRow[]> {
+		const subs = options.all ? null : (this.readSessions().find((s) => s.id === sessionId)?.channels ?? null);
 		return await withFileLock(this.cursorsFile, () => {
 			const cursors = this.readCursors();
 			const cursor = cursors.find((c) => c.reader === reader && c.session_id === sessionId);
@@ -656,7 +723,7 @@ export class MarkdownBusStore implements BusStore {
 				.slice(0, limit);
 			const newest = rows.length ? rows[rows.length - 1]!.id : last;
 			if (newest > last) {
-				const now = new Date().toISOString();
+				const now = canonicalIso();
 				if (cursor) {
 					cursor.last_id = newest;
 					cursor.updated_at = now;
@@ -666,7 +733,11 @@ export class MarkdownBusStore implements BusStore {
 				this.writeCursors(cursors);
 			}
 			if (options.all) return rows;
-			return rows.filter((row) => row.from_id !== sessionId && (row.to_id === null || row.to_id === sessionId));
+			return rows.filter(
+				(row) =>
+					row.from_id !== sessionId &&
+					(row.to_id === sessionId || (row.to_id === null && channelMatchesSubscription(row.channel, subs))),
+			);
 		});
 	}
 
@@ -675,20 +746,48 @@ export class MarkdownBusStore implements BusStore {
 			const cursors = this.readCursors();
 			if (cursors.some((c) => c.reader === reader && c.session_id === sessionId)) return;
 			const maxId = this.readMessages().reduce((max, m) => Math.max(max, m.id), 0);
-			cursors.push({ reader, session_id: sessionId, last_id: maxId, updated_at: new Date().toISOString() });
+			cursors.push({ reader, session_id: sessionId, last_id: maxId, updated_at: canonicalIso() });
 			this.writeCursors(cursors);
 		});
 	}
 
-	async recent(sessionId: string, limit = 20): Promise<MessageRow[]> {
+	async recent(sessionId: string, limit = 20, filter?: MessageFilter): Promise<MessageRow[]> {
 		return this.readMessages()
-			.filter((m) => m.from_id === sessionId || m.to_id === sessionId || m.to_id === null)
+			.filter((m) => (m.from_id === sessionId || m.to_id === sessionId || m.to_id === null) && messageMatchesFilter(m, filter))
 			.sort((a, b) => b.id - a.id)
 			.slice(0, limit);
 	}
 
 	async getMessage(id: number): Promise<MessageRow | null> {
 		return this.readMessages().find((m) => m.id === id) ?? null;
+	}
+
+	async getThread(messageId: number): Promise<MessageRow[]> {
+		if (!Number.isInteger(messageId) || messageId <= 0) return [];
+		const all = this.readMessages();
+		const target = all.find((m) => m.id === messageId);
+		const rootId = target ? (target.thread_id ?? target.id) : messageId;
+		return all
+			.filter((m) => m.id === rootId || m.thread_id === rootId)
+			.sort((a, b) => a.id - b.id);
+	}
+
+	async listChannels(): Promise<ChannelSummary[]> {
+		const map = new Map<string, ChannelSummary>();
+		for (const m of this.readMessages()) {
+			if (!m.channel) continue;
+			const prev = map.get(m.channel);
+			if (!prev) {
+				map.set(m.channel, { channel: m.channel, count: 1, last_ts: m.ts, last_id: m.id });
+			} else {
+				prev.count += 1;
+				if (m.id > prev.last_id) {
+					prev.last_id = m.id;
+					prev.last_ts = m.ts;
+				}
+			}
+		}
+		return [...map.values()].sort((a, b) => b.last_id - a.last_id);
 	}
 
 	async awaitReply(
