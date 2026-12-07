@@ -118,3 +118,19 @@ create table if not exists bus.reactions (
 );
 
 create index if not exists reactions_message_idx on bus.reactions (message_id);
+
+create table if not exists bus.events (
+  seq         bigserial primary key,
+  ts          timestamptz not null default now(),
+  type        text not null,
+  entity_id   text not null,
+  channel     text,
+  actor_id    text,
+  actor_name  text,
+  vis_from_id text,
+  vis_to_id   text,
+  payload     jsonb not null default '{}'::jsonb
+);
+
+create index if not exists events_ts_idx on bus.events (ts desc);
+create index if not exists events_type_seq_idx on bus.events (type, seq);

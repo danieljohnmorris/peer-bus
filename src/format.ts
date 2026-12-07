@@ -78,6 +78,11 @@ export function formatMessage(row: MessageRow, meId?: string, options?: FormatMe
 	if (attachments.length > 0) {
 		out += `\n  ${formatAttachmentSummary(attachments)}`;
 	}
+	if (row.meta && typeof row.meta.data === "object" && row.meta.data !== null && !Array.isArray(row.meta.data)) {
+		const rawData = JSON.stringify(row.meta.data);
+		const clipped = rawData.length > 240 ? `${rawData.slice(0, 239)}…` : rawData;
+		out += `\n  [data: ${clipped}]`;
+	}
 	const reactions = options?.reactions;
 	if (reactions && reactions.length > 0) {
 		const counts = new Map<string, number>();

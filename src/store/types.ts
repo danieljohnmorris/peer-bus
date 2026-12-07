@@ -103,8 +103,50 @@ export interface SendOptions {
 	replyTo?: number | null;
 	channel?: string | null;
 	labels?: Record<string, string> | null;
+	data?: Record<string, unknown> | null;
 	attachments?: AttachmentMeta[];
 	meta?: Record<string, unknown>;
+}
+
+export interface UpdateMessageLabelsOptions {
+	set?: Record<string, string> | null;
+	unset?: readonly string[] | null;
+	ifMatch?: Record<string, string | null | undefined> | null;
+}
+
+export type EventType =
+	| "message.created"
+	| "message.labels_updated"
+	| "task.created"
+	| "task.claimed"
+	| "task.held"
+	| "task.approved"
+	| "task.rejected"
+	| "task.completed"
+	| "task.failed"
+	| "task.released"
+	| "task.cancelled"
+	| "session.status_changed";
+
+export interface BusEventRow {
+	seq: number;
+	ts: string;
+	type: EventType;
+	entity_id: string;
+	channel: string | null;
+	actor_id: string | null;
+	actor_name: string | null;
+	vis_from_id?: string | null;
+	vis_to_id?: string | null;
+	payload: Record<string, unknown>;
+}
+
+export interface ListEventsOptions {
+	sinceSeq?: number;
+	types?: readonly string[] | null;
+	channel?: string | null;
+	visibleToId?: string | null;
+	limit?: number;
 }
 
 export interface MessageFilter {
@@ -151,6 +193,7 @@ export interface ScheduleMessageOptions {
 	replyTo?: number | null;
 	channel?: string | null;
 	labels?: Record<string, string> | null;
+	data?: Record<string, unknown> | null;
 	meta?: Record<string, unknown>;
 	nowMs?: number;
 }
@@ -274,6 +317,7 @@ export interface PruneReport {
 	scheduled: number;
 	reactions: number;
 	blobs: number;
+	events?: number;
 }
 
 export interface BusStats {
@@ -317,6 +361,13 @@ export interface BusStore {
 	recent(sessionId: string, limit?: number, filter?: MessageFilter): Promise<MessageRow[]>;
 	listMessages(limit?: number, filter?: MessageFilter): Promise<MessageRow[]>;
 	getMessage(id: number): Promise<MessageRow | null>;
+	updateMessageLabels(
+		messageId: number,
+		me: { id: string; name: string },
+		options: UpdateMessageLabelsOptions,
+	): Promise<MessageRow>;
+	listEvents(options?: ListEventsOptions): Promise<BusEventRow[]>;
+	latestEventSeq(): Promise<number>;
 	getAttachmentData(messageId: number, index: number): Promise<AttachmentData | null>;
 	getThread(messageId: number): Promise<MessageRow[]>;
 	listChannels(): Promise<ChannelSummary[]>;
@@ -504,6 +555,144 @@ export function normalizeLabels(raw?: Record<string, unknown> | null): Record<st
 		out[key] = val;
 	}
 	return out;
+}
+
+export const MAX_MESSAGE_DATA_BYTES = 16_384;
+
+export function validateMessageData(raw?: unknown): Record<string, unknown> | undefined {
+	if (raw === undefined || raw === null) return undefined;
+	if (typeof raw !== "object" || Array.isArray(raw)) {
+		throw new BusError("validation_error", "message data must be a plain JSON object");
+	}
+	let serialized: string;
+	try {
+		serialized = JSON.stringify(raw);
+	} catch {
+		throw new BusError("validation_error", "message data must be JSON-serializable");
+	}
+	if (!serialized || !serialized.startsWith("{")) {
+		throw new BusError("validation_error", "message data must be a plain JSON object");
+	}
+	const bytes = Buffer.byteLength(serialized, "utf8");
+	if (bytes > MAX_MESSAGE_DATA_BYTES) {
+		throw new BusError(
+			"validation_error",
+			`message data exceeds ${MAX_MESSAGE_DATA_BYTES} bytes (got ${bytes} bytes)`,
+		);
+	}
+	return JSON.parse(serialized) as Record<string, unknown>;
+}
+
+export function normalizeLabelConditions(
+	raw?: Record<string, string | null | undefined> | null,
+): Record<string, string | null> {
+	if (!raw) return {};
+	if (typeof raw !== "object" || Array.isArray(raw)) {
+		throw new BusError("validation_error", "ifMatch conditions must be a key-value object");
+	}
+	const out: Record<string, string | null> = {};
+	for (const [rawKey, rawVal] of Object.entries(raw)) {
+		const key = rawKey.trim().toLowerCase();
+		if (!LABEL_KEY_RE.test(key)) {
+			throw new BusError("validation_error", `invalid label key '${rawKey}' (must match ${LABEL_KEY_RE.source})`);
+		}
+		if (rawVal === null || rawVal === undefined || String(rawVal).trim() === "") {
+			out[key] = null;
+		} else {
+			const val = String(rawVal).trim();
+			if (val.length > MAX_LABEL_VALUE_CHARS) {
+				throw new BusError("validation_error", `label '${key}' value must be <= ${MAX_LABEL_VALUE_CHARS} chars`);
+			}
+			out[key] = val;
+		}
+	}
+	return out;
+}
+
+export function parseLabelConditions(pairs: readonly string[]): Record<string, string | null> {
+	const raw: Record<string, string | null> = {};
+	for (const pair of pairs) {
+		const eq = pair.indexOf("=");
+		if (eq <= 0) {
+			throw new BusError("validation_error", `invalid label condition '${pair}' (expected key=value or key=)`);
+		}
+		const key = pair.slice(0, eq);
+		const val = pair.slice(eq + 1);
+		raw[key] = val === "" ? null : val;
+	}
+	return normalizeLabelConditions(raw);
+}
+
+export function applyLabelMutation(
+	currentLabels: Record<string, string> | undefined,
+	options: UpdateMessageLabelsOptions,
+): Record<string, string> {
+	const setMap = options.set ? normalizeLabels(options.set) : {};
+	const unsetList = (options.unset ?? []).map((rawKey) => {
+		const key = rawKey.trim().toLowerCase();
+		if (!LABEL_KEY_RE.test(key)) {
+			throw new BusError("validation_error", `invalid label key '${rawKey}' (must match ${LABEL_KEY_RE.source})`);
+		}
+		return key;
+	});
+	for (const key of unsetList) {
+		if (Object.prototype.hasOwnProperty.call(setMap, key)) {
+			throw new BusError("validation_error", `label key '${key}' cannot appear in both set and unset`);
+		}
+	}
+	if (Object.keys(setMap).length === 0 && unsetList.length === 0) {
+		throw new BusError("validation_error", "label update requires at least one key in set or unset");
+	}
+	const current = { ...(currentLabels ?? {}) };
+	const conditions = normalizeLabelConditions(options.ifMatch);
+	for (const [k, expected] of Object.entries(conditions)) {
+		const actual = Object.prototype.hasOwnProperty.call(current, k) ? current[k]! : null;
+		if (actual !== expected) {
+			throw new BusError(
+				"conflict",
+				`label precondition failed for '${k}': expected ${expected === null ? "<absent>" : `'${expected}'`}, found ${actual === null ? "<absent>" : `'${actual}'`}`,
+			);
+		}
+	}
+	for (const key of unsetList) delete current[key];
+	for (const [k, v] of Object.entries(setMap)) current[k] = v;
+	if (Object.keys(current).length > MAX_LABELS) {
+		throw new BusError(
+			"validation_error",
+			`merged labels exceed max ${MAX_LABELS} keys (got ${Object.keys(current).length})`,
+		);
+	}
+	return current;
+}
+
+export function sanitizeMetaForEvent(meta: Record<string, unknown> | undefined): Record<string, unknown> {
+	if (!meta || typeof meta !== "object" || Array.isArray(meta)) return {};
+	const out: Record<string, unknown> = { ...meta };
+	if (Array.isArray(out.attachments)) {
+		out.attachments = out.attachments.map((att) => {
+			if (!att || typeof att !== "object" || Array.isArray(att)) return att;
+			const { data_base64: _strip, ...rest } = att as Record<string, unknown>;
+			return rest;
+		});
+	}
+	return out;
+}
+
+export function eventMatchesTypes(type: string, filters?: readonly string[] | null): boolean {
+	if (!filters || filters.length === 0) return true;
+	const norm = filters.map((f) => f.trim().toLowerCase()).filter(Boolean);
+	if (norm.length === 0) return true;
+	const lower = type.toLowerCase();
+	return norm.some((f) => lower === f || lower.startsWith(`${f}.`));
+}
+
+export function eventVisibleTo(
+	ev: Pick<BusEventRow, "vis_from_id" | "vis_to_id">,
+	visibleToId?: string | null,
+): boolean {
+	if (!ev.vis_to_id) return true;
+	if (!visibleToId) return false;
+	return ev.vis_from_id === visibleToId || ev.vis_to_id === visibleToId;
 }
 
 export function parseLabelPairs(pairs: readonly string[]): Record<string, string> {

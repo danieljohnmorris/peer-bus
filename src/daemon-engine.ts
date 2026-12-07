@@ -15,6 +15,7 @@ import {
 	type DaemonReply,
 	type FromDaemon,
 	type HelloMessage,
+	type LabelMsgRequest,
 	type PeerPush,
 	type ReactRequest,
 	type ScheduleRequest,
@@ -119,6 +120,11 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 	}
 
 	function wireMessage(row: MessageRow): WireMessage {
+		const rawData = row.meta?.data;
+		const data =
+			rawData && typeof rawData === "object" && !Array.isArray(rawData)
+				? (rawData as Record<string, unknown>)
+				: undefined;
 		return {
 			id: row.id,
 			ts: row.ts,
@@ -130,6 +136,7 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 			channel: row.channel ?? null,
 			thread_id: row.thread_id ?? null,
 			labels: row.labels ?? {},
+			...(data !== undefined ? { data } : {}),
 			text: row.text,
 		};
 	}
@@ -181,6 +188,7 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 				replyTo: message.replyTo,
 				channel: message.channel,
 				labels: message.labels,
+				data: message.data,
 				deliverInSeconds: message.deliverInSeconds,
 				deliverAt: message.deliverAt,
 				meta: message.attachments && message.attachments.length > 0 ? { attachments: message.attachments } : undefined,
@@ -197,6 +205,7 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 			replyTo: message.replyTo,
 			channel: message.channel,
 			labels: message.labels,
+			data: message.data,
 			attachments: message.attachments,
 		});
 		const row = await bus.getMessage(result.id);
@@ -228,6 +237,7 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 					replyTo: message.replyTo,
 					channel: message.channel,
 					labels: message.labels,
+					data: message.data,
 					deliverInSeconds: message.deliverInSeconds,
 					deliverAt: message.deliverAt,
 				});
@@ -349,6 +359,23 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 			ok: true,
 			reaction,
 			text: `reacted '${reaction.reaction}' on #${reaction.message_id} (non-waking)`,
+		};
+	}
+
+	async function handleLabelMsg(conn: AttachedSession, message: LabelMsgRequest): Promise<DaemonReply> {
+		const me = { id: conn.session.id, name: conn.session.name };
+		const updated = await bus.updateMessageLabels(message.messageId, me, {
+			set: message.set,
+			unset: message.unset,
+			ifMatch: message.ifMatch,
+		});
+		const entries = Object.entries(updated.labels ?? {}).map(([k, v]) => `${k}=${v}`);
+		return {
+			t: "reply",
+			n: message.n,
+			ok: true,
+			message: wireMessage(updated),
+			text: `updated labels on #${updated.id}: ${entries.length > 0 ? entries.join(", ") : "(none)"}`,
 		};
 	}
 
@@ -572,6 +599,8 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 			}
 			case "send":
 				return { conn, out: await handleSend(requireSession(conn), message) };
+			case "label_msg":
+				return { conn, out: await handleLabelMsg(requireSession(conn), message) };
 			case "inbox":
 				return { conn, out: await handleInbox(requireSession(conn), message) };
 			case "sessions":

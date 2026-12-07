@@ -71,6 +71,7 @@ declare module "@oh-my-pi/pi-coding-agent" {
 			boolean(): any;
 			array(item: unknown): any;
 			record(value: unknown): any;
+			unknown(): any;
 			enum(values: readonly [string, ...string[]]): any;
 		};
 		sendMessage(message: ExtensionCustomMessage, options?: ExtensionSendMessageOptions): void;

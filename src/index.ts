@@ -653,6 +653,10 @@ export default function peerBus(pi: ExtensionAPI, options: PeerBusExtensionOptio
 				.describe("set when answering a peer's message: links into its thread and preserves channel broadcast or DM routing"),
 			channel: pi.zod.string().optional().describe("optional channel slug (e.g. 'dev', 'auth/api')"),
 			labels: pi.zod.record(pi.zod.string()).optional().describe("optional key-value labels"),
+			data: pi.zod
+				.record(pi.zod.unknown())
+				.optional()
+				.describe("optional structured JSON object payload (serialized UTF-8 <= 16 KB)"),
 			deliver_in_seconds: pi.zod.number().optional().describe("optional delay in seconds (1..2592000) to schedule future delivery"),
 			deliver_at: pi.zod.string().optional().describe("optional ISO-8601 timestamp to schedule future delivery"),
 			attachments: pi.zod
@@ -677,6 +681,7 @@ export default function peerBus(pi: ExtensionAPI, options: PeerBusExtensionOptio
 				reply_to?: number;
 				channel?: string;
 				labels?: Record<string, string>;
+				data?: Record<string, unknown>;
 				deliver_in_seconds?: number;
 				deliver_at?: string;
 				attachments?: AttachmentInput[];
@@ -719,6 +724,7 @@ export default function peerBus(pi: ExtensionAPI, options: PeerBusExtensionOptio
 					replyTo: params.reply_to,
 					channel,
 					labels: params.labels,
+					data: params.data,
 					attachments: preparedAttachments,
 					deliverInSeconds: params.deliver_in_seconds,
 					deliverAt: params.deliver_at,
@@ -812,9 +818,9 @@ export default function peerBus(pi: ExtensionAPI, options: PeerBusExtensionOptio
 
 	pi.registerTool({
 		name: "peer_label",
-		label: "Set my bus label or channel subscriptions",
+		label: "Set my bus label, channel subscriptions, or message labels",
 		description:
-			"Set the one-line label other sessions see in the roster and/or subscribe this session to specific channels (pass channels: null to clear filter). Updating one preserves the other.",
+			"Set the one-line label other sessions see in the roster, subscribe this session to channels (channels: null clears filter), or atomically update labels on a message with compare-and-swap (pass message_id with set/unset/if_match).",
 		parameters: pi.zod.object({
 			label: pi.zod.string().optional().describe("what this session is working on, one line"),
 			channels: pi.zod
@@ -822,10 +828,46 @@ export default function peerBus(pi: ExtensionAPI, options: PeerBusExtensionOptio
 				.nullable()
 				.optional()
 				.describe("channel subscriptions (prefix-matched, e.g. ['auth']); null clears filter"),
+			message_id: pi.zod
+				.number()
+				.optional()
+				.describe("message id for atomic compare-and-swap label updates"),
+			set: pi.zod.record(pi.zod.string()).optional().describe("labels to set on message_id"),
+			unset: pi.zod.array(pi.zod.string()).optional().describe("label keys to remove from message_id"),
+			if_match: pi.zod
+				.record(pi.zod.string().nullable())
+				.optional()
+				.describe("compare-and-swap preconditions on message_id ('' or null asserts absence)"),
 		}),
-		async execute(_id, params: { label?: string; channels?: string[] | null }) {
-			if (params.label === undefined && params.channels === undefined) {
-				throw new Error("peer_label requires label and/or channels");
+		async execute(
+			_id,
+			params: {
+				label?: string;
+				channels?: string[] | null;
+				message_id?: number;
+				set?: Record<string, string>;
+				unset?: string[];
+				if_match?: Record<string, string | null>;
+			},
+		) {
+			if (params.label === undefined && params.channels === undefined && params.message_id === undefined) {
+				throw new Error("peer_label requires label, channels, or message_id");
+			}
+			const parts: string[] = [];
+			let updatedMessage: WireMessage | undefined;
+			if (params.message_id !== undefined) {
+				const reply = expect(
+					await request({
+						t: "label_msg",
+						n: 0,
+						messageId: params.message_id,
+						set: params.set,
+						unset: params.unset,
+						ifMatch: params.if_match,
+					}),
+				);
+				updatedMessage = reply.message;
+				parts.push(reply.text ?? `updated labels on #${params.message_id}`);
 			}
 			if (params.label !== undefined) {
 				label = params.label.trim() || null;
@@ -834,8 +876,9 @@ export default function peerBus(pi: ExtensionAPI, options: PeerBusExtensionOptio
 			if (channelsSet) {
 				subscribedChannels = params.channels && params.channels.length > 0 ? params.channels : null;
 			}
-			await beat(channelsSet);
-			const parts: string[] = [];
+			if (params.label !== undefined || channelsSet) {
+				await beat(channelsSet);
+			}
 			if (params.label !== undefined) parts.push(`label = ${label ?? "(cleared)"}`);
 			if (channelsSet) {
 				parts.push(
@@ -844,7 +887,7 @@ export default function peerBus(pi: ExtensionAPI, options: PeerBusExtensionOptio
 			}
 			return {
 				content: [{ type: "text" as const, text: parts.join("; ") }],
-				details: { label, channels: subscribedChannels },
+				details: { label, channels: subscribedChannels, message: updatedMessage },
 			};
 		},
 	});
@@ -971,6 +1014,10 @@ export default function peerBus(pi: ExtensionAPI, options: PeerBusExtensionOptio
 			reply_to: pi.zod.number().optional().describe("optional message id to reply to"),
 			channel: pi.zod.string().optional().describe("optional channel slug"),
 			labels: pi.zod.record(pi.zod.string()).optional().describe("optional labels"),
+			data: pi.zod
+				.record(pi.zod.unknown())
+				.optional()
+				.describe("optional structured JSON object payload (serialized UTF-8 <= 16 KB)"),
 			deliver_in_seconds: pi.zod.number().optional().describe("delay in seconds (1..2592000)"),
 			deliver_at: pi.zod.string().optional().describe("ISO-8601 future timestamp"),
 			status: pi.zod.enum(["pending", "delivered", "cancelled", "failed", "all"]).optional().describe("filter for list"),
@@ -987,6 +1034,7 @@ export default function peerBus(pi: ExtensionAPI, options: PeerBusExtensionOptio
 				reply_to?: number;
 				channel?: string;
 				labels?: Record<string, string>;
+				data?: Record<string, unknown>;
 				deliver_in_seconds?: number;
 				deliver_at?: string;
 				status?: ScheduleRequest["status"];
@@ -1005,6 +1053,7 @@ export default function peerBus(pi: ExtensionAPI, options: PeerBusExtensionOptio
 					replyTo: params.reply_to,
 					channel: params.channel,
 					labels: params.labels,
+					data: params.data,
 					deliverInSeconds: params.deliver_in_seconds,
 					deliverAt: params.deliver_at,
 					status: params.status,

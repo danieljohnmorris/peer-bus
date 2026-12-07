@@ -51,8 +51,10 @@ import {
 	normalizeChannelList,
 	notifyTaskApprovalDecision,
 	parseDurationSeconds,
+	parseLabelConditions,
 	parseLabelPairs,
 	sleep,
+	validateMessageData,
 	type BusStore,
 	type Identity,
 	type Kind,
@@ -103,6 +105,17 @@ function parseNeedsFlag(raw?: string): number[] | undefined {
 		.map((s) => s.trim())
 		.filter(Boolean)
 		.map((s) => Number(s));
+}
+
+function parseJsonDataFlag(raw?: string): Record<string, unknown> | undefined {
+	if (raw === undefined) return undefined;
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(raw);
+	} catch {
+		throw new BusError("validation_error", "--data must be valid JSON");
+	}
+	return validateMessageData(parsed);
 }
 
 async function runTasksCommand(bus: BusStore, args: ParsedCliArgs): Promise<number> {
@@ -427,16 +440,17 @@ const USAGE = [
 	"  agy-watch | agy-sidecar  push incoming peer messages into Antigravity via agentapi",
 	"",
 	"  roster [--limit n] [--json]",
-	"  send <to|#ch|all|last> <text|-> [--kind note|ask|steer] [--channel <ch>] [--label k=v] [--attach <file>] [--allow-sensitive] [--in <dur>|--at <iso>] [--reply-to n] [--as <session>]",
+	"  send <to|#ch|all|last> <text|-> [--kind note|ask|steer] [--channel <ch>] [--label k=v] [--data '{...}'] [--attach <file>] [--allow-sensitive] [--in <dur>|--at <iso>] [--reply-to n] [--as <session>]",
 	"  attach <message-id> <index> --out <dest>",
-	"  schedule <to|#ch|all|last> <text|-> (--in <dur>|--at <iso>) [--kind note|ask|steer] [--channel <ch>] [--label k=v]",
+	"  schedule <to|#ch|all|last> <text|-> (--in <dur>|--at <iso>) [--kind note|ask|steer] [--channel <ch>] [--label k=v] [--data '{...}']",
 	"  scheduled [list [--status pending|all]] | scheduled cancel <id>",
-	"  ask  <to> <text|-> [--wait seconds]",
-	"  steer <to|#ch|all|last> <text|-> [--channel <ch>] [--label k=v] [--attach <file>] [--in <dur>|--at <iso>] [--as <session>]",
+	"  ask  <to> <text|-> [--wait seconds] [--data '{...}']",
+	"  steer <to|#ch|all|last> <text|-> [--channel <ch>] [--label k=v] [--data '{...}'] [--attach <file>] [--in <dur>|--at <iso>] [--as <session>]",
 	"  reply <id> <text|->",
 	"  react <message-id> <reaction> [--remove] [--as <session>] [--json]",
+	"  label-msg <id> [k=v ...] [--unset k ...] [--if-label k=v ...] [--as <session>] [--json]",
 	"  inbox [--limit n] [--channel <ch>] [--thread <id>] [--label k=v] [--search <q>] [--as <session>]",
-	"  tail [--channel <ch>] [--label k=v] [--search <q>] [--as <session>] [--interval seconds]",
+	"  tail [--json [--since <seq>] [--types <csv>] [--once]] [--channel <ch>] [--label k=v] [--search <q>] [--as <session>] [--interval seconds]",
 	"  channels [--json]",
 	"  thread <id> [--json]",
 	"  subscribe <ch1,ch2|all> --as <session>",
@@ -574,6 +588,7 @@ async function main(argv: string[]): Promise<number> {
 			const channel = flagString(args, "channel");
 			const rawLabels = flagList(args, "label");
 			const labels = rawLabels.length > 0 ? parseLabelPairs(rawLabels) : undefined;
+			const data = parseJsonDataFlag(flagString(args, "data"));
 			const rawAttaches = flagList(args, "attach");
 			const attachments =
 				rawAttaches.length > 0
@@ -592,6 +607,7 @@ async function main(argv: string[]): Promise<number> {
 					replyTo: replyTo ? Number(replyTo) : null,
 					channel,
 					labels,
+					data,
 					deliverInSeconds: inFlag ? parseDurationSeconds(inFlag) : undefined,
 					deliverAt: atFlag,
 					meta: attachments && attachments.length > 0 ? { attachments } : undefined,
@@ -604,6 +620,7 @@ async function main(argv: string[]): Promise<number> {
 				replyTo: replyTo ? Number(replyTo) : null,
 				channel,
 				labels,
+				data,
 				attachments,
 			});
 			const who = result.broadcast
@@ -774,6 +791,49 @@ async function main(argv: string[]): Promise<number> {
 		case "tail": {
 			const as = flagString(args, "as");
 			const me = as ? await resolveIdentity(bus, args) : null;
+			if (args.flags.json) {
+				const sinceRaw = flagString(args, "since");
+				let cursor: number;
+				if (sinceRaw !== undefined) {
+					const parsed = Number(sinceRaw);
+					if (!Number.isFinite(parsed) || parsed < 0 || !Number.isInteger(parsed)) {
+						throw new BusError("validation_error", `invalid --since '${sinceRaw}' (must be a non-negative integer)`);
+					}
+					cursor = parsed;
+				} else {
+					cursor = await bus.latestEventSeq();
+				}
+				const typesRaw = flagString(args, "types");
+				const types = typesRaw
+					? typesRaw
+							.split(",")
+							.map((s) => s.trim())
+							.filter(Boolean)
+					: undefined;
+				const channel = flagString(args, "channel");
+				const intervalRaw = Number(flagString(args, "interval") ?? 1);
+				const intervalMs = Math.max(100, Math.round((Number.isFinite(intervalRaw) ? intervalRaw : 1) * 1000));
+				const once = Boolean(args.flags.once);
+				for (;;) {
+					await bus.materializeDue();
+					for (;;) {
+						const batch = await bus.listEvents({
+							sinceSeq: cursor,
+							types,
+							channel,
+							visibleToId: me?.id ?? null,
+							limit: 200,
+						});
+						for (const ev of batch) {
+							cursor = Math.max(cursor, ev.seq);
+							process.stdout.write(`${JSON.stringify(ev)}\n`);
+						}
+						if (batch.length < 200) break;
+					}
+					if (once) return 0;
+					await sleep(intervalMs);
+				}
+			}
 			const reader = flagString(args, "reader") ?? (me ? "cli-tail" : "tail-all");
 			const interval = Math.max(1, Number(flagString(args, "interval") ?? 5)) * 1000;
 			const rawLabels = flagList(args, "label");
@@ -789,8 +849,35 @@ async function main(argv: string[]): Promise<number> {
 				for (const row of rows) {
 					if (messageMatchesFilter(row, filter)) console.log(formatMessage(row, me?.id));
 				}
+				if (args.flags.once) return 0;
 				await sleep(interval);
 			}
+		}
+		case "label-msg": {
+			const msgId = Number(args.positional.shift() ?? 0);
+			if (!Number.isInteger(msgId) || msgId <= 0) {
+				throw new Error(
+					"label-msg needs a message id: `peer-bus label-msg <id> [k=v ...] [--unset k ...] [--if-label k=v ...]`",
+				);
+			}
+			const rawSet = [...flagList(args, "label"), ...args.positional];
+			const set = rawSet.length > 0 ? parseLabelPairs(rawSet) : undefined;
+			const unset = flagList(args, "unset");
+			const rawIf = flagList(args, "if-label");
+			const ifMatch = rawIf.length > 0 ? parseLabelConditions(rawIf) : undefined;
+			const me = await resolveIdentity(bus, args);
+			const updated = await bus.updateMessageLabels(msgId, me, {
+				set,
+				unset: unset.length > 0 ? unset : undefined,
+				ifMatch,
+			});
+			if (args.flags.json) {
+				console.log(JSON.stringify(updated, null, 2));
+			} else {
+				const entries = Object.entries(updated.labels ?? {}).map(([k, v]) => `${k}=${v}`);
+				console.log(`updated labels on #${updated.id}: ${entries.length > 0 ? entries.join(", ") : "(none)"}`);
+			}
+			return 0;
 		}
 		case "label": {
 			const me = await resolveIdentity(bus, args);
@@ -815,6 +902,7 @@ async function main(argv: string[]): Promise<number> {
 			const channel = flagString(args, "channel");
 			const rawLabels = flagList(args, "label");
 			const labels = rawLabels.length > 0 ? parseLabelPairs(rawLabels) : undefined;
+			const data = parseJsonDataFlag(flagString(args, "data"));
 			const inFlag = flagString(args, "in");
 			const atFlag = flagString(args, "at");
 			const sched = await bus.scheduleMessage(me, {
@@ -824,6 +912,7 @@ async function main(argv: string[]): Promise<number> {
 				replyTo: replyTo ? Number(replyTo) : null,
 				channel,
 				labels,
+				data,
 				deliverInSeconds: inFlag ? parseDurationSeconds(inFlag) : undefined,
 				deliverAt: atFlag,
 			});
@@ -901,6 +990,7 @@ async function main(argv: string[]): Promise<number> {
 			if (report.scheduled > 0) extras.push(`${report.scheduled} scheduled item(s)`);
 			if (report.reactions > 0) extras.push(`${report.reactions} reaction(s)`);
 			if (report.blobs > 0) extras.push(`${report.blobs} attachment blob(s)`);
+			if (report.events && report.events > 0) extras.push(`${report.events} event(s)`);
 			const extraStr = extras.length > 0 ? `, ${extras.join(", ")}` : "";
 			console.log(
 				`deleted ${report.messages} message(s)${extraStr} older than ${days} days, ${sessions} registry row(s) for sessions that are gone`,

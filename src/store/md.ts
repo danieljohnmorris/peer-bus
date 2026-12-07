@@ -11,6 +11,7 @@
  */
 import { createHash, randomBytes } from "node:crypto";
 import {
+	appendFileSync,
 	chmodSync,
 	existsSync,
 	mkdirSync,
@@ -31,10 +32,13 @@ import {
 	BusError,
 	KINDS,
 	alive,
+	applyLabelMutation,
 	canonicalIso,
 	channelMatchesPrefix,
 	channelMatchesSubscription,
 	clampLeaseSeconds,
+	eventMatchesTypes,
+	eventVisibleTo,
 	extractTaskApproval,
 	isLeaseActive,
 	labelsMatch,
@@ -46,24 +50,29 @@ import {
 	parseChannelRef,
 	pidAlive,
 	resolveDeliverAtIso,
+	sanitizeMetaForEvent,
 	sleep,
 	taskEffectiveState,
 	taskMatchesFilter,
 	validateApprovalReason,
+	validateMessageData,
 	validateNeedsInput,
 	validateTaskResult,
 	validateTaskTitle,
 	type ApproveTaskOptions,
 	type AttachmentData,
 	type AttachmentMeta,
+	type BusEventRow,
 	type BusStats,
 	type BusStore,
 	type ChannelSummary,
 	type ClaimTaskOptions,
 	type CreateTaskOptions,
+	type EventType,
 	type HeartbeatOptions,
 	type Identity,
 	type Kind,
+	type ListEventsOptions,
 	type ListScheduledOptions,
 	type ListTasksOptions,
 	type MessageFilter,
@@ -81,6 +90,7 @@ import {
 	type TaskApprovalMeta,
 	type TaskRow,
 	type TaskStatus,
+	type UpdateMessageLabelsOptions,
 } from "./types.ts";
 
 interface StoredSession {
@@ -133,7 +143,7 @@ function atomicWrite(filePath: string, content: string): void {
 async function withFileLock<T>(filePath: string, fn: () => Promise<T> | T): Promise<T> {
 	mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
 	const lockPath = `${filePath}.lock`;
-	const deadline = Date.now() + 5000;
+	const deadline = Date.now() + 10_000;
 	for (;;) {
 		try {
 			writeFileSync(lockPath, String(process.pid), { flag: "wx", mode: 0o600 });
@@ -154,7 +164,7 @@ async function withFileLock<T>(filePath: string, fn: () => Promise<T> | T): Prom
 				continue;
 			}
 			if (Date.now() >= deadline) throw new Error(`peer-bus: timed out waiting for lock ${lockPath}`);
-			await sleep(15);
+			await sleep(5 + Math.floor(Math.random() * 11));
 		}
 	}
 	try {
@@ -548,6 +558,8 @@ export class MarkdownBusStore implements BusStore {
 	readonly scheduledFile: string;
 	readonly reactionsFile: string;
 	readonly attachmentsDir: string;
+	readonly eventsFile: string;
+	readonly eventsSeqFile: string;
 
 	constructor(targetPath: string) {
 		if (targetPath.toLowerCase().endsWith(".md")) {
@@ -560,6 +572,8 @@ export class MarkdownBusStore implements BusStore {
 			this.scheduledFile = join(dir, `${stem}.scheduled.md`);
 			this.reactionsFile = join(dir, `${stem}.reactions.md`);
 			this.attachmentsDir = join(dir, `${stem}.attachments`);
+			this.eventsFile = join(dir, `${stem}.events.jsonl`);
+			this.eventsSeqFile = join(dir, `${stem}.events.seq`);
 		} else {
 			this.messagesFile = join(targetPath, "messages.md");
 			this.sessionsFile = join(targetPath, "sessions.md");
@@ -568,6 +582,8 @@ export class MarkdownBusStore implements BusStore {
 			this.scheduledFile = join(targetPath, "scheduled.md");
 			this.reactionsFile = join(targetPath, "reactions.md");
 			this.attachmentsDir = join(targetPath, "attachments");
+			this.eventsFile = join(targetPath, "events.jsonl");
+			this.eventsSeqFile = join(targetPath, "events.seq");
 		}
 	}
 
@@ -600,6 +616,11 @@ export class MarkdownBusStore implements BusStore {
 		if (!existsSync(this.reactionsFile)) {
 			await withFileLock(this.reactionsFile, () => {
 				if (!existsSync(this.reactionsFile)) atomicWrite(this.reactionsFile, serializeReactions([]));
+			});
+		}
+		if (!existsSync(this.eventsFile)) {
+			await withFileLock(this.eventsFile, () => {
+				if (!existsSync(this.eventsFile)) atomicWrite(this.eventsFile, "");
 			});
 		}
 	}
@@ -662,6 +683,64 @@ export class MarkdownBusStore implements BusStore {
 		atomicWrite(this.reactionsFile, serializeReactions(reactions));
 	}
 
+	private readLastEventSeqFromLog(): number {
+		if (!existsSync(this.eventsFile)) return 0;
+		const content = readFileSync(this.eventsFile, "utf8").trimEnd();
+		if (!content) return 0;
+		const lastNl = content.lastIndexOf("\n");
+		const lastLine = lastNl >= 0 ? content.slice(lastNl + 1) : content;
+		try {
+			const parsed = JSON.parse(lastLine) as { seq?: unknown };
+			const n = Number(parsed?.seq);
+			return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+		} catch {
+			return 0;
+		}
+	}
+
+	private readCurrentEventSeq(): number {
+		if (existsSync(this.eventsSeqFile)) {
+			const n = Number(readFileSync(this.eventsSeqFile, "utf8").trim());
+			if (Number.isFinite(n) && n >= 0) return Math.floor(n);
+		}
+		return this.readLastEventSeqFromLog();
+	}
+
+	/**
+	 * Leaf-locked append to `events.jsonl` with O(1) sequence counter in `events.seq`.
+	 * MUST only be called after releasing entity file locks (messages/tasks/sessions/scheduled).
+	 */
+	private async appendEvent(ev: {
+		ts?: string;
+		type: EventType;
+		entityId: string | number;
+		channel?: string | null;
+		actor?: { id: string; name: string } | null;
+		visFromId?: string | null;
+		visToId?: string | null;
+		payload: Record<string, unknown>;
+	}): Promise<BusEventRow> {
+		return await withFileLock(this.eventsFile, () => {
+			const seq = this.readCurrentEventSeq() + 1;
+			const row: BusEventRow = {
+				seq,
+				ts: ev.ts ?? canonicalIso(),
+				type: ev.type,
+				entity_id: String(ev.entityId),
+				channel: ev.channel ?? null,
+				actor_id: ev.actor?.id ?? null,
+				actor_name: ev.actor?.name ?? null,
+				vis_from_id: ev.visFromId ?? null,
+				vis_to_id: ev.visToId ?? null,
+				payload: ev.payload,
+			};
+			mkdirSync(dirname(this.eventsFile), { recursive: true, mode: 0o700 });
+			appendFileSync(this.eventsFile, `${JSON.stringify(row)}\n`, { encoding: "utf8", mode: 0o600 });
+			atomicWrite(this.eventsSeqFile, `${seq}\n`);
+			return row;
+		});
+	}
+
 	private persistAttachmentBlobs(attachments: AttachmentMeta[]): AttachmentMeta[] {
 		if (attachments.length === 0) return [];
 		mkdirSync(this.attachmentsDir, { recursive: true, mode: 0o700 });
@@ -711,12 +790,17 @@ export class MarkdownBusStore implements BusStore {
 	}
 
 	async heartbeat(me: Identity, options: HeartbeatOptions = {}): Promise<void> {
+		let transition: { prev: string | null; next: string; now: string } | null = null;
 		await withFileLock(this.sessionsFile, () => {
 			const now = new Date().toISOString();
 			const sessions = this.readSessions();
 			const idx = sessions.findIndex((s) => s.id === me.id);
 			if (idx >= 0) {
 				const prev = sessions[idx]!;
+				const nextStatus = options.status ?? prev.status;
+				if (prev.status !== nextStatus) {
+					transition = { prev: prev.status, next: nextStatus, now };
+				}
 				sessions[idx] = {
 					id: me.id,
 					name: me.name,
@@ -727,13 +811,15 @@ export class MarkdownBusStore implements BusStore {
 					pid: me.pid ?? null,
 					label: options.label ?? prev.label,
 					activity: options.activity ?? prev.activity,
-					status: options.status ?? prev.status,
+					status: nextStatus,
 					version: options.version ?? prev.version,
 					started_at: prev.started_at,
 					last_seen: now,
 					channels: prev.channels ?? null,
 				};
 			} else {
+				const nextStatus = options.status ?? "idle";
+				transition = { prev: null, next: nextStatus, now };
 				sessions.push({
 					id: me.id,
 					name: me.name,
@@ -744,7 +830,7 @@ export class MarkdownBusStore implements BusStore {
 					pid: me.pid ?? null,
 					label: options.label ?? null,
 					activity: options.activity ?? null,
-					status: options.status ?? "idle",
+					status: nextStatus,
 					version: options.version ?? null,
 					started_at: now,
 					last_seen: now,
@@ -753,17 +839,42 @@ export class MarkdownBusStore implements BusStore {
 			}
 			this.writeSessions(sessions);
 		});
+		if (transition) {
+			const t = transition as { prev: string | null; next: string; now: string };
+			await this.appendEvent({
+				ts: t.now,
+				type: "session.status_changed",
+				entityId: me.id,
+				actor: { id: me.id, name: me.name },
+				payload: { previous_status: t.prev, status: t.next, agent: me.agent ?? null },
+			});
+		}
 	}
 
 	async setStatus(id: string, status: string): Promise<void> {
+		let transition: { prev: string; now: string; name: string } | null = null;
 		await withFileLock(this.sessionsFile, () => {
 			const sessions = this.readSessions();
 			const target = sessions.find((s) => s.id === id);
 			if (!target) return;
+			const now = canonicalIso();
+			if (target.status !== status) {
+				transition = { prev: target.status, now, name: target.name };
+			}
 			target.status = status;
-			target.last_seen = canonicalIso();
+			target.last_seen = now;
 			this.writeSessions(sessions);
 		});
+		if (transition) {
+			const t = transition as { prev: string; now: string; name: string };
+			await this.appendEvent({
+				ts: t.now,
+				type: "session.status_changed",
+				entityId: id,
+				actor: { id, name: t.name },
+				payload: { previous_status: t.prev, status },
+			});
+		}
 	}
 
 	async setSessionChannels(sessionId: string, channels: string[] | null): Promise<void> {
@@ -921,6 +1032,9 @@ export class MarkdownBusStore implements BusStore {
 		}
 
 		const meta: Record<string, unknown> = { ...(options.meta ?? {}) };
+		const cleanData = validateMessageData(options.data !== undefined ? options.data : meta.data);
+		if (cleanData !== undefined) meta.data = cleanData;
+		else delete meta.data;
 		const rawAtts = options.attachments && options.attachments.length > 0 ? options.attachments : meta.attachments;
 		if (rawAtts !== undefined) {
 			const validated = validateAttachmentMetaList(rawAtts);
@@ -931,7 +1045,7 @@ export class MarkdownBusStore implements BusStore {
 			}
 		}
 
-		return await withFileLock(this.messagesFile, () => {
+		const created = await withFileLock(this.messagesFile, () => {
 			const messages = this.readMessages();
 			const nextId = messages.reduce((max, m) => Math.max(max, m.id), 0) + 1;
 			const row: MessageRow = {
@@ -950,8 +1064,104 @@ export class MarkdownBusStore implements BusStore {
 			};
 			messages.push(row);
 			this.writeMessages(messages);
-			return { id: nextId, broadcast: target === null, recipients };
+			return row;
 		});
+
+		await this.appendEvent({
+			ts: created.ts,
+			type: "message.created",
+			entityId: created.id,
+			channel: created.channel ?? null,
+			actor: me,
+			visFromId: created.from_id,
+			visToId: created.to_id,
+			payload: {
+				id: created.id,
+				kind: created.kind,
+				to_id: created.to_id,
+				reply_to: created.reply_to,
+				thread_id: created.thread_id ?? created.id,
+				labels: created.labels ?? {},
+				text: created.text,
+				meta: sanitizeMetaForEvent(created.meta),
+			},
+		});
+
+		return { id: created.id, broadcast: target === null, recipients };
+	}
+
+	async updateMessageLabels(
+		messageId: number,
+		me: { id: string; name: string },
+		options: UpdateMessageLabelsOptions,
+	): Promise<MessageRow> {
+		if (!Number.isInteger(messageId) || messageId <= 0) {
+			throw new BusError("not_found", `message #${messageId} not found`);
+		}
+		const { updated, prevLabels } = await withFileLock(this.messagesFile, () => {
+			const messages = this.readMessages();
+			const row = messages.find((m) => m.id === messageId);
+			if (!row) throw new BusError("not_found", `message #${messageId} not found`);
+			if (row.to_id !== null && row.from_id !== me.id && row.to_id !== me.id) {
+				throw new BusError("not_found", `message #${messageId} not found`);
+			}
+			const previous = { ...(row.labels ?? {}) };
+			const nextLabels = applyLabelMutation(previous, options);
+			row.labels = nextLabels;
+			this.writeMessages(messages);
+			return { updated: { ...row, labels: nextLabels }, prevLabels: previous };
+		});
+		await this.appendEvent({
+			type: "message.labels_updated",
+			entityId: updated.id,
+			channel: updated.channel ?? null,
+			actor: me,
+			visFromId: updated.from_id,
+			visToId: updated.to_id,
+			payload: { id: updated.id, labels: updated.labels ?? {}, previous_labels: prevLabels },
+		});
+		return updated;
+	}
+
+	async listEvents(options: ListEventsOptions = {}): Promise<BusEventRow[]> {
+		if (!existsSync(this.eventsFile)) return [];
+		const sinceSeq = Math.max(0, Math.floor(options.sinceSeq ?? 0));
+		const limit = Math.max(1, Math.min(500, Math.floor(options.limit ?? 100)));
+		const normChannel = normalizeChannel(options.channel);
+		const content = readFileSync(this.eventsFile, "utf8");
+		const out: BusEventRow[] = [];
+		for (const line of content.split("\n")) {
+			const trimmed = line.trim();
+			if (!trimmed) continue;
+			let parsed: BusEventRow;
+			try {
+				parsed = JSON.parse(trimmed) as BusEventRow;
+			} catch {
+				continue;
+			}
+			if (!parsed || typeof parsed.seq !== "number" || parsed.seq <= sinceSeq) continue;
+			if (!eventVisibleTo(parsed, options.visibleToId)) continue;
+			if (!eventMatchesTypes(parsed.type, options.types)) continue;
+			if (normChannel && !channelMatchesPrefix(parsed.channel ?? null, normChannel)) continue;
+			out.push({
+				seq: Number(parsed.seq),
+				ts: parsed.ts,
+				type: parsed.type,
+				entity_id: String(parsed.entity_id),
+				channel: parsed.channel ?? null,
+				actor_id: parsed.actor_id ?? null,
+				actor_name: parsed.actor_name ?? null,
+				vis_from_id: parsed.vis_from_id ?? null,
+				vis_to_id: parsed.vis_to_id ?? null,
+				payload: parsed.payload && typeof parsed.payload === "object" ? parsed.payload : {},
+			});
+			if (out.length >= limit) break;
+		}
+		return out;
+	}
+
+	async latestEventSeq(): Promise<number> {
+		return this.readCurrentEventSeq();
 	}
 
 	async poll(
@@ -1173,7 +1383,7 @@ export class MarkdownBusStore implements BusStore {
 		const meta = options.meta && typeof options.meta === "object" && !Array.isArray(options.meta) ? options.meta : {};
 		const now = canonicalIso();
 
-		return await withFileLock(this.tasksFile, () => {
+		const created = await withFileLock(this.tasksFile, () => {
 			const tasks = this.readTasks();
 			const existingIds = new Set(tasks.map((t) => t.id));
 			for (const depId of needs) {
@@ -1205,6 +1415,15 @@ export class MarkdownBusStore implements BusStore {
 			this.writeTasks(tasks);
 			return row;
 		});
+		await this.appendEvent({
+			ts: now,
+			type: "task.created",
+			entityId: created.id,
+			channel: created.channel,
+			actor: me,
+			payload: { id: created.id, title: created.title, status: created.status, epoch: created.epoch, needs: created.needs },
+		});
+		return created;
 	}
 
 	async getTask(id: number): Promise<TaskRow | null> {
@@ -1228,7 +1447,7 @@ export class MarkdownBusStore implements BusStore {
 		const channelFilter = normalizeChannel(options.channel);
 		const labelsFilter = options.labels ? normalizeLabels(options.labels) : null;
 
-		return await withFileLock(this.tasksFile, () => {
+		const claimed = await withFileLock(this.tasksFile, () => {
 			const tasks = this.readTasks().sort((a, b) => a.id - b.id);
 			const byId = new Map(tasks.map((t) => [t.id, t]));
 
@@ -1276,6 +1495,17 @@ export class MarkdownBusStore implements BusStore {
 			this.writeTasks(tasks);
 			return { ...candidate };
 		});
+		if (claimed) {
+			await this.appendEvent({
+				ts: nowIso,
+				type: "task.claimed",
+				entityId: claimed.id,
+				channel: claimed.channel,
+				actor: me,
+				payload: { id: claimed.id, title: claimed.title, status: claimed.status, epoch: claimed.epoch },
+			});
+		}
+		return claimed;
 	}
 
 	private async updateClaimedTask(
@@ -1333,12 +1563,21 @@ export class MarkdownBusStore implements BusStore {
 		nowMs = Date.now(),
 	): Promise<TaskRow> {
 		const cleanResult = validateTaskResult(result);
-		return await this.updateClaimedTask(id, epoch, me, nowMs, (task, nowIso) => {
+		const updated = await this.updateClaimedTask(id, epoch, me, nowMs, (task, nowIso) => {
 			task.status = "completed";
 			task.lease_expires_at = null;
 			task.result = cleanResult;
 			task.updated_at = nowIso;
 		});
+		await this.appendEvent({
+			ts: updated.updated_at,
+			type: "task.completed",
+			entityId: updated.id,
+			channel: updated.channel,
+			actor: me,
+			payload: { id: updated.id, title: updated.title, status: "completed", epoch: updated.epoch, result: cleanResult },
+		});
+		return updated;
 	}
 
 	async failTask(
@@ -1349,12 +1588,21 @@ export class MarkdownBusStore implements BusStore {
 		nowMs = Date.now(),
 	): Promise<TaskRow> {
 		const cleanResult = validateTaskResult(result);
-		return await this.updateClaimedTask(id, epoch, me, nowMs, (task, nowIso) => {
+		const updated = await this.updateClaimedTask(id, epoch, me, nowMs, (task, nowIso) => {
 			task.status = "failed";
 			task.lease_expires_at = null;
 			task.result = cleanResult;
 			task.updated_at = nowIso;
 		});
+		await this.appendEvent({
+			ts: updated.updated_at,
+			type: "task.failed",
+			entityId: updated.id,
+			channel: updated.channel,
+			actor: me,
+			payload: { id: updated.id, title: updated.title, status: "failed", epoch: updated.epoch, result: cleanResult },
+		});
+		return updated;
 	}
 
 	async releaseTask(
@@ -1363,13 +1611,22 @@ export class MarkdownBusStore implements BusStore {
 		me: { id: string; name: string },
 		nowMs = Date.now(),
 	): Promise<TaskRow> {
-		return await this.updateClaimedTask(id, epoch, me, nowMs, (task, nowIso) => {
+		const updated = await this.updateClaimedTask(id, epoch, me, nowMs, (task, nowIso) => {
 			task.status = "open";
 			task.claimed_by_id = null;
 			task.claimed_by_name = null;
 			task.lease_expires_at = null;
 			task.updated_at = nowIso;
 		});
+		await this.appendEvent({
+			ts: updated.updated_at,
+			type: "task.released",
+			entityId: updated.id,
+			channel: updated.channel,
+			actor: me,
+			payload: { id: updated.id, title: updated.title, status: "open", epoch: updated.epoch },
+		});
+		return updated;
 	}
 
 	async holdTask(
@@ -1380,7 +1637,7 @@ export class MarkdownBusStore implements BusStore {
 		nowMs = Date.now(),
 	): Promise<TaskRow> {
 		const prompt = validateApprovalReason(reason);
-		return await this.updateClaimedTask(id, epoch, me, nowMs, (task, nowIso) => {
+		const updated = await this.updateClaimedTask(id, epoch, me, nowMs, (task, nowIso) => {
 			const approval: TaskApprovalMeta = {
 				prompt,
 				requested_at: nowIso,
@@ -1393,6 +1650,15 @@ export class MarkdownBusStore implements BusStore {
 			task.meta = { ...task.meta, approval };
 			task.updated_at = nowIso;
 		});
+		await this.appendEvent({
+			ts: updated.updated_at,
+			type: "task.held",
+			entityId: updated.id,
+			channel: updated.channel,
+			actor: me,
+			payload: { id: updated.id, title: updated.title, status: "waiting_human", epoch: updated.epoch, prompt },
+		});
+		return updated;
 	}
 
 	async approveTask(
@@ -1405,7 +1671,7 @@ export class MarkdownBusStore implements BusStore {
 		const leaseSec = clampLeaseSeconds(options.leaseSeconds);
 		const expiresIso = canonicalIso(nowMs + leaseSec * 1000);
 		const note = options.note?.trim() || null;
-		return await withFileLock(this.tasksFile, () => {
+		const updated = await withFileLock(this.tasksFile, () => {
 			const tasks = this.readTasks();
 			const task = tasks.find((t) => t.id === id);
 			if (!task) throw new BusError("task_not_found", `task #${id} not found`);
@@ -1440,6 +1706,15 @@ export class MarkdownBusStore implements BusStore {
 			this.writeTasks(tasks);
 			return { ...task };
 		});
+		await this.appendEvent({
+			ts: nowIso,
+			type: "task.approved",
+			entityId: updated.id,
+			channel: updated.channel,
+			actor: me,
+			payload: { id: updated.id, title: updated.title, status: updated.status, epoch: updated.epoch, note },
+		});
+		return updated;
 	}
 
 	async rejectTask(
@@ -1451,7 +1726,7 @@ export class MarkdownBusStore implements BusStore {
 		const nowIso = canonicalIso(nowMs);
 		const note = options.note?.trim() || null;
 		const reopen = Boolean(options.reopen);
-		return await withFileLock(this.tasksFile, () => {
+		const updated = await withFileLock(this.tasksFile, () => {
 			const tasks = this.readTasks();
 			const task = tasks.find((t) => t.id === id);
 			if (!task) throw new BusError("task_not_found", `task #${id} not found`);
@@ -1492,26 +1767,46 @@ export class MarkdownBusStore implements BusStore {
 			this.writeTasks(tasks);
 			return { ...task };
 		});
+		await this.appendEvent({
+			ts: nowIso,
+			type: "task.rejected",
+			entityId: updated.id,
+			channel: updated.channel,
+			actor: me,
+			payload: { id: updated.id, title: updated.title, status: updated.status, epoch: updated.epoch, note, reopen },
+		});
+		return updated;
 	}
 
-	async cancelTask(id: number, _me: { id: string; name: string }): Promise<TaskRow> {
+	async cancelTask(id: number, me: { id: string; name: string }): Promise<TaskRow> {
 		const nowIso = canonicalIso();
-		return await withFileLock(this.tasksFile, () => {
+		const { updated, changed } = await withFileLock(this.tasksFile, () => {
 			const tasks = this.readTasks();
 			const task = tasks.find((t) => t.id === id);
 			if (!task) throw new BusError("task_not_found", `task #${id} not found`);
 			if (task.status === "completed" || task.status === "failed") {
 				throw new BusError("validation_error", `cannot cancel task #${id}: already ${task.status}`);
 			}
-			if (task.status === "cancelled") return { ...task };
+			if (task.status === "cancelled") return { updated: { ...task }, changed: false };
 			task.status = "cancelled";
 			task.claimed_by_id = null;
 			task.claimed_by_name = null;
 			task.lease_expires_at = null;
 			task.updated_at = nowIso;
 			this.writeTasks(tasks);
-			return { ...task };
+			return { updated: { ...task }, changed: true };
 		});
+		if (changed) {
+			await this.appendEvent({
+				ts: nowIso,
+				type: "task.cancelled",
+				entityId: updated.id,
+				channel: updated.channel,
+				actor: me,
+				payload: { id: updated.id, title: updated.title, status: "cancelled", epoch: updated.epoch },
+			});
+		}
+		return updated;
 	}
 
 	async scheduleMessage(
@@ -1588,6 +1883,9 @@ export class MarkdownBusStore implements BusStore {
 		}
 
 		const schedMeta: Record<string, unknown> = { ...(options.meta ?? {}) };
+		const cleanData = validateMessageData(options.data !== undefined ? options.data : schedMeta.data);
+		if (cleanData !== undefined) schedMeta.data = cleanData;
+		else delete schedMeta.data;
 		if (schedMeta.attachments !== undefined) {
 			const validated = validateAttachmentMetaList(schedMeta.attachments);
 			if (validated.length > 0) schedMeta.attachments = this.persistAttachmentBlobs(validated);
@@ -1667,7 +1965,7 @@ export class MarkdownBusStore implements BusStore {
 		}
 
 		// Strict global lock hierarchy: scheduledFile -> messagesFile (never nested with cursorsFile)
-		return await withFileLock(this.scheduledFile, async () => {
+		const delivered = await withFileLock(this.scheduledFile, async () => {
 			const items = this.readScheduled();
 			const due = items
 				.filter((item) => item.status === "pending" && item.deliver_at <= nowIso)
@@ -1675,7 +1973,7 @@ export class MarkdownBusStore implements BusStore {
 			if (due.length === 0) return [];
 
 			const sessions = this.readSessions();
-			const delivered: MessageRow[] = [];
+			const createdRows: MessageRow[] = [];
 
 			await withFileLock(this.messagesFile, () => {
 				const messages = this.readMessages();
@@ -1737,15 +2035,39 @@ export class MarkdownBusStore implements BusStore {
 					messages.push(row);
 					item.status = "delivered";
 					item.delivered_message_id = row.id;
-					delivered.push(row);
+					createdRows.push(row);
 				}
 
-				if (delivered.length > 0) this.writeMessages(messages);
+				if (createdRows.length > 0) this.writeMessages(messages);
 			});
 
 			this.writeScheduled(items);
-			return delivered;
+			return createdRows;
 		});
+
+		for (const row of delivered) {
+			await this.appendEvent({
+				ts: row.ts,
+				type: "message.created",
+				entityId: row.id,
+				channel: row.channel ?? null,
+				actor: { id: row.from_id, name: row.from_name },
+				visFromId: row.from_id,
+				visToId: row.to_id,
+				payload: {
+					id: row.id,
+					kind: row.kind,
+					to_id: row.to_id,
+					reply_to: row.reply_to,
+					thread_id: row.thread_id ?? row.id,
+					labels: row.labels ?? {},
+					text: row.text,
+					meta: sanitizeMetaForEvent(row.meta),
+				},
+			});
+		}
+
+		return delivered;
 	}
 
 	async pruneAll(days = 14): Promise<PruneReport> {
@@ -1826,12 +2148,42 @@ export class MarkdownBusStore implements BusStore {
 				}
 			}
 		}
+		const removedEvents = await withFileLock(this.eventsFile, () => {
+			if (!existsSync(this.eventsFile)) return 0;
+			const lines = readFileSync(this.eventsFile, "utf8")
+				.split("\n")
+				.filter((l) => l.trim().length > 0);
+			const kept: string[] = [];
+			let removed = 0;
+			for (const line of lines) {
+				try {
+					const ev = JSON.parse(line) as { ts?: string };
+					if (ev.ts && Date.parse(ev.ts) < cutoffMs) {
+						removed++;
+						continue;
+					}
+				} catch {
+					// keep unparseable lines untouched? no, drop malformed only if clearly corrupt
+				}
+				kept.push(line);
+			}
+			if (removed > 0) {
+				// Preserve eventsSeqFile so monotonic seq never regresses after pruning
+				if (!existsSync(this.eventsSeqFile)) {
+					const maxSeq = this.readLastEventSeqFromLog();
+					atomicWrite(this.eventsSeqFile, `${maxSeq}\n`);
+				}
+				atomicWrite(this.eventsFile, kept.length > 0 ? `${kept.join("\n")}\n` : "");
+			}
+			return removed;
+		});
 		return {
 			messages: removedMessages,
 			tasks: removedTasks,
 			scheduled: removedScheduled,
 			reactions: removedReactions,
 			blobs: removedBlobs,
+			events: removedEvents,
 		};
 	}
 

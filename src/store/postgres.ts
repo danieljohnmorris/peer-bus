@@ -13,10 +13,13 @@ import {
 	BusError,
 	KINDS,
 	alive,
+	applyLabelMutation,
 	canonicalIso,
 	channelMatchesPrefix,
 	channelMatchesSubscription,
 	clampLeaseSeconds,
+	eventMatchesTypes,
+	eventVisibleTo,
 	extractSessionChannels,
 	extractTaskApproval,
 	isLeaseActive,
@@ -28,23 +31,28 @@ import {
 	normalizeReaction,
 	parseChannelRef,
 	resolveDeliverAtIso,
+	sanitizeMetaForEvent,
 	sleep,
 	taskEffectiveState,
 	taskMatchesFilter,
 	validateApprovalReason,
+	validateMessageData,
 	validateNeedsInput,
 	validateTaskResult,
 	validateTaskTitle,
 	type ApproveTaskOptions,
 	type AttachmentData,
+	type BusEventRow,
 	type BusStats,
 	type BusStore,
 	type ChannelSummary,
 	type ClaimTaskOptions,
 	type CreateTaskOptions,
+	type EventType,
 	type HeartbeatOptions,
 	type Identity,
 	type Kind,
+	type ListEventsOptions,
 	type ListScheduledOptions,
 	type ListTasksOptions,
 	type LivenessFields,
@@ -63,6 +71,7 @@ import {
 	type TaskApprovalMeta,
 	type TaskRow,
 	type TaskStatus,
+	type UpdateMessageLabelsOptions,
 } from "./types.ts";
 
 export interface DbClient {
@@ -243,7 +252,11 @@ function normalizePgTaskRow(raw: Record<string, unknown>): TaskRow {
 function mapPgError(error: unknown): unknown {
 	const code = (error as { code?: string; errno?: string })?.code ?? (error as { errno?: string })?.errno;
 	const msg = error instanceof Error ? error.message : String(error);
-	if (code === "42P01" || code === "42703" || /relation "bus\.(tasks|scheduled_messages|reactions)" does not exist/i.test(msg)) {
+	if (
+		code === "42P01" ||
+		code === "42703" ||
+		/relation "bus\.(tasks|scheduled_messages|reactions|events)" does not exist/i.test(msg)
+	) {
 		return new Error(`peer-bus: Postgres schema outdated — run \`peer-bus migrate\` (${msg})`);
 	}
 	return error;
@@ -332,22 +345,76 @@ export class PostgresBusStore implements BusStore {
 		await this.db().unsafe(ddl);
 	}
 
+	private async emitEventTx(
+		tx: DbClient,
+		ev: {
+			ts?: string;
+			type: EventType;
+			entityId: string | number;
+			channel?: string | null;
+			actor?: { id: string; name: string } | null;
+			visFromId?: string | null;
+			visToId?: string | null;
+			payload: Record<string, unknown>;
+		},
+	): Promise<void> {
+		await tx.unsafe("select pg_advisory_xact_lock(hashtext('bus.events'))");
+		await tx.unsafe(
+			`insert into bus.events (ts, type, entity_id, channel, actor_id, actor_name, vis_from_id, vis_to_id, payload)
+			 values (coalesce($1::timestamptz, now()), $2, $3, $4, $5, $6, $7, $8, $9::text::jsonb)`,
+			[
+				ev.ts ?? null,
+				ev.type,
+				String(ev.entityId),
+				ev.channel ?? null,
+				ev.actor?.id ?? null,
+				ev.actor?.name ?? null,
+				ev.visFromId ?? null,
+				ev.visToId ?? null,
+				JSON.stringify(ev.payload),
+			],
+		);
+	}
+
 	async heartbeat(me: Identity, options: HeartbeatOptions = {}): Promise<void> {
+		// Single-CTE upsert + conditional status_changed event (0 extra Neon round-trips on steady beats)
 		await this.query(
-			`insert into bus.sessions (id, name, host, agent, cwd, model, pid, label, activity, status, version, last_seen)
-			 values ($1, $2, $3, $4, $5, $6, $7, $8, $9, coalesce($10::text, 'idle'), $11, now())
-			 on conflict (id) do update set
-			   name      = excluded.name,
-			   host      = excluded.host,
-			   agent     = coalesce($4::text, bus.sessions.agent),
-			   cwd       = excluded.cwd,
-			   model     = excluded.model,
-			   pid       = excluded.pid,
-			   label     = coalesce($8::text, bus.sessions.label),
-			   activity  = coalesce($9::text, bus.sessions.activity),
-			   status    = coalesce($10::text, bus.sessions.status),
-			   version   = coalesce($11::text, bus.sessions.version),
-			   last_seen = now()`,
+			`with prev as (
+			   select status from bus.sessions where id = $1
+			 ),
+			 up as (
+			   insert into bus.sessions (id, name, host, agent, cwd, model, pid, label, activity, status, version, last_seen)
+			   values ($1, $2, $3, $4, $5, $6, $7, $8, $9, coalesce($10::text, 'idle'), $11, now())
+			   on conflict (id) do update set
+			     name      = excluded.name,
+			     host      = excluded.host,
+			     agent     = coalesce($4::text, bus.sessions.agent),
+			     cwd       = excluded.cwd,
+			     model     = excluded.model,
+			     pid       = excluded.pid,
+			     label     = coalesce($8::text, bus.sessions.label),
+			     activity  = coalesce($9::text, bus.sessions.activity),
+			     status    = coalesce($10::text, bus.sessions.status),
+			     version   = coalesce($11::text, bus.sessions.version),
+			     last_seen = now()
+			   returning id, name, status, agent
+			 ),
+			 changed as (
+			   select up.id, up.name, up.status, up.agent, (select status from prev) as prev_status
+			     from up
+			    where (select status from prev) is distinct from up.status
+			 ),
+			 locked as (
+			   select 1 as ok from changed, lateral pg_advisory_xact_lock(hashtext('bus.events'))
+			 )
+			 insert into bus.events (type, entity_id, actor_id, actor_name, payload)
+			 select 'session.status_changed',
+			        c.id,
+			        c.id,
+			        c.name,
+			        jsonb_build_object('previous_status', c.prev_status, 'status', c.status, 'agent', c.agent)
+			   from changed c
+			   join locked on true`,
 			[
 				me.id,
 				me.name,
@@ -365,7 +432,33 @@ export class PostgresBusStore implements BusStore {
 	}
 
 	async setStatus(id: string, status: string): Promise<void> {
-		await this.query("update bus.sessions set status = $2, last_seen = now() where id = $1", [id, status]);
+		await this.query(
+			`with prev as (
+			   select status, name from bus.sessions where id = $1
+			 ),
+			 up as (
+			   update bus.sessions set status = $2, last_seen = now() where id = $1
+			   returning id, name, status
+			 ),
+			 changed as (
+			   select up.id, up.name, up.status, prev.status as prev_status
+			     from up
+			     join prev on true
+			    where prev.status is distinct from up.status
+			 ),
+			 locked as (
+			   select 1 as ok from changed, lateral pg_advisory_xact_lock(hashtext('bus.events'))
+			 )
+			 insert into bus.events (type, entity_id, actor_id, actor_name, payload)
+			 select 'session.status_changed',
+			        c.id,
+			        c.id,
+			        c.name,
+			        jsonb_build_object('previous_status', c.prev_status, 'status', c.status)
+			   from changed c
+			   join locked on true`,
+			[id, status],
+		);
 	}
 
 	async setSessionChannels(sessionId: string, channels: string[] | null): Promise<void> {
@@ -528,30 +621,142 @@ export class PostgresBusStore implements BusStore {
 		}
 
 		const meta: Record<string, unknown> = { ...(options.meta ?? {}) };
+		const cleanData = validateMessageData(options.data !== undefined ? options.data : meta.data);
+		if (cleanData !== undefined) meta.data = cleanData;
+		else delete meta.data;
 		if (options.attachments && options.attachments.length > 0) {
 			meta.attachments = validateAttachmentMetaList(options.attachments);
 		} else if (meta.attachments !== undefined) {
 			meta.attachments = validateAttachmentMetaList(meta.attachments);
 		}
 
-		const rows = await this.query<{ id: string }>(
-			`insert into bus.messages (from_id, from_name, to_id, kind, text, reply_to, channel, thread_id, labels, meta)
-			 values ($1, $2, $3, $4, $5, $6, $7, $8, $9::text::jsonb, $10::text::jsonb)
-			 returning id`,
-			[
-				me.id,
-				me.name,
-				target,
-				kind,
-				body,
-				replyTo,
+		const id = await this.withTx(async (tx) => {
+			const rows = await tx.unsafe<{ id: string; ts?: unknown }>(
+				`insert into bus.messages (from_id, from_name, to_id, kind, text, reply_to, channel, thread_id, labels, meta)
+				 values ($1, $2, $3, $4, $5, $6, $7, $8, $9::text::jsonb, $10::text::jsonb)
+				 returning id, ts`,
+				[
+					me.id,
+					me.name,
+					target,
+					kind,
+					body,
+					replyTo,
+					channel,
+					threadId,
+					JSON.stringify(labels),
+					JSON.stringify(meta),
+				],
+			);
+			const msgId = Number(rows[0]?.id ?? 0);
+			const msgTs = rows[0]?.ts ? normalizePgTimestamp(rows[0].ts) : undefined;
+			await this.emitEventTx(tx, {
+				ts: msgTs,
+				type: "message.created",
+				entityId: msgId,
 				channel,
-				threadId,
-				JSON.stringify(labels),
-				JSON.stringify(meta),
-			],
-		);
-		return { id: Number(rows[0]?.id ?? 0), broadcast: target === null, recipients };
+				actor: me,
+				visFromId: me.id,
+				visToId: target,
+				payload: {
+					id: msgId,
+					kind,
+					to_id: target,
+					reply_to: replyTo,
+					thread_id: threadId ?? msgId,
+					labels,
+					text: body,
+					meta: sanitizeMetaForEvent(meta),
+				},
+			});
+			return msgId;
+		});
+		return { id, broadcast: target === null, recipients };
+	}
+
+	async updateMessageLabels(
+		messageId: number,
+		me: { id: string; name: string },
+		options: UpdateMessageLabelsOptions,
+	): Promise<MessageRow> {
+		if (!Number.isInteger(messageId) || messageId <= 0) {
+			throw new BusError("not_found", `message #${messageId} not found`);
+		}
+		return await this.withTx(async (tx) => {
+			const locked = await tx.unsafe<MessageRow>(
+				`select id, ts, from_id, from_name, to_id, kind, text, reply_to, channel, thread_id, labels, meta
+				   from bus.messages
+				  where id = $1
+				    for update`,
+				[messageId],
+			);
+			if (!locked[0]) throw new BusError("not_found", `message #${messageId} not found`);
+			const row = numeric(locked[0]);
+			if (row.to_id !== null && row.from_id !== me.id && row.to_id !== me.id) {
+				throw new BusError("not_found", `message #${messageId} not found`);
+			}
+			const prevLabels = { ...(row.labels ?? {}) };
+			const nextLabels = applyLabelMutation(prevLabels, options);
+			await tx.unsafe("update bus.messages set labels = $2::text::jsonb where id = $1", [
+				messageId,
+				JSON.stringify(nextLabels),
+			]);
+			await this.emitEventTx(tx, {
+				type: "message.labels_updated",
+				entityId: messageId,
+				channel: row.channel ?? null,
+				actor: me,
+				visFromId: row.from_id,
+				visToId: row.to_id,
+				payload: { id: messageId, labels: nextLabels, previous_labels: prevLabels },
+			});
+			return { ...row, labels: nextLabels };
+		});
+	}
+
+	async listEvents(options: ListEventsOptions = {}): Promise<BusEventRow[]> {
+		let cursor = Math.max(0, Math.floor(options.sinceSeq ?? 0));
+		const limit = Math.max(1, Math.min(500, Math.floor(options.limit ?? 100)));
+		const normChannel = normalizeChannel(options.channel);
+		const out: BusEventRow[] = [];
+		while (out.length < limit) {
+			const rows = await this.query<Record<string, unknown>>(
+				`select seq, ts, type, entity_id, channel, actor_id, actor_name, vis_from_id, vis_to_id, payload
+				   from bus.events
+				  where seq > $1
+				  order by seq asc
+				  limit 500`,
+				[cursor],
+			);
+			if (rows.length === 0) break;
+			for (const r of rows) {
+				cursor = Number(r.seq);
+				const ev: BusEventRow = {
+					seq: cursor,
+					ts: normalizePgTimestamp(r.ts),
+					type: String(r.type) as EventType,
+					entity_id: String(r.entity_id ?? ""),
+					channel: r.channel === null || r.channel === undefined ? null : String(r.channel),
+					actor_id: r.actor_id === null || r.actor_id === undefined ? null : String(r.actor_id),
+					actor_name: r.actor_name === null || r.actor_name === undefined ? null : String(r.actor_name),
+					vis_from_id: r.vis_from_id === null || r.vis_from_id === undefined ? null : String(r.vis_from_id),
+					vis_to_id: r.vis_to_id === null || r.vis_to_id === undefined ? null : String(r.vis_to_id),
+					payload: normalizePgJsonObj(r.payload),
+				};
+				if (!eventVisibleTo(ev, options.visibleToId)) continue;
+				if (!eventMatchesTypes(ev.type, options.types)) continue;
+				if (normChannel && !channelMatchesPrefix(ev.channel, normChannel)) continue;
+				out.push(ev);
+				if (out.length >= limit) break;
+			}
+			if (rows.length < 500) break;
+		}
+		return out;
+	}
+
+	async latestEventSeq(): Promise<number> {
+		const rows = await this.query<{ m: string | number | null }>("select coalesce(max(seq), 0) as m from bus.events");
+		return Number(rows[0]?.m ?? 0);
 	}
 
 	async poll(
@@ -835,7 +1040,16 @@ export class PostgresBusStore implements BusStore {
 				 returning *`,
 				[title, body, channel, JSON.stringify(labels), me.id, me.name, JSON.stringify(needs), JSON.stringify(meta)],
 			);
-			return normalizePgTaskRow(rows[0]!);
+			const created = normalizePgTaskRow(rows[0]!);
+			await this.emitEventTx(tx, {
+				ts: created.ts,
+				type: "task.created",
+				entityId: created.id,
+				channel: created.channel,
+				actor: me,
+				payload: { id: created.id, title: created.title, status: created.status, epoch: created.epoch, needs: created.needs },
+			});
+			return created;
 		});
 	}
 
@@ -949,7 +1163,16 @@ export class PostgresBusStore implements BusStore {
 				}
 				return null;
 			}
-			return normalizePgTaskRow(updated[0]);
+			const claimed = normalizePgTaskRow(updated[0]);
+			await this.emitEventTx(tx, {
+				ts: nowIso,
+				type: "task.claimed",
+				entityId: claimed.id,
+				channel: claimed.channel,
+				actor: me,
+				payload: { id: claimed.id, title: claimed.title, status: claimed.status, epoch: claimed.epoch },
+			});
+			return claimed;
 		});
 	}
 
@@ -960,9 +1183,30 @@ export class PostgresBusStore implements BusStore {
 		nowMs: number,
 		sql: string,
 		params: unknown[],
+		buildEvent?: (updated: TaskRow) => {
+			ts?: string;
+			type: EventType;
+			payload: Record<string, unknown>;
+		},
 	): Promise<TaskRow> {
-		const updated = await this.query<Record<string, unknown>>(sql, params);
-		if (updated[0]) return normalizePgTaskRow(updated[0]);
+		const updatedRow = await this.withTx(async (tx) => {
+			const updated = await tx.unsafe<Record<string, unknown>>(sql, params);
+			if (!updated[0]) return null;
+			const row = normalizePgTaskRow(updated[0]);
+			if (buildEvent) {
+				const ev = buildEvent(row);
+				await this.emitEventTx(tx, {
+					ts: ev.ts ?? row.updated_at,
+					type: ev.type,
+					entityId: row.id,
+					channel: row.channel,
+					actor: me,
+					payload: ev.payload,
+				});
+			}
+			return row;
+		});
+		if (updatedRow) return updatedRow;
 		const existing = await this.getTask(id);
 		if (!existing) throw new BusError("task_not_found", `task #${id} not found`);
 		if (existing.status === "waiting_human") {
@@ -1016,6 +1260,11 @@ export class PostgresBusStore implements BusStore {
 			  where id = $1 and status = 'claimed' and claimed_by_id = $2 and epoch = $3 and lease_expires_at > $4::timestamptz
 			  returning *`,
 			[id, me.id, epoch, nowIso, cleanResult],
+			(row) => ({
+				ts: nowIso,
+				type: "task.completed",
+				payload: { id: row.id, title: row.title, status: "completed", epoch: row.epoch, result: cleanResult },
+			}),
 		);
 	}
 
@@ -1038,6 +1287,11 @@ export class PostgresBusStore implements BusStore {
 			  where id = $1 and status = 'claimed' and claimed_by_id = $2 and epoch = $3 and lease_expires_at > $4::timestamptz
 			  returning *`,
 			[id, me.id, epoch, nowIso, cleanResult],
+			(row) => ({
+				ts: nowIso,
+				type: "task.failed",
+				payload: { id: row.id, title: row.title, status: "failed", epoch: row.epoch, result: cleanResult },
+			}),
 		);
 	}
 
@@ -1059,6 +1313,11 @@ export class PostgresBusStore implements BusStore {
 			  where id = $1 and status = 'claimed' and claimed_by_id = $2 and epoch = $3 and lease_expires_at > $4::timestamptz
 			  returning *`,
 			[id, me.id, epoch, nowIso],
+			(row) => ({
+				ts: nowIso,
+				type: "task.released",
+				payload: { id: row.id, title: row.title, status: "open", epoch: row.epoch },
+			}),
 		);
 	}
 
@@ -1091,6 +1350,11 @@ export class PostgresBusStore implements BusStore {
 			  where id = $1 and status = 'claimed' and claimed_by_id = $2 and epoch = $3 and lease_expires_at > $4::timestamptz
 			  returning *`,
 			[id, me.id, epoch, nowIso, JSON.stringify(approval)],
+			(row) => ({
+				ts: nowIso,
+				type: "task.held",
+				payload: { id: row.id, title: row.title, status: "waiting_human", epoch: row.epoch, prompt },
+			}),
 		);
 	}
 
@@ -1145,7 +1409,16 @@ export class PostgresBusStore implements BusStore {
 				[id, ownerId, ownerName, expiresIso, JSON.stringify(approval), nowIso],
 			);
 			if (!updated[0]) throw new BusError("invalid_state", `task #${id} was decided concurrently`);
-			return normalizePgTaskRow(updated[0]);
+			const row = normalizePgTaskRow(updated[0]);
+			await this.emitEventTx(tx, {
+				ts: nowIso,
+				type: "task.approved",
+				entityId: row.id,
+				channel: row.channel,
+				actor: me,
+				payload: { id: row.id, title: row.title, status: row.status, epoch: row.epoch, note },
+			});
+			return row;
 		});
 	}
 
@@ -1212,26 +1485,49 @@ export class PostgresBusStore implements BusStore {
 						[id, validateTaskResult(note ?? "rejected by human"), JSON.stringify(approval), nowIso],
 					);
 			if (!updated[0]) throw new BusError("invalid_state", `task #${id} was decided concurrently`);
-			return normalizePgTaskRow(updated[0]);
+			const row = normalizePgTaskRow(updated[0]);
+			await this.emitEventTx(tx, {
+				ts: nowIso,
+				type: "task.rejected",
+				entityId: row.id,
+				channel: row.channel,
+				actor: me,
+				payload: { id: row.id, title: row.title, status: row.status, epoch: row.epoch, note, reopen },
+			});
+			return row;
 		});
 	}
 
-	async cancelTask(id: number, _me: { id: string; name: string }): Promise<TaskRow> {
-		const existing = await this.getTask(id);
-		if (!existing) throw new BusError("task_not_found", `task #${id} not found`);
-		if (existing.status === "completed" || existing.status === "failed") {
-			throw new BusError("validation_error", `cannot cancel task #${id}: already ${existing.status}`);
-		}
-		if (existing.status === "cancelled") return existing;
-		const rows = await this.query<Record<string, unknown>>(
-			`update bus.tasks
-			    set status = 'cancelled', claimed_by_id = null, claimed_by_name = null,
-			        lease_expires_at = null, updated_at = now()
-			  where id = $1
-			  returning *`,
-			[id],
-		);
-		return normalizePgTaskRow(rows[0]!);
+	async cancelTask(id: number, me: { id: string; name: string }): Promise<TaskRow> {
+		return await this.withTx(async (tx) => {
+			const locked = (
+				await tx.unsafe<Record<string, unknown>>("select * from bus.tasks where id = $1 for update", [id])
+			).map(normalizePgTaskRow);
+			const existing = locked[0];
+			if (!existing) throw new BusError("task_not_found", `task #${id} not found`);
+			if (existing.status === "completed" || existing.status === "failed") {
+				throw new BusError("validation_error", `cannot cancel task #${id}: already ${existing.status}`);
+			}
+			if (existing.status === "cancelled") return existing;
+			const rows = await tx.unsafe<Record<string, unknown>>(
+				`update bus.tasks
+				    set status = 'cancelled', claimed_by_id = null, claimed_by_name = null,
+				        lease_expires_at = null, updated_at = now()
+				  where id = $1
+				  returning *`,
+				[id],
+			);
+			const row = normalizePgTaskRow(rows[0]!);
+			await this.emitEventTx(tx, {
+				ts: row.updated_at,
+				type: "task.cancelled",
+				entityId: row.id,
+				channel: row.channel,
+				actor: me,
+				payload: { id: row.id, title: row.title, status: "cancelled", epoch: row.epoch },
+			});
+			return row;
+		});
 	}
 
 	async scheduleMessage(
@@ -1306,6 +1602,11 @@ export class PostgresBusStore implements BusStore {
 			}
 		}
 
+		const schedMeta: Record<string, unknown> = { ...(options.meta ?? {}) };
+		const cleanData = validateMessageData(options.data !== undefined ? options.data : schedMeta.data);
+		if (cleanData !== undefined) schedMeta.data = cleanData;
+		else delete schedMeta.data;
+
 		const rows = await this.query<Record<string, unknown>>(
 			`insert into bus.scheduled_messages (deliver_at, from_id, from_name, to_ref, kind, text, reply_to, channel, labels, meta, status)
 			 values ($1::timestamptz, $2, $3, $4, $5, $6, $7, $8, $9::text::jsonb, $10::text::jsonb, 'pending')
@@ -1320,7 +1621,7 @@ export class PostgresBusStore implements BusStore {
 				replyTo,
 				channel,
 				JSON.stringify(labels),
-				JSON.stringify(options.meta ?? {}),
+				JSON.stringify(schedMeta),
 			],
 		);
 		return normalizePgScheduledRow(rows[0]!);
@@ -1453,6 +1754,25 @@ export class PostgresBusStore implements BusStore {
 					"update bus.scheduled_messages set status = 'delivered', delivered_message_id = $2 where id = $1 and status = 'pending'",
 					[item.id, msg.id],
 				);
+				await this.emitEventTx(tx, {
+					ts: normalizePgTimestamp(msg.ts),
+					type: "message.created",
+					entityId: msg.id,
+					channel: msg.channel ?? null,
+					actor: { id: msg.from_id, name: msg.from_name },
+					visFromId: msg.from_id,
+					visToId: msg.to_id,
+					payload: {
+						id: msg.id,
+						kind: msg.kind,
+						to_id: msg.to_id,
+						reply_to: msg.reply_to,
+						thread_id: msg.thread_id ?? msg.id,
+						labels: msg.labels ?? {},
+						text: msg.text,
+						meta: sanitizeMetaForEvent(msg.meta),
+					},
+				});
 				delivered.push(msg);
 			}
 			return delivered;
@@ -1482,12 +1802,17 @@ export class PostgresBusStore implements BusStore {
 			  returning id`,
 			[String(days)],
 		);
+		const evRows = await this.query<{ seq: string }>(
+			`delete from bus.events where ts < now() - ($1 || ' days')::interval returning seq`,
+			[String(days)],
+		);
 		return {
 			messages: msgRows.length,
 			tasks: taskRows.length,
 			scheduled: schedRows.length,
 			reactions: 0,
 			blobs: 0,
+			events: evRows.length,
 		};
 	}
 

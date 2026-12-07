@@ -55,6 +55,7 @@ function makeZodStub() {
 		boolean: () => chain(),
 		array: () => chain(),
 		record: () => chain(),
+		unknown: () => chain(),
 		enum: () => chain(),
 	};
 }

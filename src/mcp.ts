@@ -88,6 +88,10 @@ const TOOLS = [
 					additionalProperties: { type: "string" },
 					description: "Optional key-value labels (e.g. { kind: 'bug' })",
 				},
+				data: {
+					type: "object",
+					description: "Optional structured JSON object payload (serialized UTF-8 <= 16 KB)",
+				},
 				deliver_in_seconds: {
 					type: "number",
 					description: "Optional delay in seconds (1..2592000) to schedule future delivery instead of sending immediately",
@@ -161,7 +165,7 @@ const TOOLS = [
 	{
 		name: "peer_label",
 		description:
-			"Set a short label describing what this session is working on and/or configure channel subscriptions (pass channels: null to clear). Updating one preserves the other.",
+			"Set a short label describing what this session is working on, configure channel subscriptions (pass channels: null to clear), or atomically update labels on a message with compare-and-swap (pass message_id with set/unset/if_match).",
 		inputSchema: {
 			type: "object",
 			properties: {
@@ -170,6 +174,25 @@ const TOOLS = [
 					type: ["array", "null"],
 					items: { type: "string" },
 					description: "Channel prefixes to subscribe to (e.g. ['auth']); null clears subscription filter",
+				},
+				message_id: {
+					type: "number",
+					description: "Message id for atomic compare-and-swap label updates instead of session label",
+				},
+				set: {
+					type: "object",
+					additionalProperties: { type: "string" },
+					description: "Labels to set on message_id (e.g. { status: 'triaged' })",
+				},
+				unset: {
+					type: "array",
+					items: { type: "string" },
+					description: "Label keys to remove from message_id",
+				},
+				if_match: {
+					type: "object",
+					additionalProperties: { type: ["string", "null"] },
+					description: "Compare-and-swap preconditions on message_id ('' or null asserts key absence)",
 				},
 			},
 		},
@@ -248,6 +271,10 @@ const TOOLS = [
 				reply_to: { type: "number", description: "Optional message id to reply to" },
 				channel: { type: "string", description: "Optional channel slug" },
 				labels: { type: "object", additionalProperties: { type: "string" }, description: "Optional key-value labels" },
+				data: {
+					type: "object",
+					description: "Optional structured JSON object payload (serialized UTF-8 <= 16 KB)",
+				},
 				deliver_in_seconds: { type: "number", description: "Delay in seconds (1..2592000)" },
 				deliver_at: { type: "string", description: "ISO-8601 future timestamp" },
 				status: {
@@ -433,6 +460,7 @@ export function runMcpServer(argv: string[]): Promise<number> {
 						args.labels && typeof args.labels === "object" && !Array.isArray(args.labels)
 							? (args.labels as Record<string, string>)
 							: undefined;
+					const data = args.data !== undefined ? (args.data as Record<string, unknown>) : undefined;
 					const deliverInSeconds = typeof args.deliver_in_seconds === "number" ? args.deliver_in_seconds : undefined;
 					const deliverAt = typeof args.deliver_at === "string" ? args.deliver_at : undefined;
 					const preparedAttachments =
@@ -478,6 +506,7 @@ export function runMcpServer(argv: string[]): Promise<number> {
 							replyTo,
 							channel,
 							labels,
+							data,
 							deliverInSeconds,
 							deliverAt,
 							meta:
@@ -495,6 +524,7 @@ export function runMcpServer(argv: string[]): Promise<number> {
 						replyTo,
 						channel,
 						labels,
+						data,
 						attachments: preparedAttachments,
 					});
 					const destLabel =
@@ -619,12 +649,37 @@ export function runMcpServer(argv: string[]): Promise<number> {
 					return { content: [{ type: "text", text }] };
 				}
 				case "peer_label": {
+					const hasMessageId = args.message_id !== undefined;
 					const hasLabel = args.label !== undefined;
 					const hasChannels = args.channels !== undefined;
-					if (!hasLabel && !hasChannels) {
-						throw new BusError("validation_error", "peer_label requires label and/or channels");
+					if (!hasMessageId && !hasLabel && !hasChannels) {
+						throw new BusError("validation_error", "peer_label requires label, channels, or message_id");
 					}
 					const parts: string[] = [];
+					if (hasMessageId) {
+						const messageId = typeof args.message_id === "number" ? args.message_id : Number(args.message_id);
+						if (!Number.isInteger(messageId) || messageId <= 0) {
+							throw new BusError("validation_error", "message_id must be a positive integer");
+						}
+						const set =
+							args.set && typeof args.set === "object" && !Array.isArray(args.set)
+								? (args.set as Record<string, string>)
+								: undefined;
+						const unset = Array.isArray(args.unset) ? args.unset.map(String) : undefined;
+						const ifMatch =
+							args.if_match && typeof args.if_match === "object" && !Array.isArray(args.if_match)
+								? (args.if_match as Record<string, string | null>)
+								: undefined;
+						let actor = me;
+						const existing = await store.getMessage(messageId);
+						if (existing && !canAccessMessage(existing) && agent === "agy" && existing.to_id) {
+							const localTarget = resolveLocalAgySessionById(existing.to_id);
+							if (localTarget) actor = localTarget;
+						}
+						const updated = await store.updateMessageLabels(messageId, actor, { set, unset, ifMatch });
+						const entries = Object.entries(updated.labels ?? {}).map(([k, v]) => `${k}=${v}`);
+						parts.push(`#${updated.id} labels = ${entries.length > 0 ? entries.join(", ") : "(none)"}`);
+					}
 					if (hasLabel) {
 						currentLabel = String(args.label ?? "").trim() || null;
 						await store.heartbeat(me, { label: currentLabel });
@@ -843,6 +898,7 @@ export function runMcpServer(argv: string[]): Promise<number> {
 								}
 								kind = "reply";
 							}
+							const data = args.data !== undefined ? (args.data as Record<string, unknown>) : undefined;
 							const sched = await store.scheduleMessage(sender, {
 								to,
 								kind,
@@ -850,6 +906,7 @@ export function runMcpServer(argv: string[]): Promise<number> {
 								replyTo,
 								channel,
 								labels,
+								data,
 								deliverInSeconds: typeof args.deliver_in_seconds === "number" ? args.deliver_in_seconds : undefined,
 								deliverAt: typeof args.deliver_at === "string" ? args.deliver_at : undefined,
 							});

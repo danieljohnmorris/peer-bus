@@ -15,10 +15,13 @@ import {
 	BusError,
 	KINDS,
 	alive,
+	applyLabelMutation,
 	canonicalIso,
 	channelMatchesPrefix,
 	channelMatchesSubscription,
 	clampLeaseSeconds,
+	eventMatchesTypes,
+	eventVisibleTo,
 	extractSessionChannels,
 	extractTaskApproval,
 	isLeaseActive,
@@ -30,23 +33,28 @@ import {
 	normalizeReaction,
 	parseChannelRef,
 	resolveDeliverAtIso,
+	sanitizeMetaForEvent,
 	sleep,
 	taskEffectiveState,
 	taskMatchesFilter,
 	validateApprovalReason,
+	validateMessageData,
 	validateNeedsInput,
 	validateTaskResult,
 	validateTaskTitle,
 	type ApproveTaskOptions,
 	type AttachmentData,
+	type BusEventRow,
 	type BusStats,
 	type BusStore,
 	type ChannelSummary,
 	type ClaimTaskOptions,
 	type CreateTaskOptions,
+	type EventType,
 	type HeartbeatOptions,
 	type Identity,
 	type Kind,
+	type ListEventsOptions,
 	type ListScheduledOptions,
 	type ListTasksOptions,
 	type MessageFilter,
@@ -64,6 +72,7 @@ import {
 	type TaskApprovalMeta,
 	type TaskRow,
 	type TaskStatus,
+	type UpdateMessageLabelsOptions,
 } from "./types.ts";
 
 interface SqliteStatement<T = Record<string, unknown>> {
@@ -203,7 +212,36 @@ CREATE TABLE IF NOT EXISTS reactions (
 );
 
 CREATE INDEX IF NOT EXISTS reactions_message_idx ON reactions (message_id);
+
+CREATE TABLE IF NOT EXISTS events (
+  seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts          TEXT NOT NULL,
+  type        TEXT NOT NULL,
+  entity_id   TEXT NOT NULL,
+  channel     TEXT,
+  actor_id    TEXT,
+  actor_name  TEXT,
+  vis_from_id TEXT,
+  vis_to_id   TEXT,
+  payload     TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX IF NOT EXISTS events_ts_idx ON events (ts DESC);
+CREATE INDEX IF NOT EXISTS events_type_seq_idx ON events (type, seq);
 `;
+
+interface RawEventRow {
+	seq: number;
+	ts: string;
+	type: string;
+	entity_id: string;
+	channel: string | null;
+	actor_id: string | null;
+	actor_name: string | null;
+	vis_from_id: string | null;
+	vis_to_id: string | null;
+	payload: string;
+}
 
 interface RawSessionRow {
 	id: string;
@@ -460,8 +498,38 @@ export class SqliteBusStore implements BusStore {
 		}
 	}
 
+	private emitEventSync(ev: {
+		ts?: string;
+		type: EventType;
+		entityId: string | number;
+		channel?: string | null;
+		actor?: { id: string; name: string } | null;
+		visFromId?: string | null;
+		visToId?: string | null;
+		payload: Record<string, unknown>;
+	}): void {
+		this.db
+			.prepare(
+				`INSERT INTO events (ts, type, entity_id, channel, actor_id, actor_name, vis_from_id, vis_to_id, payload)
+				 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)`,
+			)
+			.run(
+				ev.ts ?? canonicalIso(),
+				ev.type,
+				String(ev.entityId),
+				ev.channel ?? null,
+				ev.actor?.id ?? null,
+				ev.actor?.name ?? null,
+				ev.visFromId ?? null,
+				ev.visToId ?? null,
+				JSON.stringify(ev.payload),
+			);
+	}
+
 	async heartbeat(me: Identity, options: HeartbeatOptions = {}): Promise<void> {
 		const now = new Date().toISOString();
+		const prev = this.db.prepare<{ status: string }>("SELECT status FROM sessions WHERE id = ?1").get(me.id);
+		const nextStatus = options.status ?? prev?.status ?? "idle";
 		this.db
 			.prepare(
 				`INSERT INTO sessions (id, name, host, agent, cwd, model, pid, label, activity, status, version, started_at, last_seen)
@@ -493,12 +561,32 @@ export class SqliteBusStore implements BusStore {
 				options.version ?? null,
 				now,
 			);
+		if (!prev || prev.status !== nextStatus) {
+			this.emitEventSync({
+				ts: now,
+				type: "session.status_changed",
+				entityId: me.id,
+				actor: { id: me.id, name: me.name },
+				payload: { previous_status: prev?.status ?? null, status: nextStatus, agent: me.agent ?? null },
+			});
+		}
 	}
 
 	async setStatus(id: string, status: string): Promise<void> {
+		const now = new Date().toISOString();
+		const prev = this.db.prepare<{ status: string; name: string }>("SELECT status, name FROM sessions WHERE id = ?1").get(id);
 		this.db
 			.prepare("UPDATE sessions SET status = ?2, last_seen = ?3 WHERE id = ?1")
-			.run(id, status, new Date().toISOString());
+			.run(id, status, now);
+		if (prev && prev.status !== status) {
+			this.emitEventSync({
+				ts: now,
+				type: "session.status_changed",
+				entityId: id,
+				actor: { id, name: prev.name },
+				payload: { previous_status: prev.status, status },
+			});
+		}
 	}
 
 	async setSessionChannels(sessionId: string, channels: string[] | null): Promise<void> {
@@ -664,32 +752,141 @@ export class SqliteBusStore implements BusStore {
 		}
 
 		const meta: Record<string, unknown> = { ...(options.meta ?? {}) };
+		const cleanData = validateMessageData(options.data !== undefined ? options.data : meta.data);
+		if (cleanData !== undefined) meta.data = cleanData;
+		else delete meta.data;
 		if (options.attachments && options.attachments.length > 0) {
 			meta.attachments = validateAttachmentMetaList(options.attachments);
 		} else if (meta.attachments !== undefined) {
 			meta.attachments = validateAttachmentMetaList(meta.attachments);
 		}
 
-		const result = this.db
-			.prepare(
-				`INSERT INTO messages (ts, from_id, from_name, to_id, kind, text, reply_to, channel, thread_id, labels, meta)
-				 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`,
-			)
-			.run(
-				canonicalIso(),
-				me.id,
-				me.name,
-				target,
-				kind,
-				body,
-				replyTo,
+		const ts = canonicalIso();
+		const id = this.runImmediateSync(() => {
+			const result = this.db
+				.prepare(
+					`INSERT INTO messages (ts, from_id, from_name, to_id, kind, text, reply_to, channel, thread_id, labels, meta)
+					 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`,
+				)
+				.run(
+					ts,
+					me.id,
+					me.name,
+					target,
+					kind,
+					body,
+					replyTo,
+					channel,
+					threadId,
+					JSON.stringify(labels),
+					JSON.stringify(meta),
+				);
+			const msgId = Number(result.lastInsertRowid);
+			this.emitEventSync({
+				ts,
+				type: "message.created",
+				entityId: msgId,
 				channel,
-				threadId,
-				JSON.stringify(labels),
-				JSON.stringify(meta),
-			);
+				actor: me,
+				visFromId: me.id,
+				visToId: target,
+				payload: {
+					id: msgId,
+					kind,
+					to_id: target,
+					reply_to: replyTo,
+					thread_id: threadId ?? msgId,
+					labels,
+					text: body,
+					meta: sanitizeMetaForEvent(meta),
+				},
+			});
+			return msgId;
+		});
 
-		return { id: Number(result.lastInsertRowid), broadcast: target === null, recipients };
+		return { id, broadcast: target === null, recipients };
+	}
+
+	async updateMessageLabels(
+		messageId: number,
+		me: { id: string; name: string },
+		options: UpdateMessageLabelsOptions,
+	): Promise<MessageRow> {
+		if (!Number.isInteger(messageId) || messageId <= 0) {
+			throw new BusError("not_found", `message #${messageId} not found`);
+		}
+		return this.runImmediateSync(() => {
+			const raw = this.db
+				.prepare<RawMessageRow>(
+					`SELECT id, ts, from_id, from_name, to_id, kind, text, reply_to, channel, thread_id, labels, meta
+					   FROM messages WHERE id = ?1`,
+				)
+				.get(messageId);
+			if (!raw) throw new BusError("not_found", `message #${messageId} not found`);
+			const row = toMessageRow(raw);
+			if (row.to_id !== null && row.from_id !== me.id && row.to_id !== me.id) {
+				throw new BusError("not_found", `message #${messageId} not found`);
+			}
+			const nextLabels = applyLabelMutation(row.labels, options);
+			this.db
+				.prepare("UPDATE messages SET labels = ?2 WHERE id = ?1")
+				.run(messageId, JSON.stringify(nextLabels));
+			this.emitEventSync({
+				type: "message.labels_updated",
+				entityId: messageId,
+				channel: row.channel ?? null,
+				actor: me,
+				visFromId: row.from_id,
+				visToId: row.to_id,
+				payload: { id: messageId, labels: nextLabels, previous_labels: row.labels ?? {} },
+			});
+			return { ...row, labels: nextLabels };
+		});
+	}
+
+	async listEvents(options: ListEventsOptions = {}): Promise<BusEventRow[]> {
+		let cursor = Math.max(0, Math.floor(options.sinceSeq ?? 0));
+		const limit = Math.max(1, Math.min(500, Math.floor(options.limit ?? 100)));
+		const normChannel = normalizeChannel(options.channel);
+		const stmt = this.db.prepare<RawEventRow>(
+			`SELECT seq, ts, type, entity_id, channel, actor_id, actor_name, vis_from_id, vis_to_id, payload
+			   FROM events
+			  WHERE seq > ?1
+			  ORDER BY seq ASC
+			  LIMIT 500`,
+		);
+		const out: BusEventRow[] = [];
+		while (out.length < limit) {
+			const rows = stmt.all(cursor);
+			if (rows.length === 0) break;
+			for (const r of rows) {
+				cursor = Number(r.seq);
+				const ev: BusEventRow = {
+					seq: cursor,
+					ts: r.ts,
+					type: r.type as EventType,
+					entity_id: r.entity_id,
+					channel: r.channel ?? null,
+					actor_id: r.actor_id ?? null,
+					actor_name: r.actor_name ?? null,
+					vis_from_id: r.vis_from_id ?? null,
+					vis_to_id: r.vis_to_id ?? null,
+					payload: parseJsonObject(r.payload),
+				};
+				if (!eventVisibleTo(ev, options.visibleToId)) continue;
+				if (!eventMatchesTypes(ev.type, options.types)) continue;
+				if (normChannel && !channelMatchesPrefix(ev.channel, normChannel)) continue;
+				out.push(ev);
+				if (out.length >= limit) break;
+			}
+			if (rows.length < 500) break;
+		}
+		return out;
+	}
+
+	async latestEventSeq(): Promise<number> {
+		const row = this.db.prepare<{ m: number | null }>("SELECT MAX(seq) AS m FROM events").get();
+		return Number(row?.m ?? 0);
 	}
 
 	async poll(
@@ -1039,7 +1236,16 @@ export class SqliteBusStore implements BusStore {
 					JSON.stringify(meta),
 				);
 			const id = Number(res.lastInsertRowid);
-			return this.getTaskSync(id)!;
+			const created = this.getTaskSync(id)!;
+			this.emitEventSync({
+				ts: now,
+				type: "task.created",
+				entityId: id,
+				channel: created.channel,
+				actor: me,
+				payload: { id, title: created.title, status: created.status, epoch: created.epoch, needs: created.needs },
+			});
+			return created;
 		});
 	}
 
@@ -1122,7 +1328,16 @@ export class SqliteBusStore implements BusStore {
 				}
 				return null;
 			}
-			return this.getTaskSync(candidate.id)!;
+			const claimed = this.getTaskSync(candidate.id)!;
+			this.emitEventSync({
+				ts: nowIso,
+				type: "task.claimed",
+				entityId: claimed.id,
+				channel: claimed.channel,
+				actor: me,
+				payload: { id: claimed.id, title: claimed.title, status: claimed.status, epoch: claimed.epoch },
+			});
+			return claimed;
 		});
 	}
 
@@ -1180,10 +1395,18 @@ export class SqliteBusStore implements BusStore {
 		nowMs = Date.now(),
 	): Promise<TaskRow> {
 		const cleanResult = validateTaskResult(result);
-		return this.updateClaimedTaskSync(id, epoch, me, nowMs, (_task, nowIso) => {
+		return this.updateClaimedTaskSync(id, epoch, me, nowMs, (task, nowIso) => {
 			this.db
 				.prepare("UPDATE tasks SET status = 'completed', lease_expires_at = NULL, result = ?2, updated_at = ?3 WHERE id = ?1")
 				.run(id, cleanResult, nowIso);
+			this.emitEventSync({
+				ts: nowIso,
+				type: "task.completed",
+				entityId: id,
+				channel: task.channel,
+				actor: me,
+				payload: { id, title: task.title, status: "completed", epoch: task.epoch, result: cleanResult },
+			});
 		});
 	}
 
@@ -1195,10 +1418,18 @@ export class SqliteBusStore implements BusStore {
 		nowMs = Date.now(),
 	): Promise<TaskRow> {
 		const cleanResult = validateTaskResult(result);
-		return this.updateClaimedTaskSync(id, epoch, me, nowMs, (_task, nowIso) => {
+		return this.updateClaimedTaskSync(id, epoch, me, nowMs, (task, nowIso) => {
 			this.db
 				.prepare("UPDATE tasks SET status = 'failed', lease_expires_at = NULL, result = ?2, updated_at = ?3 WHERE id = ?1")
 				.run(id, cleanResult, nowIso);
+			this.emitEventSync({
+				ts: nowIso,
+				type: "task.failed",
+				entityId: id,
+				channel: task.channel,
+				actor: me,
+				payload: { id, title: task.title, status: "failed", epoch: task.epoch, result: cleanResult },
+			});
 		});
 	}
 
@@ -1208,7 +1439,7 @@ export class SqliteBusStore implements BusStore {
 		me: { id: string; name: string },
 		nowMs = Date.now(),
 	): Promise<TaskRow> {
-		return this.updateClaimedTaskSync(id, epoch, me, nowMs, (_task, nowIso) => {
+		return this.updateClaimedTaskSync(id, epoch, me, nowMs, (task, nowIso) => {
 			this.db
 				.prepare(
 					`UPDATE tasks
@@ -1217,6 +1448,14 @@ export class SqliteBusStore implements BusStore {
 					  WHERE id = ?1`,
 				)
 				.run(id, nowIso);
+			this.emitEventSync({
+				ts: nowIso,
+				type: "task.released",
+				entityId: id,
+				channel: task.channel,
+				actor: me,
+				payload: { id, title: task.title, status: "open", epoch: task.epoch },
+			});
 		});
 	}
 
@@ -1244,6 +1483,14 @@ export class SqliteBusStore implements BusStore {
 					  WHERE id = ?1`,
 				)
 				.run(id, JSON.stringify(nextMeta), nowIso);
+			this.emitEventSync({
+				ts: nowIso,
+				type: "task.held",
+				entityId: id,
+				channel: task.channel,
+				actor: me,
+				payload: { id, title: task.title, status: "waiting_human", epoch: task.epoch + 1, prompt },
+			});
 		});
 	}
 
@@ -1290,7 +1537,16 @@ export class SqliteBusStore implements BusStore {
 					  WHERE id = ?1 AND status = 'waiting_human'`,
 				)
 				.run(id, ownerId, ownerName, expiresIso, JSON.stringify(nextMeta), nowIso);
-			return this.getTaskSync(id)!;
+			const updated = this.getTaskSync(id)!;
+			this.emitEventSync({
+				ts: nowIso,
+				type: "task.approved",
+				entityId: id,
+				channel: updated.channel,
+				actor: me,
+				payload: { id, title: updated.title, status: updated.status, epoch: updated.epoch, note },
+			});
+			return updated;
 		});
 	}
 
@@ -1348,11 +1604,20 @@ export class SqliteBusStore implements BusStore {
 					)
 					.run(id, cleanResult, JSON.stringify(nextMeta), nowIso);
 			}
-			return this.getTaskSync(id)!;
+			const updated = this.getTaskSync(id)!;
+			this.emitEventSync({
+				ts: nowIso,
+				type: "task.rejected",
+				entityId: id,
+				channel: updated.channel,
+				actor: me,
+				payload: { id, title: updated.title, status: updated.status, epoch: updated.epoch, note, reopen },
+			});
+			return updated;
 		});
 	}
 
-	async cancelTask(id: number, _me: { id: string; name: string }): Promise<TaskRow> {
+	async cancelTask(id: number, me: { id: string; name: string }): Promise<TaskRow> {
 		const nowIso = canonicalIso();
 		return this.runImmediateSync(() => {
 			const task = this.getTaskSync(id);
@@ -1369,7 +1634,16 @@ export class SqliteBusStore implements BusStore {
 					  WHERE id = ?1`,
 				)
 				.run(id, nowIso);
-			return this.getTaskSync(id)!;
+			const updated = this.getTaskSync(id)!;
+			this.emitEventSync({
+				ts: nowIso,
+				type: "task.cancelled",
+				entityId: id,
+				channel: updated.channel,
+				actor: me,
+				payload: { id, title: updated.title, status: "cancelled", epoch: updated.epoch },
+			});
+			return updated;
 		});
 	}
 
@@ -1458,6 +1732,11 @@ export class SqliteBusStore implements BusStore {
 			}
 		}
 
+		const schedMeta: Record<string, unknown> = { ...(options.meta ?? {}) };
+		const cleanData = validateMessageData(options.data !== undefined ? options.data : schedMeta.data);
+		if (cleanData !== undefined) schedMeta.data = cleanData;
+		else delete schedMeta.data;
+
 		return this.runImmediateSync(() => {
 			const res = this.db
 				.prepare(
@@ -1476,7 +1755,7 @@ export class SqliteBusStore implements BusStore {
 					replyTo,
 					channel,
 					JSON.stringify(labels),
-					JSON.stringify(options.meta ?? {}),
+					JSON.stringify(schedMeta),
 				);
 			return this.getScheduledSync(Number(res.lastInsertRowid))!;
 		});
@@ -1617,7 +1896,29 @@ export class SqliteBusStore implements BusStore {
 						   FROM messages WHERE id = ?1`,
 					)
 					.get(newId);
-				if (rawMsg) delivered.push(toMessageRow(rawMsg));
+				if (rawMsg) {
+					const row = toMessageRow(rawMsg);
+					this.emitEventSync({
+						ts: nowIso,
+						type: "message.created",
+						entityId: row.id,
+						channel: row.channel ?? null,
+						actor: { id: row.from_id, name: row.from_name },
+						visFromId: row.from_id,
+						visToId: row.to_id,
+						payload: {
+							id: row.id,
+							kind: row.kind,
+							to_id: row.to_id,
+							reply_to: row.reply_to,
+							thread_id: row.thread_id ?? row.id,
+							labels: row.labels ?? {},
+							text: row.text,
+							meta: sanitizeMetaForEvent(row.meta),
+						},
+					});
+					delivered.push(row);
+				}
 			}
 			return delivered;
 		});
@@ -1651,12 +1952,14 @@ export class SqliteBusStore implements BusStore {
 					  WHERE status IN ('delivered', 'cancelled', 'failed') AND deliver_at < ?1`,
 				)
 				.run(cutoff);
+			const evRes = this.db.prepare("DELETE FROM events WHERE ts < ?1").run(cutoff);
 			return {
 				messages: Number(msgRes.changes ?? 0),
 				tasks: removedTasks,
 				scheduled: Number(schedRes.changes ?? 0),
 				reactions: Math.max(0, rxBefore - rxAfter),
 				blobs: 0,
+				events: Number(evRes.changes ?? 0),
 			};
 		});
 	}

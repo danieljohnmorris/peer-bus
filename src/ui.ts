@@ -779,7 +779,7 @@ async function computeSnapshot(store: BusStore, url: URL) {
 
 	const revSource = JSON.stringify({
 		s: sessions.map((x) => [x.id, x.status, x.label, x.channels]),
-		m: messages.map((x) => x.id),
+		m: messages.map((x) => [x.id, x.labels ?? {}]),
 		r: reactions,
 		t: allTasks.map((x) => [x.id, x.status, x.epoch, x.updated_at]),
 		sc: scheduled.map((x) => [x.id, x.status, x.deliver_at]),
@@ -813,7 +813,7 @@ async function computeLightweightRevision(store: BusStore): Promise<string> {
 	const src = JSON.stringify({
 		stats,
 		s: sessions.map((x) => [x.id, x.status, x.label, x.channels]),
-		m: messages.map((x) => x.id),
+		m: messages.map((x) => [x.id, x.labels ?? {}]),
 		r: reactions,
 		t: tasks.map((x) => [x.id, x.status, x.epoch, x.updated_at]),
 		sc: scheduled.map((x) => [x.id, x.status, x.deliver_at]),

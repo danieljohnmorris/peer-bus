@@ -31,7 +31,7 @@ describeLivePg("Real Postgres integration suite (PEER_BUS_TEST_PG_URL)", () => {
 		const admin = new SQLCtor(pgUrl!);
 		try {
 			await admin.unsafe(
-				"TRUNCATE bus.reactions, bus.scheduled_messages, bus.tasks, bus.cursors, bus.messages, bus.sessions RESTART IDENTITY CASCADE",
+				"TRUNCATE bus.events, bus.reactions, bus.scheduled_messages, bus.tasks, bus.cursors, bus.messages, bus.sessions RESTART IDENTITY CASCADE",
 			);
 		} finally {
 			await admin.close();
@@ -141,5 +141,55 @@ describeLivePg("Real Postgres integration suite (PEER_BUS_TEST_PG_URL)", () => {
 		} finally {
 			await Promise.all([c1.close(), c2.close()]);
 		}
+	});
+
+	test("CAS message labels, structured data, single-CTE heartbeat transitions, and events stream work on real Postgres", async () => {
+		const alice = { id: "pg-ev-a", name: "alice@ci#1", host: "ci", agent: "claude-code" };
+		const bob = { id: "pg-ev-b", name: "bob@ci#2", host: "ci", agent: "codex" };
+		const charlie = { id: "pg-ev-c", name: "charlie@ci#3", host: "ci", agent: "agy" };
+
+		await store.heartbeat(alice, { status: "idle" });
+		await store.heartbeat(alice, { status: "idle" });
+		await store.heartbeat(alice); // steady beat -> 0 extra events
+		await store.heartbeat(alice, { status: "busy" });
+		await store.setStatus(alice.id, "busy"); // same status -> 0 extra events
+		await store.setStatus(alice.id, "idle");
+
+		const statusEvents = await store.listEvents({ sinceSeq: 0, types: ["session.status_changed"] });
+		expect(statusEvents.map((e) => e.payload.status)).toEqual(["idle", "busy", "idle"]);
+
+		await store.heartbeat(bob, { status: "idle" });
+		const sent = await store.send(alice, "#triage", "note", "Investigate latency", {
+			labels: { status: "open" },
+			data: { severity: 2, endpoints: ["/v1/login"] },
+		});
+		const loaded = await store.getMessage(sent.id);
+		expect(loaded?.meta.data).toEqual({ severity: 2, endpoints: ["/v1/login"] });
+
+		// Atomic CAS label updates under contention
+		const c1 = new PostgresBusStore(pgUrl, undefined, undefined, { maxConnections: 1 });
+		const c2 = new PostgresBusStore(pgUrl, undefined, undefined, { maxConnections: 1 });
+		try {
+			const settled = await Promise.allSettled([
+				c1.updateMessageLabels(sent.id, alice, { set: { status: "claimed", owner: "alice" }, ifMatch: { status: "open" } }),
+				c2.updateMessageLabels(sent.id, bob, { set: { status: "claimed", owner: "bob" }, ifMatch: { status: "open" } }),
+			]);
+			expect(settled.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+			expect(settled.filter((r) => r.status === "rejected")).toHaveLength(1);
+		} finally {
+			await Promise.all([c1.close(), c2.close()]);
+		}
+
+		// DM isolation in listEvents
+		await store.send(alice, bob.id, "note", "secret pg dm");
+		const publicEvents = await store.listEvents({ sinceSeq: 0, types: ["message"] });
+		expect(publicEvents.some((e) => e.payload.text === "secret pg dm")).toBe(false);
+		const charlieEvents = await store.listEvents({ sinceSeq: 0, types: ["message"], visibleToId: charlie.id });
+		expect(charlieEvents.some((e) => e.payload.text === "secret pg dm")).toBe(false);
+		const bobEvents = await store.listEvents({ sinceSeq: 0, types: ["message"], visibleToId: bob.id });
+		expect(bobEvents.some((e) => e.payload.text === "secret pg dm")).toBe(true);
+
+		const latest = await store.latestEventSeq();
+		expect(latest).toBeGreaterThan(0);
 	});
 });

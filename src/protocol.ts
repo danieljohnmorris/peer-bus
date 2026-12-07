@@ -85,9 +85,19 @@ export interface SendRequest {
 	replyTo?: number;
 	channel?: string;
 	labels?: Record<string, string>;
+	data?: Record<string, unknown>;
 	attachments?: AttachmentMeta[];
 	deliverInSeconds?: number;
 	deliverAt?: string;
+}
+
+export interface LabelMsgRequest {
+	t: "label_msg";
+	n: number;
+	messageId: number;
+	set?: Record<string, string>;
+	unset?: string[];
+	ifMatch?: Record<string, string | null>;
 }
 
 export interface InboxRequest {
@@ -159,6 +169,7 @@ export interface ScheduleRequest {
 	replyTo?: number;
 	channel?: string;
 	labels?: Record<string, string>;
+	data?: Record<string, unknown>;
 	deliverInSeconds?: number;
 	deliverAt?: string;
 	status?: ScheduledStatus | "all";
@@ -176,6 +187,7 @@ export interface ReactRequest {
 /** Everything a session asks for and waits on, as opposed to fire-and-forget. */
 export type RequestMessage =
 	| SendRequest
+	| LabelMsgRequest
 	| InboxRequest
 	| SessionsRequest
 	| WatchRequest
@@ -210,6 +222,7 @@ export interface WireMessage {
 	channel?: string | null;
 	thread_id?: number | null;
 	labels?: Record<string, string>;
+	data?: Record<string, unknown> | null;
 	text: string;
 }
 
