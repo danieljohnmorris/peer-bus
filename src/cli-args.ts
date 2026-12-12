@@ -25,6 +25,8 @@ export const CLI_BOOLEAN_FLAGS = new Set([
 	"purge",
 	"help",
 	"allow-remote",
+	"supervisor",
+	"trust-tailscale",
 	"open",
 	"remove",
 	"allow-sensitive",
@@ -33,7 +35,7 @@ export const CLI_BOOLEAN_FLAGS = new Set([
 	"once",
 ]);
 
-export const CLI_MULTI_FLAGS = new Set(["label", "attach", "unset", "if-label"]);
+export const CLI_MULTI_FLAGS = new Set(["label", "attach", "unset", "if-label", "allow-user"]);
 
 export function parseCliArgs(argv: string[]): ParsedCliArgs {
 	const positional: string[] = [];

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "vitest";
 import { spawn, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { Readable } from "node:stream";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -36,12 +37,27 @@ interface MockHttpResult {
 async function invokeUi(
 	handler: UiRequestHandler,
 	path: string,
-	options: { method?: string; headers?: Record<string, string> } = {},
+	options: {
+		method?: string;
+		headers?: Record<string, string>;
+		body?: string | Buffer;
+		remoteAddress?: string;
+	} = {},
 ): Promise<MockHttpResult> {
-	const req = new EventEmitter() as unknown as IncomingMessage;
+	const rawBody =
+		options.body === undefined
+			? undefined
+			: typeof options.body === "string"
+				? Buffer.from(options.body, "utf8")
+				: options.body;
+	const stream = Readable.from(rawBody ? [rawBody] : []);
+	const req = stream as unknown as IncomingMessage;
 	req.method = options.method ?? "GET";
 	req.url = path;
 	req.headers = { host: "127.0.0.1:4173", ...normalizeHeaders(options.headers ?? {}) };
+	if (options.remoteAddress !== undefined) {
+		(req as unknown as { socket: { remoteAddress: string } }).socket = { remoteAddress: options.remoteAddress };
+	}
 
 	let status = 200;
 	const headers: Record<string, string> = {};
@@ -282,6 +298,17 @@ describe("Local Web Inspector (peer-bus ui, FR-18..FR-21)", () => {
 				const fav = await invokeUi(handler, "/favicon.ico");
 				expect(fav.status).toBe(204);
 
+				const manifest = await invokeUi(handler, "/manifest.json");
+				expect(manifest.status).toBe(200);
+				expect(manifest.headers["content-type"]).toContain("application/manifest+json");
+				expect(manifest.body).not.toMatch(/https?:\/\//i);
+				expect(JSON.parse(manifest.body).display).toBe("standalone");
+
+				const icon = await invokeUi(handler, "/icon.svg");
+				expect(icon.status).toBe(200);
+				expect(icon.headers["content-type"]).toContain("image/svg+xml");
+				expect(icon.body).not.toMatch(/https?:\/\//i);
+
 				const css = await invokeUi(handler, "/app.css");
 				expect(css.status).toBe(200);
 				expect(css.headers["content-type"]).toContain("text/css");
@@ -503,9 +530,14 @@ describe("Local Web Inspector (peer-bus ui, FR-18..FR-21)", () => {
 				}
 				const messagesGrid = new FakeElement("div", "messages-grid");
 				root.appendChild(messagesGrid);
-				for (const tab of ["messages", "tasks", "scheduled", "roster"]) {
-					const btn = new FakeElement("button", tab === "messages" ? "tab-btn active" : "tab-btn");
+				for (const tab of ["inbox", "apps", "tasks", "messages"]) {
+					const btn = new FakeElement("button", tab === "inbox" ? "tab-btn active" : "tab-btn");
 					btn.dataset.tab = tab;
+					root.appendChild(btn);
+				}
+				for (const view of ["inbox", "tasks", "scheduled", "messages"]) {
+					const btn = new FakeElement("button", view === "inbox" ? "nav-item active" : "nav-item");
+					btn.dataset.view = view;
 					root.appendChild(btn);
 				}
 
@@ -549,9 +581,12 @@ describe("Local Web Inspector (peer-bus ui, FR-18..FR-21)", () => {
 						documentElement: docEl,
 						getElementById: (id: string) => byId.get(id) ?? null,
 						createElement: (tag: string) => new FakeElement(tag),
+						createElementNS: (_ns: string, tag: string) => new FakeElement(tag),
 						querySelector: (sel: string) => root.querySelector(sel),
 						querySelectorAll: (sel: string) => root.querySelectorAll(sel),
 					},
+					setTimeout,
+					clearTimeout,
 					fetch: async (url: string) => {
 						fetchedUrls.push(url);
 						const res = await invokeUi(handler, url);
@@ -585,14 +620,17 @@ describe("Local Web Inspector (peer-bus ui, FR-18..FR-21)", () => {
 				expect(sandbox.__xss).toBeUndefined();
 				expect(byId.get("backend-badge")!.textContent).toBe("sqlite");
 				expect(byId.get("roster-count")!.textContent).toBe("2");
-				expect(byId.get("roster-list")!.childNodes).toHaveLength(2);
-				expect(byId.get("mobile-roster-list")!.childNodes).toHaveLength(2);
+				expect(byId.get("roster-list")!.textContent).toContain("building auth");
+				expect(byId.get("roster-list")!.textContent).toContain("reviewing PR");
+				expect(byId.get("mobile-roster-list")!.textContent).toContain("building auth");
 				expect(byId.get("channel-list")!.textContent).toContain("#auth/api");
 				expect(byId.get("channel-list")!.textContent).toContain("#dev");
 				expect(byId.get("message-list")!.textContent).toContain("<script>window.__xss=1</script>");
 				expect(byId.get("message-list")!.textContent).toContain("ack 2");
 				expect(byId.get("message-list")!.textContent).toContain("eyes 1");
 				expect(byId.get("scheduled-count")!.textContent).toBe("1");
+				// Read-only mode hides supervisor composer
+				expect(byId.get("steer-dock")!.classList.contains("hidden")).toBe(true);
 
 				// 4 disjoint task buckets rendered
 				const taskCols = byId.get("task-board")!.childNodes;
@@ -629,7 +667,8 @@ describe("Local Web Inspector (peer-bus ui, FR-18..FR-21)", () => {
 
 				fetchedUrls.length = 0;
 				sseInstance!.onopen?.();
-				expect(byId.get("sse-dot")!.textContent).toBe("live");
+				expect(byId.get("conn-host")!.textContent).toBe("live");
+				expect(byId.get("sse-dot")!.classList.contains("status-live")).toBe(true);
 				for (const fn of sseInstance!.listeners.get("changed") ?? []) fn();
 				await new Promise((r) => setTimeout(r, 30));
 				expect(fetchedUrls.some((u) => u.includes("channel=auth") && u.includes("label=kind%3Dbug") && u.includes("search=xss"))).toBe(true);
@@ -861,4 +900,305 @@ describe("Local Web Inspector (peer-bus ui, FR-18..FR-21)", () => {
 			await store.close();
 		}
 	});
+
+	test("--supervisor refuses unauthenticated remote bind and enforces Tailscale, token cookie, CSRF, and 64KB limits", async () => {
+		const dir = makeTempDir("peer-bus-ui-sec-");
+		const store = new SqliteBusStore(join(dir, "bus.sqlite"));
+		await store.migrate();
+		try {
+			// Refuses --supervisor on non-loopback host without --token or --trust-tailscale
+			await expect(
+				startUiServer(store, { host: "0.0.0.0", port: 0, allowRemote: true, supervisor: true }),
+			).rejects.toThrow(/without --token or --trust-tailscale/);
+
+			// Tailscale mode: accepts *.ts.net Host, requires loopback socket + Tailscale-User-Login + allowUsers
+			const tsHandler = createUiHandler(store, {
+				host: "127.0.0.1",
+				supervisor: true,
+				trustTailscale: true,
+				allowUsers: ["dan@example.com"],
+			});
+			try {
+				const badHost = await invokeUi(tsHandler, "/api/snapshot", {
+					headers: { Host: "evil.example", "Tailscale-User-Login": "dan@example.com" },
+				});
+				expect(badHost.status).toBe(403);
+
+				const missingUser = await invokeUi(tsHandler, "/api/snapshot", {
+					headers: { Host: "hades.tailnet.ts.net" },
+				});
+				expect(missingUser.status).toBe(401);
+
+				const wrongUser = await invokeUi(tsHandler, "/api/snapshot", {
+					headers: { Host: "hades.tailnet.ts.net", "Tailscale-User-Login": "other@example.com" },
+				});
+				expect(wrongUser.status).toBe(403);
+
+				// Spoofed Tailscale header from non-loopback socket MUST be rejected
+				const spoofed = await invokeUi(tsHandler, "/api/snapshot", {
+					headers: { Host: "hades.tailnet.ts.net", "Tailscale-User-Login": "dan@example.com" },
+					remoteAddress: "192.168.1.50",
+				});
+				expect(spoofed.status).toBe(401);
+
+				// Valid Tailscale Serve loopback request succeeds and exposes actor + tailscale_host
+				const okTs = await invokeUi(tsHandler, "/api/snapshot", {
+					headers: { Host: "hades.tailnet.ts.net", "Tailscale-User-Login": "Dan@Example.com" },
+					remoteAddress: "127.0.0.1",
+				});
+				expect(okTs.status).toBe(200);
+				const tsSnap = JSON.parse(okTs.body) as {
+					supervisor: boolean;
+					actor: { name: string; via: string };
+					tailscale_host: string;
+				};
+				expect(tsSnap.supervisor).toBe(true);
+				expect(tsSnap.actor.name).toBe("Dan@Example.com");
+				expect(tsSnap.actor.via).toBe("tailscale");
+				expect(tsSnap.tailscale_host).toBe("hades.tailnet.ts.net");
+			} finally {
+				tsHandler.close();
+			}
+
+			// Token mode: static shell allowed, /api/* requires Bearer or HttpOnly cookie, CSRF + body cap enforced
+			const tokenHandler = createUiHandler(store, {
+				host: "127.0.0.1",
+				supervisor: true,
+				token: "s3cr3t-test-token",
+			});
+			try {
+				expect((await invokeUi(tokenHandler, "/")).status).toBe(200);
+				expect((await invokeUi(tokenHandler, "/api/snapshot")).status).toBe(401);
+
+				// Bearer auth works
+				const bearerOk = await invokeUi(tokenHandler, "/api/snapshot", {
+					headers: { Authorization: "Bearer s3cr3t-test-token" },
+				});
+				expect(bearerOk.status).toBe(200);
+
+				// Bad token -> 401
+				const badAuth = await invokeUi(tokenHandler, "/api/auth", {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({ token: "wrong" }),
+				});
+				expect(badAuth.status).toBe(401);
+
+				// Good token -> sets HttpOnly; SameSite=Strict; Secure (with X-Forwarded-Proto: https)
+				const login = await invokeUi(tokenHandler, "/api/auth", {
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						"X-Forwarded-Proto": "https",
+					},
+					body: JSON.stringify({ token: "s3cr3t-test-token" }),
+				});
+				expect(login.status).toBe(200);
+				const setCookie = login.headers["set-cookie"] ?? "";
+				expect(setCookie).toContain("peer_bus_ui_session=");
+				expect(setCookie).toContain("HttpOnly");
+				expect(setCookie).toContain("SameSite=Strict");
+				expect(setCookie).toContain("Secure");
+				const cookiePair = setCookie.split(";")[0]!;
+
+				// Cookie authenticates GET /api/snapshot
+				const cookieOk = await invokeUi(tokenHandler, "/api/snapshot", {
+					headers: { Cookie: cookiePair },
+				});
+				expect(cookieOk.status).toBe(200);
+
+				// CSRF checks: cross-site Sec-Fetch-Site -> 403
+				const crossSite = await invokeUi(tokenHandler, "/api/send", {
+					method: "POST",
+					headers: {
+						Cookie: cookiePair,
+						"Content-Type": "application/json",
+						"Sec-Fetch-Site": "cross-site",
+					},
+					body: JSON.stringify({ to: "all", text: "nope" }),
+				});
+				expect(crossSite.status).toBe(403);
+
+				// CSRF checks: mismatched Origin -> 403
+				const badOrigin = await invokeUi(tokenHandler, "/api/send", {
+					method: "POST",
+					headers: {
+						Cookie: cookiePair,
+						"Content-Type": "application/json",
+						Origin: "http://evil.example",
+					},
+					body: JSON.stringify({ to: "all", text: "nope" }),
+				});
+				expect(badOrigin.status).toBe(403);
+
+				// Non-JSON Content-Type -> 415
+				const badCt = await invokeUi(tokenHandler, "/api/send", {
+					method: "POST",
+					headers: {
+						Cookie: cookiePair,
+						"Content-Type": "application/x-www-form-urlencoded",
+					},
+					body: "to=all&text=form",
+				});
+				expect(badCt.status).toBe(415);
+
+				// Oversized JSON body (> 64 KB) -> 413
+				const huge = await invokeUi(tokenHandler, "/api/send", {
+					method: "POST",
+					headers: {
+						Cookie: cookiePair,
+						"Content-Type": "application/json",
+					},
+					body: JSON.stringify({ to: "all", text: "x".repeat(70_000) }),
+				});
+				expect(huge.status).toBe(413);
+
+				// Logout clears cookie
+				const logout = await invokeUi(tokenHandler, "/api/logout", {
+					method: "POST",
+					headers: { Cookie: cookiePair, "Content-Type": "application/json" },
+					body: "{}",
+				});
+				expect(logout.status).toBe(200);
+				expect(logout.headers["set-cookie"]).toContain("Max-Age=0");
+			} finally {
+				tokenHandler.close();
+			}
+		} finally {
+			await store.close();
+		}
+	});
+
+	for (const backend of ["sqlite", "md"] as const) {
+		test(`--supervisor POST write routes (send, tasks, approve+wake, reject, release, schedule, react, events/recent) work on ${backend}`, async () => {
+			const dir = makeTempDir(`peer-bus-ui-sup-${backend}-`);
+			const store = backend === "sqlite" ? new SqliteBusStore(join(dir, "bus.sqlite")) : new MarkdownBusStore(dir);
+			await store.migrate();
+			const worker = { id: "worker-1", name: "earwig@h#1111", host: "h", agent: "omp", cwd: "/tmp/earwig" };
+			await store.heartbeat(worker, { status: "working", label: "Unified Earwig mockups" });
+
+			const handler = createUiHandler(store, { host: "127.0.0.1", supervisor: true, pollIntervalMs: 80 });
+			const jsonHeaders = {
+				"Content-Type": "application/json",
+				Origin: "http://127.0.0.1:4173",
+				"Sec-Fetch-Site": "same-origin",
+			};
+			try {
+				// 1. POST /api/send
+				const sendRes = await invokeUi(handler, "/api/send", {
+					method: "POST",
+					headers: jsonHeaders,
+					body: JSON.stringify({ to: worker.id, kind: "steer", text: "Tighten mobile header", channel: "earwig" }),
+				});
+				expect(sendRes.status).toBe(201);
+				const sendJson = JSON.parse(sendRes.body) as { ok: boolean; id: number };
+				expect(sendJson.ok).toBe(true);
+				expect(sendJson.id).toBeGreaterThan(0);
+
+				// 2. POST /api/react (add & remove)
+				const reactAdd = await invokeUi(handler, "/api/react", {
+					method: "POST",
+					headers: jsonHeaders,
+					body: JSON.stringify({ messageId: sendJson.id, reaction: "ack" }),
+				});
+				expect(reactAdd.status).toBe(200);
+				const rxMap1 = await store.listReactions([sendJson.id]);
+				expect(rxMap1[sendJson.id]?.some((r) => r.reaction === "ack")).toBe(true);
+
+				const reactDel = await invokeUi(handler, "/api/react", {
+					method: "POST",
+					headers: jsonHeaders,
+					body: JSON.stringify({ messageId: sendJson.id, reaction: "ack", remove: true }),
+				});
+				expect(reactDel.status).toBe(200);
+				const rxMap2 = await store.listReactions([sendJson.id]);
+				expect(rxMap2[sendJson.id] ?? []).toHaveLength(0);
+
+				// 3. POST /api/tasks
+				const taskRes = await invokeUi(handler, "/api/tasks", {
+					method: "POST",
+					headers: jsonHeaders,
+					body: JSON.stringify({ title: "Build prototype", channel: "earwig", body: "Local only" }),
+				});
+				expect(taskRes.status).toBe(201);
+				const t1 = (JSON.parse(taskRes.body) as { task: { id: number; epoch: number } }).task;
+
+				// Claim & hold as worker, then POST /api/tasks/:id/approve + verify wakeup steer delivered
+				const claimed = await store.claimTask(worker, { id: t1.id });
+				const held = await store.holdTask(t1.id, claimed!.epoch, worker, "Ready to build prototype?");
+				expect(held.status).toBe("waiting_human");
+
+				const appRes = await invokeUi(handler, `/api/tasks/${t1.id}/approve`, {
+					method: "POST",
+					headers: jsonHeaders,
+					body: JSON.stringify({ note: "go ahead" }),
+				});
+				expect(appRes.status).toBe(200);
+				const appJson = JSON.parse(appRes.body) as {
+					task: { status: string; epoch: number };
+					notified_message_id: number | null;
+				};
+				expect(appJson.task.status).toBe("claimed");
+				expect(appJson.task.epoch).toBe(held.epoch + 1);
+				expect(appJson.notified_message_id).toBeGreaterThan(0);
+
+				// 4. POST /api/tasks/:id/release releases claimed task back to open
+				const relRes = await invokeUi(handler, `/api/tasks/${t1.id}/release`, {
+					method: "POST",
+					headers: jsonHeaders,
+					body: JSON.stringify({ epoch: appJson.task.epoch }),
+				});
+				expect(relRes.status).toBe(200);
+				expect((JSON.parse(relRes.body) as { task: { status: string } }).task.status).toBe("open");
+
+				// 5. POST /api/tasks/:id/reject (reopen: true -> open, then reopen: false -> failed)
+				const c2 = await store.claimTask(worker, { id: t1.id });
+				await store.holdTask(t1.id, c2!.epoch, worker, "Second gate?");
+				const rejReopen = await invokeUi(handler, `/api/tasks/${t1.id}/reject`, {
+					method: "POST",
+					headers: jsonHeaders,
+					body: JSON.stringify({ reopen: true, note: "revise first" }),
+				});
+				expect(rejReopen.status).toBe(200);
+				expect((JSON.parse(rejReopen.body) as { task: { status: string } }).task.status).toBe("open");
+
+				const c3 = await store.claimTask(worker, { id: t1.id });
+				await store.holdTask(t1.id, c3!.epoch, worker, "Final gate?");
+				const rejFail = await invokeUi(handler, `/api/tasks/${t1.id}/reject`, {
+					method: "POST",
+					headers: jsonHeaders,
+					body: JSON.stringify({ reopen: false, note: "cancel scope" }),
+				});
+				expect(rejFail.status).toBe(200);
+				expect((JSON.parse(rejFail.body) as { task: { status: string } }).task.status).toBe("failed");
+
+				// 6. POST /api/schedule + POST /api/scheduled/:id/cancel
+				const schedRes = await invokeUi(handler, "/api/schedule", {
+					method: "POST",
+					headers: jsonHeaders,
+					body: JSON.stringify({ to: "#earwig", kind: "note", text: "Check build", deliverInSeconds: 600 }),
+				});
+				expect(schedRes.status).toBe(201);
+				const schedId = (JSON.parse(schedRes.body) as { scheduled: { id: number } }).scheduled.id;
+				const cancelSched = await invokeUi(handler, `/api/scheduled/${schedId}/cancel`, {
+					method: "POST",
+					headers: jsonHeaders,
+					body: "{}",
+				});
+				expect(cancelSched.status).toBe(200);
+				expect((JSON.parse(cancelSched.body) as { scheduled: { status: string } }).scheduled.status).toBe("cancelled");
+
+				// 7. GET /api/events/recent returns recorded bus.events
+				const evRes = await invokeUi(handler, "/api/events/recent?since=0&limit=50");
+				expect(evRes.status).toBe(200);
+				const evJson = JSON.parse(evRes.body) as { latest_seq: number; events: { type: string }[] };
+				expect(evJson.latest_seq).toBeGreaterThan(0);
+				expect(evJson.events.some((e) => e.type === "task.approved")).toBe(true);
+				expect(evJson.events.some((e) => e.type === "task.released")).toBe(true);
+			} finally {
+				handler.close();
+				await store.close();
+			}
+		});
+	}
 });

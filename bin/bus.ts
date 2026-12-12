@@ -465,7 +465,7 @@ const USAGE = [
 	"  tasks renew|complete|fail|release <id> --epoch <n> [<text|->]",
 	"  tasks hold <id> --epoch <n> --reason <text> | tasks approve|reject <id> [--note <text>] [--reopen] [--force]",
 	"  tasks run [<id>] [--channel <ch>] [--label k=v] [--lease 15m] -- <command...>",
-	"  ui [--port 4173] [--host 127.0.0.1] [--allow-remote] [--open]",
+	"  ui [--port 4173] [--host 127.0.0.1] [--supervisor] [--trust-tailscale] [--allow-user <login>] [--token <secret>] [--allow-remote] [--open]",
 	"  migrate | stats",
 	"  prune [--days n]         old messages, unreferenced terminal tasks, and gone sessions",
 	"",
@@ -974,7 +974,26 @@ async function main(argv: string[]): Promise<number> {
 			}
 			const host = flagString(args, "host") ?? "127.0.0.1";
 			const allowRemote = Boolean(args.flags["allow-remote"]);
-			const handle = await startUiServer(bus, { host, port, allowRemote });
+			const supervisor = Boolean(args.flags.supervisor);
+			const trustTailscale = Boolean(args.flags["trust-tailscale"]);
+			const rawUsers = [
+				...flagList(args, "allow-user"),
+				...(process.env.PEER_BUS_UI_ALLOW_USER ? [process.env.PEER_BUS_UI_ALLOW_USER] : []),
+			];
+			const allowUsers = rawUsers
+				.flatMap((entry) => entry.split(","))
+				.map((s) => s.trim())
+				.filter(Boolean);
+			const token = flagString(args, "token") ?? process.env.PEER_BUS_UI_TOKEN?.trim() ?? undefined;
+			const handle = await startUiServer(bus, {
+				host,
+				port,
+				allowRemote,
+				supervisor,
+				trustTailscale,
+				allowUsers,
+				token,
+			});
 			const stopped = new Promise<void>((resolveStop) => {
 				const shutdown = () => {
 					void handle.close().finally(resolveStop);
@@ -982,7 +1001,13 @@ async function main(argv: string[]): Promise<number> {
 				process.once("SIGINT", shutdown);
 				process.once("SIGTERM", shutdown);
 			});
-			console.log(`peer-bus ui listening at ${handle.url} (backend: ${bus.kind}; ctrl-c to stop)`);
+			const modeLabel = supervisor ? "supervisor" : "read-only";
+			const authModes = [
+				...(trustTailscale ? ["tailscale"] : []),
+				...(token ? ["token"] : []),
+			];
+			const authLabel = authModes.length > 0 ? `; auth: ${authModes.join("+")}` : "";
+			console.log(`peer-bus ui listening at ${handle.url} (mode: ${modeLabel}; backend: ${bus.kind}${authLabel}; ctrl-c to stop)`);
 			if (args.flags.open) {
 				const openCmd = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
 				const openArgs = process.platform === "win32" ? ["/c", "start", "", handle.url] : [handle.url];

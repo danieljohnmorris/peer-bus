@@ -1,31 +1,46 @@
 /**
- * Zero-dependency local Web Inspector (`peer-bus ui`) built on `node:http` + SSE.
+ * Zero-dependency Web Inspector & authenticated Supervisor Console (`peer-bus ui`)
+ * built on `node:http` + SSE.
  *
  * Security invariants:
- *   - Defaults strictly to `127.0.0.1`; refuses non-loopback `--host` unless `--allow-remote`
- *   - DNS-rebinding defense: rejects non-loopback `Host` headers with `403` (unless `--allow-remote`)
- *   - Read-only (`GET` / `HEAD` only; all other methods return `405`)
- *   - Strict CSP (`script-src 'self'`, `style-src 'self'`, no inline scripts or inline `style` attrs)
- *   - DOM rendering exclusively via `createElement` + `textContent` + `classList` (zero XSS)
+ *   - Defaults strictly to `127.0.0.1` read-only (`GET` / `HEAD` only; `405` otherwise)
+ *   - Refuses non-loopback `--host` without `--allow-remote`
+ *   - Refuses `--supervisor` on non-loopback `--host` unless `--token` or `--trust-tailscale` is set
+ *   - DNS-rebinding defense: rejects non-loopback `Host` headers with `403`
+ *     (allows `*.ts.net` when `--trust-tailscale` is enabled, or any host with `--allow-remote`)
+ *   - `--trust-tailscale` only trusts `Tailscale-User-Login` when socket peer is loopback (e.g. `tailscale serve`)
+ *   - `--token` accepts `Authorization: Bearer` or `HttpOnly; SameSite=Strict` HMAC cookie via `POST /api/auth`
+ *   - CSRF defense on all `POST` endpoints (`Sec-Fetch-Site`, `Origin` vs `Host`, `application/json`, `<= 64 KB` body)
+ *   - Strict CSP (`script-src 'self'`, `style-src 'self'`, zero inline scripts/styles, zero external URLs)
+ *   - DOM rendering exclusively via `createElement` / `createElementNS` + `textContent` (zero XSS)
  *   - Zero store queries while zero SSE browser clients are connected (protects Neon idle suspend)
  */
-import { createHash } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { INLINE_IMAGE_MIMES, sanitizeAttachmentName } from "./attachments.ts";
 import {
 	BusError,
+	isLeaseActive,
+	localHost,
+	notifyTaskApprovalDecision,
 	parseLabelPairs,
 	taskEffectiveState,
 	type BusStore,
+	type Kind,
 	type MessageFilter,
 	type TaskFilterStatus,
 } from "./store/index.ts";
+import { APP_CSS, APP_JS, ICON_SVG, INDEX_HTML, MANIFEST_JSON } from "./ui-assets.ts";
 
 export interface UiServerOptions {
 	host?: string;
 	port?: number;
 	allowRemote?: boolean;
+	supervisor?: boolean;
+	trustTailscale?: boolean;
+	allowUsers?: string[];
+	token?: string;
 	pollIntervalMs?: number;
 }
 
@@ -43,8 +58,24 @@ export interface UiRequestHandler {
 	close(): void;
 }
 
+interface UiActor {
+	id: string;
+	name: string;
+	via: "local" | "tailscale" | "token";
+}
+
+type CallerResult =
+	| { ok: true; actor: UiActor }
+	| { ok: false; status: 401 | 403; error: string; tokenLoginAllowed: boolean };
+
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
+const LOOPBACK_REMOTE_ADDRS = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
 const LOOPBACK_HOST_HEADER_RE = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i;
+const TS_HOST_HEADER_RE =
+	/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.ts\.net(?::\d+)?$/i;
+const VALID_KINDS = new Set<Kind>(["note", "ask", "reply", "steer"]);
+const SESSION_COOKIE_NAME = "peer_bus_ui_session";
+const MAX_POST_BYTES = 65_536;
 
 const SECURITY_HEADERS: Record<string, string> = {
 	"X-Content-Type-Options": "nosniff",
@@ -58,692 +89,133 @@ export function isLoopbackHost(host: string): boolean {
 	return LOOPBACK_HOSTS.has(host.trim().toLowerCase());
 }
 
-const INDEX_HTML = `<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>peer-bus inspector</title>
-  <link rel="stylesheet" href="/app.css">
-</head>
-<body>
-  <header class="topbar">
-    <div class="brand">
-      <span class="brand-name">peer-bus</span>
-      <span id="backend-badge" class="badge">-</span>
-      <span id="sse-dot" class="status-pill status-connecting">connecting</span>
-    </div>
-    <div class="summary-stats" id="summary-stats"></div>
-    <button type="button" id="theme-toggle" class="btn-ghost" aria-label="Toggle theme">Theme</button>
-  </header>
-
-  <nav class="mobile-tabs" aria-label="Views">
-    <button type="button" class="tab-btn active" data-tab="messages">Messages</button>
-    <button type="button" class="tab-btn" data-tab="tasks">Tasks</button>
-    <button type="button" class="tab-btn" data-tab="scheduled">Scheduled</button>
-    <button type="button" class="tab-btn mobile-only" data-tab="roster">Roster</button>
-  </nav>
-
-  <div class="layout">
-    <aside class="sidebar" id="sidebar-panel">
-      <section class="panel">
-        <div class="panel-head">
-          <h2>Live Roster</h2>
-          <span id="roster-count" class="muted">0</span>
-        </div>
-        <div id="roster-list" class="stack"></div>
-      </section>
-      <section class="panel">
-        <div class="panel-head">
-          <h2>Channels</h2>
-          <button type="button" id="clear-channel" class="btn-link hidden">All</button>
-        </div>
-        <div id="channel-list" class="channel-pills"></div>
-      </section>
-    </aside>
-
-    <main class="main-pane">
-      <section id="view-messages" class="view">
-        <form id="filter-form" class="filter-bar">
-          <input id="filter-channel" type="search" placeholder="channel (e.g. auth)" autocomplete="off">
-          <input id="filter-label" type="search" placeholder="label (k=v)" autocomplete="off">
-          <input id="filter-search" type="search" placeholder="search messages..." autocomplete="off">
-          <button type="submit" class="btn-primary">Filter</button>
-          <button type="button" id="filter-reset" class="btn-ghost">Reset</button>
-        </form>
-        <div class="messages-grid">
-          <div id="message-list" class="stack"></div>
-          <aside id="thread-drawer" class="panel thread-drawer hidden">
-            <div class="panel-head">
-              <h2 id="thread-title">Thread</h2>
-              <button type="button" id="thread-close" class="btn-ghost">Close</button>
-            </div>
-            <div id="thread-messages" class="stack"></div>
-          </aside>
-        </div>
-      </section>
-
-      <section id="view-tasks" class="view hidden">
-        <div class="panel-head">
-          <h2>Task Board</h2>
-          <span id="task-summary" class="muted">0 tasks</span>
-        </div>
-        <div id="approval-strip" class="approval-strip hidden"></div>
-        <div id="task-board" class="task-board"></div>
-      </section>
-
-      <section id="view-scheduled" class="view hidden">
-        <div class="panel-head">
-          <h2>Scheduled Queue</h2>
-          <span id="scheduled-count" class="muted">0</span>
-        </div>
-        <div id="scheduled-list" class="stack"></div>
-      </section>
-
-      <section id="view-roster" class="view hidden">
-        <div class="panel-head">
-          <h2>Live Roster</h2>
-        </div>
-        <div id="mobile-roster-list" class="stack"></div>
-      </section>
-    </main>
-  </div>
-  <script src="/app.js" defer></script>
-</body>
-</html>
-`;
-
-const APP_CSS = `:root {
-  --bg: #0f1115;
-  --surface: #171a21;
-  --surface-2: #1f2430;
-  --border: #2a3040;
-  --text: #e6e9ef;
-  --muted: #939db3;
-  --accent: #6ea8fe;
-  --ok: #3fb950;
-  --warn: #d29922;
-  --err: #f85149;
-  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+function sha256Buf(value: string): Buffer {
+	return createHash("sha256").update(value, "utf8").digest();
 }
-:root.light {
-  --bg: #f6f7f9;
-  --surface: #ffffff;
-  --surface-2: #eef1f6;
-  --border: #d5dce6;
-  --text: #1b2230;
-  --muted: #5a6578;
-  --accent: #1d5fd6;
-  --ok: #1a7f37;
-  --warn: #9a6700;
-  --err: #cf222e;
+
+function constantTimeEquals(a: string, b: string): boolean {
+	return timingSafeEqual(sha256Buf(a), sha256Buf(b));
 }
-* { box-sizing: border-box; }
-html, body {
-  margin: 0;
-  padding: 0;
-  background: var(--bg);
-  color: var(--text);
-  font-family: var(--sans);
-  font-size: 14px;
-  line-height: 1.45;
-  overflow-x: hidden;
+
+function deriveCookieValue(token: string): string {
+	return createHmac("sha256", token).update("peer-bus-ui-session-v1").digest("hex");
 }
-.hidden { display: none !important; }
-.topbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 12px 16px;
-  background: var(--surface);
-  border-bottom: 1px solid var(--border);
+
+function parseCookies(headerValue: string | string[] | undefined): Record<string, string> {
+	const raw = Array.isArray(headerValue) ? headerValue.join("; ") : String(headerValue ?? "");
+	const out: Record<string, string> = {};
+	for (const part of raw.split(";")) {
+		const idx = part.indexOf("=");
+		if (idx <= 0) continue;
+		const k = part.slice(0, idx).trim();
+		const v = part.slice(idx + 1).trim();
+		if (k) out[k] = v;
+	}
+	return out;
 }
-.brand { display: flex; align-items: center; gap: 8px; }
-.brand-name { font-family: var(--mono); font-weight: 700; font-size: 15px; }
-.summary-stats { display: flex; flex-wrap: wrap; gap: 8px; font-size: 12px; color: var(--muted); }
-.badge, .status-pill, .pill {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 8px;
-  border-radius: 999px;
-  font-family: var(--mono);
-  font-size: 11px;
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-  color: var(--text);
-  max-width: 100%;
-  overflow-wrap: anywhere;
+
+function isStaticShellPath(pathname: string): boolean {
+	return (
+		pathname === "/" ||
+		pathname === "/index.html" ||
+		pathname === "/app.css" ||
+		pathname === "/app.js" ||
+		pathname === "/manifest.json" ||
+		pathname === "/icon.svg" ||
+		pathname === "/favicon.ico"
+	);
 }
-.status-live { border-color: var(--ok); color: var(--ok); }
-.status-connecting { border-color: var(--warn); color: var(--warn); }
-.status-error { border-color: var(--err); color: var(--err); }
-.state-working, .state-claimed { border-color: var(--warn); color: var(--warn); }
-.state-idle, .state-ready, .state-completed { border-color: var(--ok); color: var(--ok); }
-.state-blocked, .state-failed { border-color: var(--err); color: var(--err); }
-.mobile-tabs {
-  display: flex;
-  gap: 6px;
-  padding: 8px 16px;
-  background: var(--surface);
-  border-bottom: 1px solid var(--border);
-  overflow-x: auto;
+
+function isLoopbackRemoteSocket(req: IncomingMessage): boolean {
+	const addr = req.socket?.remoteAddress;
+	if (!addr) return true; // mocked unit-test IncomingMessage without real socket
+	return LOOPBACK_REMOTE_ADDRS.has(addr.trim().toLowerCase());
 }
-.tab-btn, .btn-primary, .btn-ghost, .btn-link {
-  font: inherit;
-  cursor: pointer;
-  border-radius: 6px;
-  padding: 6px 10px;
-  border: 1px solid var(--border);
-  background: var(--surface-2);
-  color: var(--text);
+
+class HttpError extends Error {
+	readonly status: number;
+	constructor(status: number, message: string) {
+		super(message);
+		this.name = "HttpError";
+		this.status = status;
+	}
 }
-.tab-btn.active, .btn-primary {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: #fff;
+
+async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+	const ct = String(req.headers["content-type"] ?? "").trim().toLowerCase();
+	if (!ct.startsWith("application/json")) {
+		throw new HttpError(415, "Content-Type must be application/json");
+	}
+	const chunks: Buffer[] = [];
+	let total = 0;
+	for await (const chunk of req) {
+		const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : Buffer.from(chunk);
+		total += buf.length;
+		if (total > MAX_POST_BYTES) {
+			throw new HttpError(413, `request body exceeds ${MAX_POST_BYTES} byte limit`);
+		}
+		chunks.push(buf);
+	}
+	const raw = Buffer.concat(chunks).toString("utf8").trim();
+	if (!raw) return {};
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(raw);
+	} catch {
+		throw new BusError("validation_error", "invalid JSON body");
+	}
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+		throw new BusError("validation_error", "JSON body must be an object");
+	}
+	return parsed as Record<string, unknown>;
 }
-.btn-ghost { background: transparent; }
-.btn-link { background: transparent; border: none; color: var(--accent); padding: 2px 4px; font-size: 12px; }
-.mobile-only { display: none; }
-.layout {
-  display: grid;
-  grid-template-columns: 300px minmax(0, 1fr);
-  gap: 16px;
-  padding: 16px;
-  max-width: 1480px;
-  margin: 0 auto;
+
+function validateCsrfHeaders(req: IncomingMessage): string | null {
+	const sfs = String(req.headers["sec-fetch-site"] ?? "").trim().toLowerCase();
+	if (sfs && sfs !== "same-origin" && sfs !== "none") {
+		return "Forbidden cross-site request";
+	}
+	const origin = String(req.headers.origin ?? "").trim();
+	if (origin) {
+		const hostHeader = String(req.headers.host ?? "").trim().toLowerCase();
+		try {
+			const parsedOrigin = new URL(origin);
+			if (!hostHeader || parsedOrigin.host.toLowerCase() !== hostHeader) {
+				return "Forbidden Origin header";
+			}
+		} catch {
+			return "Forbidden Origin header";
+		}
+	}
+	return null;
 }
-.sidebar { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
-.main-pane { min-width: 0; }
-.panel {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 12px;
-  min-width: 0;
+
+function extractTailscaleHost(hostHeader: string): string | null {
+	const clean = hostHeader.trim().toLowerCase();
+	if (!TS_HOST_HEADER_RE.test(clean)) return null;
+	return clean.replace(/:\d+$/, "");
 }
-.panel-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 10px;
+
+function parseOptionalLabels(raw: unknown): Record<string, string> | undefined {
+	if (raw === undefined || raw === null) return undefined;
+	if (typeof raw !== "object" || Array.isArray(raw)) {
+		throw new BusError("validation_error", "labels must be an object of string pairs");
+	}
+	const out: Record<string, string> = {};
+	for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+		if (typeof v !== "string") {
+			throw new BusError("validation_error", `label '${k}' must be a string`);
+		}
+		out[k] = v;
+	}
+	return Object.keys(out).length > 0 ? out : undefined;
 }
-.panel-head h2 { margin: 0; font-size: 13px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
-.muted { color: var(--muted); font-size: 12px; }
-.stack { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
-.card {
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 10px;
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-.card-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  margin-bottom: 6px;
-  font-size: 12px;
-}
-.card-title { font-weight: 600; font-family: var(--mono); }
-.card-body { white-space: pre-wrap; word-break: break-word; font-family: var(--mono); font-size: 12.5px; margin: 0; }
-.pill-row { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
-.channel-pills { display: flex; flex-wrap: wrap; gap: 6px; }
-.channel-btn { cursor: pointer; }
-.channel-btn.active { border-color: var(--accent); color: var(--accent); }
-.filter-bar {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-bottom: 12px;
-}
-.filter-bar input {
-  flex: 1 1 140px;
-  min-width: 0;
-  padding: 6px 10px;
-  border-radius: 6px;
-  border: 1px solid var(--border);
-  background: var(--surface);
-  color: var(--text);
-  font: inherit;
-}
-.messages-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
-.messages-grid.with-thread { grid-template-columns: minmax(0, 1fr) 380px; }
-.task-board {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 12px;
-}
-.task-col {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 10px;
-  min-width: 0;
-}
-.task-col h3 { margin: 0 0 8px 0; font-size: 12px; text-transform: uppercase; color: var(--muted); }
-.approval-strip {
-  background: rgba(245, 158, 11, 0.08);
-  border: 1px solid rgba(245, 158, 11, 0.45);
-  border-radius: 8px;
-  padding: 10px 12px;
-  margin-bottom: 12px;
-}
-.approval-strip h3 { margin: 0 0 8px 0; font-size: 12px; text-transform: uppercase; color: #f59e0b; letter-spacing: 0.04em; }
-.state-waiting_human { border-color: rgba(245, 158, 11, 0.65); color: #f59e0b; }
-.attach-preview { max-width: 240px; max-height: 160px; border-radius: 4px; margin-top: 6px; display: block; border: 1px solid var(--border); }
-.attach-link { color: var(--accent); font-family: var(--mono); font-size: 12px; text-decoration: none; }
-.attach-link:hover { text-decoration: underline; }
-@media (max-width: 1080px) {
-  .task-board { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .messages-grid.with-thread { grid-template-columns: minmax(0, 1fr); }
-}
-@media (max-width: 760px) {
-  .layout { grid-template-columns: minmax(0, 1fr); padding: 10px; }
-  .sidebar { display: none; }
-  .mobile-only { display: inline-flex; }
-  .task-board { grid-template-columns: minmax(0, 1fr); }
-}
-`;
 
-const APP_JS = String.raw`(() => {
-  const state = {
-    tab: "messages",
-    channel: "",
-    label: "",
-    search: "",
-    openThreadId: null,
-    snapshot: null,
-  };
-
-  const el = (id) => document.getElementById(id);
-  const mk = (tag, cls, text) => {
-    const node = document.createElement(tag);
-    if (cls) node.className = cls;
-    if (text !== undefined && text !== null) node.textContent = String(text);
-    return node;
-  };
-
-  function applyTheme(mode) {
-    document.documentElement.classList.toggle("light", mode === "light");
-    try { localStorage.setItem("peer-bus-theme", mode); } catch {}
-  }
-  try {
-    const saved = localStorage.getItem("peer-bus-theme");
-    if (saved === "light") applyTheme("light");
-  } catch {}
-  el("theme-toggle").addEventListener("click", () => {
-    const isLight = document.documentElement.classList.contains("light");
-    applyTheme(isLight ? "dark" : "light");
-  });
-
-  function setTab(next) {
-    state.tab = next;
-    for (const btn of document.querySelectorAll(".tab-btn")) {
-      btn.classList.toggle("active", btn.dataset.tab === next);
-    }
-    for (const name of ["messages", "tasks", "scheduled", "roster"]) {
-      el("view-" + name).classList.toggle("hidden", name !== next);
-    }
-  }
-  for (const btn of document.querySelectorAll(".tab-btn")) {
-    btn.addEventListener("click", () => setTab(btn.dataset.tab));
-  }
-
-  function formatCountdown(iso) {
-    if (!iso) return "-";
-    const rem = Math.floor((Date.parse(iso) - Date.now()) / 1000);
-    if (!Number.isFinite(rem)) return "-";
-    if (rem <= 0) return "expired";
-    if (rem < 60) return rem + "s left";
-    const m = Math.floor(rem / 60);
-    const s = rem % 60;
-    if (m < 60) return m + "m " + s + "s left";
-    const h = Math.floor(m / 60);
-    return h + "h " + (m % 60) + "m left";
-  }
-
-  function formatTs(iso) {
-    if (!iso) return "";
-    const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) return String(iso);
-    return d.toISOString().replace("T", " ").slice(0, 19);
-  }
-
-  function renderRosterInto(container, sessions) {
-    container.replaceChildren();
-    if (!sessions || sessions.length === 0) {
-      container.appendChild(mk("div", "muted", "No live sessions."));
-      return;
-    }
-    for (const s of sessions) {
-      const card = mk("div", "card");
-      const head = mk("div", "card-head");
-      head.appendChild(mk("span", "card-title", s.name));
-      head.appendChild(mk("span", "pill state-" + (s.status || "idle"), s.status || "idle"));
-      card.appendChild(head);
-      const pills = mk("div", "pill-row");
-      if (s.agent) pills.appendChild(mk("span", "pill", s.agent));
-      if (s.model) pills.appendChild(mk("span", "pill", s.model));
-      pills.appendChild(mk("span", "pill", s.host));
-      pills.appendChild(mk("span", "pill", (s.age_seconds ?? 0) + "s ago"));
-      if (Array.isArray(s.channels) && s.channels.length) {
-        pills.appendChild(mk("span", "pill", "sub:" + s.channels.map((c) => "#" + c).join(",")));
-      }
-      card.appendChild(pills);
-      if (s.label || s.activity) {
-        card.appendChild(mk("div", "muted", s.label || s.activity));
-      }
-      container.appendChild(card);
-    }
-  }
-
-  function renderChannels(channels) {
-    const box = el("channel-list");
-    box.replaceChildren();
-    el("clear-channel").classList.toggle("hidden", !state.channel);
-    if (!channels || channels.length === 0) {
-      box.appendChild(mk("div", "muted", "No channels yet."));
-      return;
-    }
-    for (const c of channels) {
-      const btn = mk("button", "pill channel-btn" + (state.channel === c.channel ? " active" : ""), "#" + c.channel + " (" + c.count + ")");
-      btn.type = "button";
-      btn.addEventListener("click", () => {
-        state.channel = state.channel === c.channel ? "" : c.channel;
-        el("filter-channel").value = state.channel;
-        setTab("messages");
-        void loadSnapshot();
-      });
-      box.appendChild(btn);
-    }
-  }
-
-  function renderMessageCard(m, reactionsMap, showThreadBtn) {
-    const card = mk("div", "card");
-    const head = mk("div", "card-head");
-    const dest = m.to_id ? m.to_id : (m.channel ? "#" + m.channel : "all");
-    head.appendChild(mk("span", "card-title", "#" + m.id + " " + m.kind + " " + m.from_name + " -> " + dest));
-    head.appendChild(mk("span", "muted", formatTs(m.ts)));
-    card.appendChild(head);
-    card.appendChild(mk("pre", "card-body", m.text));
-
-    const pills = mk("div", "pill-row");
-    if (m.channel && m.to_id) pills.appendChild(mk("span", "pill", "#" + m.channel));
-    if (m.reply_to) pills.appendChild(mk("span", "pill", "reply #" + m.reply_to));
-    if (m.labels) {
-      for (const [k, v] of Object.entries(m.labels)) {
-        pills.appendChild(mk("span", "pill", k + "=" + v));
-      }
-    }
-    const rx = reactionsMap && reactionsMap[String(m.id)];
-    if (Array.isArray(rx) && rx.length > 0) {
-      const counts = new Map();
-      for (const r of rx) counts.set(r.reaction, (counts.get(r.reaction) || 0) + 1);
-      for (const [sym, n] of counts.entries()) {
-        pills.appendChild(mk("span", "pill", sym + " " + n));
-      }
-    }
-    if (showThreadBtn) {
-      const rootId = m.thread_id || m.id;
-      const btn = mk("button", "btn-link", "View thread #" + rootId);
-      btn.type = "button";
-      btn.addEventListener("click", () => void openThread(rootId));
-      pills.appendChild(btn);
-    }
-    if (pills.childNodes.length > 0) card.appendChild(pills);
-
-    const attachments = m.meta && Array.isArray(m.meta.attachments) ? m.meta.attachments : [];
-    for (let idx = 0; idx < attachments.length; idx++) {
-      const att = attachments[idx];
-      const url = "/api/attachment/" + encodeURIComponent(String(m.id)) + "/" + idx;
-      const link = mk("a", "attach-link", "[attachment #" + idx + "] " + att.name + " (" + att.size + " B, " + att.mime + ")");
-      link.href = url;
-      link.target = "_blank";
-      link.rel = "noopener noreferrer";
-      card.appendChild(link);
-      if (/^image\/(png|jpeg|webp|gif)$/i.test(att.mime || "")) {
-        const img = mk("img", "attach-preview");
-        img.src = url;
-        img.alt = att.name || "attachment";
-        card.appendChild(img);
-      }
-    }
-    return card;
-  }
-
-  function renderMessages(messages, reactionsMap) {
-    const list = el("message-list");
-    list.replaceChildren();
-    if (!messages || messages.length === 0) {
-      list.appendChild(mk("div", "muted", "No matching messages."));
-      return;
-    }
-    for (const m of messages) {
-      list.appendChild(renderMessageCard(m, reactionsMap, true));
-    }
-  }
-
-  async function openThread(id) {
-    state.openThreadId = id;
-    const res = await fetch("/api/thread/" + encodeURIComponent(String(id)));
-    if (!res.ok) return;
-    const data = await res.json();
-    el("thread-title").textContent = "Thread #" + data.root_id + " (" + data.messages.length + ")";
-    const box = el("thread-messages");
-    box.replaceChildren();
-    for (const m of data.messages) {
-      box.appendChild(renderMessageCard(m, data.reactions || {}, false));
-    }
-    el("thread-drawer").classList.remove("hidden");
-    document.querySelector(".messages-grid").classList.add("with-thread");
-  }
-
-  el("thread-close").addEventListener("click", () => {
-    state.openThreadId = null;
-    el("thread-drawer").classList.add("hidden");
-    document.querySelector(".messages-grid").classList.remove("with-thread");
-  });
-
-  function renderTasks(tasks) {
-    const board = el("task-board");
-    const strip = el("approval-strip");
-    board.replaceChildren();
-    if (strip) strip.replaceChildren();
-    const list = tasks || [];
-    el("task-summary").textContent = list.length + " task(s)";
-    const waitingHuman = [];
-    const buckets = [
-      { key: "ready", title: "Ready", items: [] },
-      { key: "claimed", title: "Claimed", items: [] },
-      { key: "blocked", title: "Blocked", items: [] },
-      { key: "done", title: "Completed / Failed / Cancelled", items: [] },
-    ];
-    for (const t of list) {
-      const eff = t.effective_state || t.status;
-      if (eff === "waiting_human") waitingHuman.push(t);
-      else if (eff === "ready") buckets[0].items.push(t);
-      else if (eff === "claimed") buckets[1].items.push(t);
-      else if (eff === "blocked") buckets[2].items.push(t);
-      else buckets[3].items.push(t);
-    }
-    if (strip) {
-      if (waitingHuman.length === 0) {
-        strip.classList.add("hidden");
-      } else {
-        strip.classList.remove("hidden");
-        strip.appendChild(mk("h3", "", "Awaiting Human Approval (" + waitingHuman.length + ")"));
-        const wStack = mk("div", "stack");
-        for (const t of waitingHuman) {
-          const card = mk("div", "card");
-          const head = mk("div", "card-head");
-          head.appendChild(mk("span", "card-title", "#" + t.id + " " + t.title));
-          head.appendChild(mk("span", "pill state-waiting_human", "waiting_human"));
-          card.appendChild(head);
-          const pills = mk("div", "pill-row");
-          pills.appendChild(mk("span", "pill", "ep:" + t.epoch));
-          if (t.claimed_by_name || t.claimed_by_id) {
-            pills.appendChild(mk("span", "pill", "by " + (t.claimed_by_name || t.claimed_by_id)));
-          }
-          if (t.channel) pills.appendChild(mk("span", "pill", "#" + t.channel));
-          card.appendChild(pills);
-          const prompt = t.meta && t.meta.approval && typeof t.meta.approval.prompt === "string" ? t.meta.approval.prompt : "";
-          if (prompt) card.appendChild(mk("pre", "card-body", prompt));
-          wStack.appendChild(card);
-        }
-        strip.appendChild(wStack);
-      }
-    }
-    for (const b of buckets) {
-      const col = mk("div", "task-col");
-      col.appendChild(mk("h3", "", b.title + " (" + b.items.length + ")"));
-      const stack = mk("div", "stack");
-      if (b.items.length === 0) {
-        stack.appendChild(mk("div", "muted", "None"));
-      }
-      for (const t of b.items) {
-        const eff = t.effective_state || t.status;
-        const card = mk("div", "card");
-        const head = mk("div", "card-head");
-        head.appendChild(mk("span", "card-title", "#" + t.id + " " + t.title));
-        head.appendChild(mk("span", "pill state-" + eff, eff));
-        card.appendChild(head);
-        const pills = mk("div", "pill-row");
-        pills.appendChild(mk("span", "pill", "ep:" + t.epoch));
-        if (t.channel) pills.appendChild(mk("span", "pill", "#" + t.channel));
-        if (eff === "claimed") {
-          pills.appendChild(mk("span", "pill", "by " + (t.claimed_by_name || t.claimed_by_id)));
-          const timer = mk("span", "pill lease-timer", formatCountdown(t.lease_expires_at));
-          timer.dataset.expires = t.lease_expires_at || "";
-          pills.appendChild(timer);
-        }
-        if (Array.isArray(t.needs) && t.needs.length) {
-          pills.appendChild(mk("span", "pill", "needs:" + t.needs.map((n) => "#" + n).join(",")));
-        }
-        if (t.labels) {
-          for (const [k, v] of Object.entries(t.labels)) {
-            pills.appendChild(mk("span", "pill", k + "=" + v));
-          }
-        }
-        card.appendChild(pills);
-        if (t.result) card.appendChild(mk("pre", "card-body", t.result));
-        stack.appendChild(card);
-      }
-      col.appendChild(stack);
-      board.appendChild(col);
-    }
-  }
-
-  function renderScheduled(scheduled) {
-    const box = el("scheduled-list");
-    box.replaceChildren();
-    const list = scheduled || [];
-    el("scheduled-count").textContent = String(list.length);
-    if (list.length === 0) {
-      box.appendChild(mk("div", "muted", "No pending scheduled messages."));
-      return;
-    }
-    for (const s of list) {
-      const card = mk("div", "card");
-      const head = mk("div", "card-head");
-      head.appendChild(mk("span", "card-title", "#" + s.id + " " + s.kind + " " + s.from_name + " -> " + s.to_ref));
-      head.appendChild(mk("span", "pill", formatTs(s.deliver_at)));
-      card.appendChild(head);
-      card.appendChild(mk("pre", "card-body", s.text));
-      box.appendChild(card);
-    }
-  }
-
-  function renderSnapshot(data) {
-    state.snapshot = data;
-    el("backend-badge").textContent = data.backend || "-";
-    const statsEl = el("summary-stats");
-    statsEl.replaceChildren(
-      mk("span", "badge", "sessions: " + (data.sessions ? data.sessions.length : 0)),
-      mk("span", "badge", "tasks: " + (data.tasks ? data.tasks.length : 0)),
-      mk("span", "badge", "scheduled: " + (data.scheduled ? data.scheduled.length : 0)),
-    );
-    el("roster-count").textContent = String(data.sessions ? data.sessions.length : 0);
-    renderRosterInto(el("roster-list"), data.sessions);
-    renderRosterInto(el("mobile-roster-list"), data.sessions);
-    renderChannels(data.channels);
-    renderMessages(data.messages, data.reactions || {});
-    renderTasks(data.tasks);
-    renderScheduled(data.scheduled);
-  }
-
-  async function loadSnapshot() {
-    const params = new URLSearchParams();
-    if (state.channel) params.set("channel", state.channel);
-    if (state.label) params.append("label", state.label);
-    if (state.search) params.set("search", state.search);
-    const qs = params.toString();
-    const res = await fetch("/api/snapshot" + (qs ? "?" + qs : ""));
-    if (!res.ok) return;
-    const data = await res.json();
-    renderSnapshot(data);
-    if (state.openThreadId !== null) {
-      void openThread(state.openThreadId);
-    }
-  }
-
-  el("filter-form").addEventListener("submit", (ev) => {
-    ev.preventDefault();
-    state.channel = el("filter-channel").value.trim();
-    state.label = el("filter-label").value.trim();
-    state.search = el("filter-search").value.trim();
-    void loadSnapshot();
-  });
-  el("filter-reset").addEventListener("click", () => {
-    state.channel = "";
-    state.label = "";
-    state.search = "";
-    el("filter-channel").value = "";
-    el("filter-label").value = "";
-    el("filter-search").value = "";
-    void loadSnapshot();
-  });
-  el("clear-channel").addEventListener("click", () => {
-    state.channel = "";
-    el("filter-channel").value = "";
-    void loadSnapshot();
-  });
-
-  setInterval(() => {
-    for (const node of document.querySelectorAll(".lease-timer")) {
-      node.textContent = formatCountdown(node.dataset.expires);
-    }
-  }, 1000);
-
-  function connectSse() {
-    const dot = el("sse-dot");
-    const es = new EventSource("/api/events");
-    es.onopen = () => {
-      dot.textContent = "live";
-      dot.className = "status-pill status-live";
-    };
-    es.addEventListener("changed", () => {
-      void loadSnapshot();
-    });
-    es.onerror = () => {
-      dot.textContent = "reconnecting";
-      dot.className = "status-pill status-connecting";
-    };
-  }
-
-  void loadSnapshot();
-  connectSse();
-})();
-`;
-
-async function computeSnapshot(store: BusStore, url: URL) {
+async function computeSnapshot(
+	store: BusStore,
+	url: URL,
+	meta: { supervisor: boolean; actor: UiActor | null; tailscaleHost: string | null },
+) {
 	await store.materializeDue();
 	const channel = url.searchParams.get("channel")?.trim() || undefined;
 	const labelParams = url.searchParams
@@ -757,13 +229,15 @@ async function computeSnapshot(store: BusStore, url: URL) {
 	const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(500, Math.round(rawLimit))) : 100;
 
 	const filter: MessageFilter = { channel, labels, search };
-	const [stats, sessions, channels, messages, allTasks, scheduled] = await Promise.all([
+	const [stats, sessions, channels, messages, allTasks, scheduled, events, latestEventSeq] = await Promise.all([
 		store.stats(),
 		store.listSessions(100),
 		store.listChannels(),
 		store.listMessages(limit, filter),
 		store.listTasks({ status: "all", limit: 500 }),
 		store.listScheduled({ status: "pending", limit: 100 }),
+		store.listEvents({ limit: 80 }),
+		store.latestEventSeq(),
 	]);
 	const nowMs = Date.now();
 	const byId = new Map(allTasks.map((t) => [t.id, t]));
@@ -778,6 +252,8 @@ async function computeSnapshot(store: BusStore, url: URL) {
 	const reactions = await store.listReactions(messages.map((m) => m.id));
 
 	const revSource = JSON.stringify({
+		seq: latestEventSeq,
+		stats,
 		s: sessions.map((x) => [x.id, x.status, x.label, x.channels]),
 		m: messages.map((x) => [x.id, x.labels ?? {}]),
 		r: reactions,
@@ -790,6 +266,10 @@ async function computeSnapshot(store: BusStore, url: URL) {
 		ts: new Date(nowMs).toISOString(),
 		rev,
 		backend: store.kind,
+		supervisor: meta.supervisor,
+		actor: meta.actor ? { id: meta.actor.id, name: meta.actor.name, via: meta.actor.via } : null,
+		tailscale_host: meta.tailscaleHost,
+		latest_event_seq: latestEventSeq,
 		stats,
 		sessions,
 		channels,
@@ -797,27 +277,14 @@ async function computeSnapshot(store: BusStore, url: URL) {
 		tasks,
 		scheduled,
 		reactions,
+		events,
 	};
 }
 
-async function computeLightweightRevision(store: BusStore): Promise<string> {
+async function computeLightweightRevision(store: BusStore, localMutationSeq: number): Promise<string> {
 	await store.materializeDue();
-	const [stats, sessions, messages, tasks, scheduled] = await Promise.all([
-		store.stats(),
-		store.listSessions(100),
-		store.listMessages(50),
-		store.listTasks({ status: "all", limit: 200 }),
-		store.listScheduled({ status: "pending", limit: 100 }),
-	]);
-	const reactions = await store.listReactions(messages.map((m) => m.id));
-	const src = JSON.stringify({
-		stats,
-		s: sessions.map((x) => [x.id, x.status, x.label, x.channels]),
-		m: messages.map((x) => [x.id, x.labels ?? {}]),
-		r: reactions,
-		t: tasks.map((x) => [x.id, x.status, x.epoch, x.updated_at]),
-		sc: scheduled.map((x) => [x.id, x.status, x.deliver_at]),
-	});
+	const [latestSeq, stats] = await Promise.all([store.latestEventSeq(), store.stats()]);
+	const src = JSON.stringify({ latestSeq, stats, localMutationSeq });
 	return createHash("sha1").update(src).digest("hex").slice(0, 12);
 }
 
@@ -838,15 +305,40 @@ function sendResponse(
 	else res.end(body);
 }
 
+function mapErrorStatus(error: unknown): number {
+	if (error instanceof HttpError) return error.status;
+	if (!(error instanceof BusError)) return 500;
+	switch (error.code) {
+		case "not_found":
+		case "task_not_found":
+			return 404;
+		case "permission_denied":
+			return 403;
+		case "claim_lost":
+		case "conflict":
+		case "invalid_state":
+		case "task_already_claimed":
+			return 409;
+		default:
+			return 400;
+	}
+}
+
 export function createUiHandler(store: BusStore, options: UiServerOptions = {}): UiRequestHandler {
 	const host = (options.host ?? "127.0.0.1").trim();
 	const allowRemote = Boolean(options.allowRemote);
+	const supervisor = Boolean(options.supervisor);
+	const trustTailscale = Boolean(options.trustTailscale);
+	const token = options.token?.trim() || undefined;
+	const allowUsers = new Set((options.allowUsers ?? []).map((u) => u.trim().toLowerCase()).filter(Boolean));
 	const pollIntervalMs = Math.max(50, options.pollIntervalMs ?? 1500);
+	const expectedCookie = token ? deriveCookieValue(token) : null;
 
 	const sseClients = new Set<ServerResponse>();
 	let pollTimer: ReturnType<typeof setInterval> | null = null;
 	let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
 	let lastRev = "";
+	let localMutationSeq = 0;
 	let polling = false;
 
 	const stopSseTimersIfEmpty = () => {
@@ -861,24 +353,34 @@ export function createUiHandler(store: BusStore, options: UiServerOptions = {}):
 		}
 	};
 
+	const broadcastChanged = (rev: string) => {
+		lastRev = rev;
+		const frame = `event: changed\ndata: ${JSON.stringify({ rev })}\n\n`;
+		for (const client of sseClients) {
+			try {
+				client.write(frame);
+			} catch {
+				sseClients.delete(client);
+			}
+		}
+		stopSseTimersIfEmpty();
+	};
+
+	const notifyMutation = () => {
+		localMutationSeq++;
+		if (sseClients.size === 0) return;
+		broadcastChanged(`mut-${localMutationSeq}`);
+	};
+
 	const startSseTimersIfNeeded = () => {
 		if (sseClients.size === 0 || pollTimer) return;
 		pollTimer = setInterval(() => {
 			if (sseClients.size === 0 || polling) return;
 			polling = true;
-			void computeLightweightRevision(store)
+			void computeLightweightRevision(store, localMutationSeq)
 				.then((rev) => {
 					if (rev !== lastRev) {
-						lastRev = rev;
-						const frame = `event: changed\ndata: ${JSON.stringify({ rev })}\n\n`;
-						for (const client of sseClients) {
-							try {
-								client.write(frame);
-							} catch {
-								sseClients.delete(client);
-							}
-						}
-						stopSseTimersIfEmpty();
+						broadcastChanged(rev);
 					}
 				})
 				.catch(() => {
@@ -903,147 +405,554 @@ export function createUiHandler(store: BusStore, options: UiServerOptions = {}):
 		keepaliveTimer.unref?.();
 	};
 
+	const resolveCaller = (req: IncomingMessage): CallerResult => {
+		// 1. Tailscale identity via loopback proxy (e.g. `tailscale serve`)
+		if (trustTailscale) {
+			const tsLoginRaw = req.headers["tailscale-user-login"];
+			const tsLogin = (Array.isArray(tsLoginRaw) ? tsLoginRaw[0] : tsLoginRaw)?.trim() ?? "";
+			if (tsLogin && isLoopbackRemoteSocket(req)) {
+				if (allowUsers.size > 0 && !allowUsers.has(tsLogin.toLowerCase())) {
+					return { ok: false, status: 403, error: `Tailscale user '${tsLogin}' is not allowed`, tokenLoginAllowed: false };
+				}
+				return {
+					ok: true,
+					actor: {
+						id: `supervisor:ts:${tsLogin.toLowerCase()}`,
+						name: tsLogin,
+						via: "tailscale",
+					},
+				};
+			}
+		}
+
+		// 2. Bearer token or signed session cookie
+		if (token && expectedCookie) {
+			const authHeader = String(req.headers.authorization ?? "").trim();
+			if (/^bearer\s+/i.test(authHeader)) {
+				const provided = authHeader.replace(/^bearer\s+/i, "").trim();
+				if (provided && constantTimeEquals(provided, token)) {
+					const h = localHost();
+					return {
+						ok: true,
+						actor: { id: `supervisor:token:${h}`, name: `supervisor@${h}`, via: "token" },
+					};
+				}
+				return { ok: false, status: 401, error: "Invalid bearer token", tokenLoginAllowed: true };
+			}
+			const cookies = parseCookies(req.headers.cookie);
+			const sessionCookie = cookies[SESSION_COOKIE_NAME];
+			if (sessionCookie && constantTimeEquals(sessionCookie, expectedCookie)) {
+				const h = localHost();
+				return {
+					ok: true,
+					actor: { id: `supervisor:token:${h}`, name: `supervisor@${h}`, via: "token" },
+				};
+			}
+		}
+
+		if (trustTailscale && !token) {
+			return {
+				ok: false,
+				status: 401,
+				error: "Tailscale-User-Login header required from loopback proxy",
+				tokenLoginAllowed: false,
+			};
+		}
+		if (token) {
+			return { ok: false, status: 401, error: "Authentication required", tokenLoginAllowed: true };
+		}
+
+		const h = localHost();
+		return {
+			ok: true,
+			actor: { id: `supervisor:local:${h}`, name: `supervisor@${h}`, via: "local" },
+		};
+	};
+
+	const isHostAllowed = (hostHeader: string): boolean => {
+		if (!hostHeader || allowRemote) return true;
+		if (LOOPBACK_HOST_HEADER_RE.test(hostHeader)) return true;
+		if (trustTailscale && TS_HOST_HEADER_RE.test(hostHeader)) return true;
+		return false;
+	};
+
 	const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
 		const method = (req.method ?? "GET").toUpperCase();
-		if (method !== "GET" && method !== "HEAD") {
+		const allowedMethods = supervisor ? "GET, HEAD, POST" : "GET, HEAD";
+		const methodOk = method === "GET" || method === "HEAD" || (supervisor && method === "POST");
+		if (!methodOk) {
 			sendResponse(res, 405, "application/json; charset=utf-8", JSON.stringify({ error: "Method Not Allowed" }), {
-				Allow: "GET, HEAD",
+				Allow: allowedMethods,
 			});
 			return;
 		}
-		if (!allowRemote) {
-			const hostHeader = String(req.headers.host ?? "").trim();
-			if (hostHeader && !LOOPBACK_HOST_HEADER_RE.test(hostHeader)) {
-				sendResponse(res, 403, "application/json; charset=utf-8", JSON.stringify({ error: "Forbidden Host header" }));
-				return;
-			}
+
+		const hostHeader = String(req.headers.host ?? "").trim();
+		if (!isHostAllowed(hostHeader)) {
+			sendResponse(res, 403, "application/json; charset=utf-8", JSON.stringify({ error: "Forbidden Host header" }));
+			return;
 		}
 
 		const headOnly = method === "HEAD";
 		const url = new URL(req.url ?? "/", `http://${host}`);
 		const pathname = url.pathname;
+		const tailscaleHost = extractTailscaleHost(hostHeader);
 
 		try {
-			if (pathname === "/" || pathname === "/index.html") {
-				sendResponse(res, 200, "text/html; charset=utf-8", INDEX_HTML, { "Cache-Control": "no-store" }, headOnly);
-				return;
-			}
-			if (pathname === "/favicon.ico") {
-				res.writeHead(204, { ...SECURITY_HEADERS, "Cache-Control": "public, max-age=86400" });
-				res.end();
-				return;
-			}
-			if (pathname === "/app.css") {
-				sendResponse(res, 200, "text/css; charset=utf-8", APP_CSS, { "Cache-Control": "no-store" }, headOnly);
-				return;
-			}
-			if (pathname === "/app.js") {
-				sendResponse(
-					res,
-					200,
-					"application/javascript; charset=utf-8",
-					APP_JS,
-					{ "Cache-Control": "no-store" },
-					headOnly,
-				);
-				return;
-			}
-			if (pathname === "/api/snapshot") {
-				const snap = await computeSnapshot(store, url);
-				sendResponse(
-					res,
-					200,
-					"application/json; charset=utf-8",
-					JSON.stringify(snap),
-					{ "Cache-Control": "no-store" },
-					headOnly,
-				);
-				return;
-			}
-			const threadMatch = /^\/api\/thread\/([^/]+)$/.exec(pathname);
-			if (threadMatch) {
-				const rawId = threadMatch[1]!;
-				if (!/^\d+$/.test(rawId)) {
-					sendResponse(res, 400, "application/json; charset=utf-8", JSON.stringify({ error: "invalid thread id" }));
+			// CSRF check for all POST routes (including /api/auth)
+			if (method === "POST") {
+				const csrfErr = validateCsrfHeaders(req);
+				if (csrfErr) {
+					sendResponse(res, 403, "application/json; charset=utf-8", JSON.stringify({ error: csrfErr }));
 					return;
 				}
-				const id = Number(rawId);
-				const messages = await store.getThread(id);
-				if (messages.length === 0) {
-					sendResponse(res, 404, "application/json; charset=utf-8", JSON.stringify({ error: `no thread #${id}` }));
-					return;
-				}
-				const rootId = messages[0]!.thread_id ?? messages[0]!.id;
-				const reactions = await store.listReactions(messages.map((m) => m.id));
-				sendResponse(
-					res,
-					200,
-					"application/json; charset=utf-8",
-					JSON.stringify({ root_id: rootId, messages, reactions }),
-					{ "Cache-Control": "no-store" },
-					headOnly,
-				);
-				return;
 			}
-			const attachMatch = /^\/api\/attachment\/([^/]+)\/([^/]+)$/.exec(pathname);
-			if (attachMatch) {
-				const rawMsgId = attachMatch[1]!;
-				const rawIdx = attachMatch[2]!;
-				if (!/^\d+$/.test(rawMsgId) || !/^\d+$/.test(rawIdx)) {
-					sendResponse(res, 400, "application/json; charset=utf-8", JSON.stringify({ error: "invalid attachment route" }));
+
+			// Auth login / logout routes (available when supervisor + token are configured)
+			if (method === "POST" && pathname === "/api/auth") {
+				if (!token || !expectedCookie) {
+					sendResponse(res, 400, "application/json; charset=utf-8", JSON.stringify({ error: "Token auth is not enabled" }));
 					return;
 				}
-				const msgId = Number(rawMsgId);
-				const idx = Number(rawIdx);
-				const loaded = await store.getAttachmentData(msgId, idx);
-				if (!loaded) {
-					sendResponse(res, 404, "application/json; charset=utf-8", JSON.stringify({ error: "attachment not found" }));
+				const body = await readJsonBody(req);
+				const provided = typeof body.token === "string" ? body.token.trim() : "";
+				if (!provided || !constantTimeEquals(provided, token)) {
+					sendResponse(res, 401, "application/json; charset=utf-8", JSON.stringify({ error: "Invalid token" }));
 					return;
 				}
-				const safeName = sanitizeAttachmentName(loaded.meta.name);
-				const mime = loaded.meta.mime.toLowerCase();
-				const isSafeInlineRaster = INLINE_IMAGE_MIMES.has(mime);
-				const disposition = isSafeInlineRaster
-					? `inline; filename="${safeName}"`
-					: `attachment; filename="${safeName}"`;
-				sendResponse(
-					res,
-					200,
-					loaded.meta.mime,
-					loaded.data,
-					{
-						"Content-Disposition": disposition,
-						"Cache-Control": "private, max-age=60",
-					},
-					headOnly,
-				);
-				return;
-			}
-			if (pathname === "/api/events") {
-				res.writeHead(200, {
-					...SECURITY_HEADERS,
-					"Content-Type": "text/event-stream; charset=utf-8",
-					"Cache-Control": "no-cache",
-					Connection: "keep-alive",
+				const xfProto = String(req.headers["x-forwarded-proto"] ?? "").trim().toLowerCase();
+				const isSecure = xfProto === "https" || trustTailscale || Boolean(tailscaleHost);
+				const cookieParts = [
+					`${SESSION_COOKIE_NAME}=${expectedCookie}`,
+					"Path=/",
+					"HttpOnly",
+					"SameSite=Strict",
+					...(isSecure ? ["Secure"] : []),
+				];
+				sendResponse(res, 200, "application/json; charset=utf-8", JSON.stringify({ ok: true }), {
+					"Set-Cookie": cookieParts.join("; "),
+					"Cache-Control": "no-store",
 				});
-				if (headOnly) {
+				return;
+			}
+
+			if (method === "POST" && pathname === "/api/logout") {
+				sendResponse(res, 200, "application/json; charset=utf-8", JSON.stringify({ ok: true }), {
+					"Set-Cookie": `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0`,
+					"Cache-Control": "no-store",
+				});
+				return;
+			}
+
+			// Check caller auth
+			const caller = resolveCaller(req);
+			if (!caller.ok) {
+				// Allow static UI shell when token login is enabled so user can enter token on phone/browser
+				if (!(method === "GET" || method === "HEAD") || !caller.tokenLoginAllowed || !isStaticShellPath(pathname)) {
+					sendResponse(
+						res,
+						caller.status,
+						"application/json; charset=utf-8",
+						JSON.stringify({ error: caller.error }),
+						{ "Cache-Control": "no-store" },
+						headOnly,
+					);
+					return;
+				}
+			}
+
+			// Static shell assets
+			if (method === "GET" || method === "HEAD") {
+				if (pathname === "/" || pathname === "/index.html") {
+					sendResponse(res, 200, "text/html; charset=utf-8", INDEX_HTML, { "Cache-Control": "no-store" }, headOnly);
+					return;
+				}
+				if (pathname === "/favicon.ico") {
+					res.writeHead(204, { ...SECURITY_HEADERS, "Cache-Control": "public, max-age=86400" });
 					res.end();
 					return;
 				}
-				sseClients.add(res);
-				const rev = await computeLightweightRevision(store);
-				lastRev = rev;
-				res.write(`event: ready\ndata: ${JSON.stringify({ rev })}\n\n`);
-				startSseTimersIfNeeded();
-				req.on("close", () => {
-					sseClients.delete(res);
-					stopSseTimersIfEmpty();
-				});
+				if (pathname === "/icon.svg") {
+					sendResponse(res, 200, "image/svg+xml; charset=utf-8", ICON_SVG, { "Cache-Control": "public, max-age=86400" }, headOnly);
+					return;
+				}
+				if (pathname === "/manifest.json") {
+					sendResponse(res, 200, "application/manifest+json; charset=utf-8", MANIFEST_JSON, { "Cache-Control": "no-store" }, headOnly);
+					return;
+				}
+				if (pathname === "/app.css") {
+					sendResponse(res, 200, "text/css; charset=utf-8", APP_CSS, { "Cache-Control": "no-store" }, headOnly);
+					return;
+				}
+				if (pathname === "/app.js") {
+					sendResponse(
+						res,
+						200,
+						"application/javascript; charset=utf-8",
+						APP_JS,
+						{ "Cache-Control": "no-store" },
+						headOnly,
+					);
+					return;
+				}
+			}
+
+			if (!caller.ok) {
+				sendResponse(res, caller.status, "application/json; charset=utf-8", JSON.stringify({ error: caller.error }));
 				return;
 			}
+			const actor = caller.actor;
+
+			// Read API routes
+			if (method === "GET" || method === "HEAD") {
+				if (pathname === "/api/snapshot") {
+					const snap = await computeSnapshot(store, url, {
+						supervisor,
+						actor: supervisor ? actor : null,
+						tailscaleHost,
+					});
+					sendResponse(
+						res,
+						200,
+						"application/json; charset=utf-8",
+						JSON.stringify(snap),
+						{ "Cache-Control": "no-store" },
+						headOnly,
+					);
+					return;
+				}
+				if (pathname === "/api/events/recent") {
+					const sinceRaw = url.searchParams.get("since");
+					const sinceSeq = sinceRaw !== null ? Number(sinceRaw) : undefined;
+					if (sinceSeq !== undefined && (!Number.isInteger(sinceSeq) || sinceSeq < 0)) {
+						sendResponse(res, 400, "application/json; charset=utf-8", JSON.stringify({ error: "invalid since seq" }));
+						return;
+					}
+					const limitRaw = Number(url.searchParams.get("limit") ?? 50);
+					const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(200, Math.round(limitRaw))) : 50;
+					const channel = url.searchParams.get("channel")?.trim() || undefined;
+					const [latestSeq, events] = await Promise.all([
+						store.latestEventSeq(),
+						store.listEvents({ sinceSeq, channel, limit }),
+					]);
+					sendResponse(
+						res,
+						200,
+						"application/json; charset=utf-8",
+						JSON.stringify({ latest_seq: latestSeq, events }),
+						{ "Cache-Control": "no-store" },
+						headOnly,
+					);
+					return;
+				}
+				const threadMatch = /^\/api\/thread\/([^/]+)$/.exec(pathname);
+				if (threadMatch) {
+					const rawId = threadMatch[1]!;
+					if (!/^\d+$/.test(rawId)) {
+						sendResponse(res, 400, "application/json; charset=utf-8", JSON.stringify({ error: "invalid thread id" }));
+						return;
+					}
+					const id = Number(rawId);
+					const messages = await store.getThread(id);
+					if (messages.length === 0) {
+						sendResponse(res, 404, "application/json; charset=utf-8", JSON.stringify({ error: `no thread #${id}` }));
+						return;
+					}
+					const rootId = messages[0]!.thread_id ?? messages[0]!.id;
+					const reactions = await store.listReactions(messages.map((m) => m.id));
+					sendResponse(
+						res,
+						200,
+						"application/json; charset=utf-8",
+						JSON.stringify({ root_id: rootId, messages, reactions }),
+						{ "Cache-Control": "no-store" },
+						headOnly,
+					);
+					return;
+				}
+				const attachMatch = /^\/api\/attachment\/([^/]+)\/([^/]+)$/.exec(pathname);
+				if (attachMatch) {
+					const rawMsgId = attachMatch[1]!;
+					const rawIdx = attachMatch[2]!;
+					if (!/^\d+$/.test(rawMsgId) || !/^\d+$/.test(rawIdx)) {
+						sendResponse(res, 400, "application/json; charset=utf-8", JSON.stringify({ error: "invalid attachment route" }));
+						return;
+					}
+					const msgId = Number(rawMsgId);
+					const idx = Number(rawIdx);
+					const loaded = await store.getAttachmentData(msgId, idx);
+					if (!loaded) {
+						sendResponse(res, 404, "application/json; charset=utf-8", JSON.stringify({ error: "attachment not found" }));
+						return;
+					}
+					const safeName = sanitizeAttachmentName(loaded.meta.name);
+					const mime = loaded.meta.mime.toLowerCase();
+					const isSafeInlineRaster = INLINE_IMAGE_MIMES.has(mime);
+					const disposition = isSafeInlineRaster
+						? `inline; filename="${safeName}"`
+						: `attachment; filename="${safeName}"`;
+					sendResponse(
+						res,
+						200,
+						loaded.meta.mime,
+						loaded.data,
+						{
+							"Content-Disposition": disposition,
+							"Cache-Control": "private, max-age=60",
+						},
+						headOnly,
+					);
+					return;
+				}
+				if (pathname === "/api/events") {
+					res.writeHead(200, {
+						...SECURITY_HEADERS,
+						"Content-Type": "text/event-stream; charset=utf-8",
+						"Cache-Control": "no-cache",
+						Connection: "keep-alive",
+					});
+					if (headOnly) {
+						res.end();
+						return;
+					}
+					sseClients.add(res);
+					const rev = await computeLightweightRevision(store, localMutationSeq);
+					lastRev = rev;
+					res.write(`event: ready\ndata: ${JSON.stringify({ rev })}\n\n`);
+					startSseTimersIfNeeded();
+					req.on("close", () => {
+						sseClients.delete(res);
+						stopSseTimersIfEmpty();
+					});
+					return;
+				}
+				sendResponse(res, 404, "application/json; charset=utf-8", JSON.stringify({ error: "Not Found" }));
+				return;
+			}
+
+			// Supervisor write API routes (method === "POST" && supervisor === true)
+			const body = await readJsonBody(req);
+
+			if (pathname === "/api/send") {
+				const to = typeof body.to === "string" ? body.to.trim() : "";
+				const text = typeof body.text === "string" ? body.text.trim() : "";
+				const rawKind = typeof body.kind === "string" ? body.kind.trim().toLowerCase() : "ask";
+				if (!to || !text) {
+					throw new BusError("validation_error", "to and text are required");
+				}
+				if (!VALID_KINDS.has(rawKind as Kind)) {
+					throw new BusError("validation_error", `invalid kind '${rawKind}' (use note, ask, reply, or steer)`);
+				}
+				const replyTo =
+					body.replyTo !== undefined && body.replyTo !== null ? Number(body.replyTo) : undefined;
+				if (replyTo !== undefined && (!Number.isInteger(replyTo) || replyTo <= 0)) {
+					throw new BusError("validation_error", "replyTo must be a positive integer");
+				}
+				const channel = typeof body.channel === "string" && body.channel.trim() ? body.channel.trim() : undefined;
+				const labels = parseOptionalLabels(body.labels);
+				const sent = await store.send(actor, to, rawKind as Kind, text, {
+					replyTo,
+					channel,
+					labels,
+				});
+				notifyMutation();
+				sendResponse(
+					res,
+					201,
+					"application/json; charset=utf-8",
+					JSON.stringify({ ok: true, id: sent.id, broadcast: sent.broadcast, recipients: sent.recipients }),
+					{ "Cache-Control": "no-store" },
+				);
+				return;
+			}
+
+			if (pathname === "/api/tasks") {
+				const title = typeof body.title === "string" ? body.title.trim() : "";
+				if (!title) throw new BusError("validation_error", "title is required");
+				const taskBody = typeof body.body === "string" ? body.body : undefined;
+				const channel = typeof body.channel === "string" && body.channel.trim() ? body.channel.trim() : undefined;
+				const labels = parseOptionalLabels(body.labels);
+				const needs = Array.isArray(body.needs)
+					? body.needs.map((n) => Number(n))
+					: undefined;
+				const task = await store.createTask(actor, { title, body: taskBody, channel, labels, needs });
+				notifyMutation();
+				sendResponse(
+					res,
+					201,
+					"application/json; charset=utf-8",
+					JSON.stringify({ ok: true, task }),
+					{ "Cache-Control": "no-store" },
+				);
+				return;
+			}
+
+			const taskActionMatch = /^\/api\/tasks\/([^/]+)\/(approve|reject|release)$/.exec(pathname);
+			if (taskActionMatch) {
+				const rawId = taskActionMatch[1]!;
+				const action = taskActionMatch[2]!;
+				if (!/^\d+$/.test(rawId)) {
+					throw new BusError("validation_error", "invalid task id");
+				}
+				const id = Number(rawId);
+
+				if (action === "approve") {
+					const note = typeof body.note === "string" ? body.note.trim() : undefined;
+					const leaseSeconds =
+						body.leaseSeconds !== undefined && body.leaseSeconds !== null ? Number(body.leaseSeconds) : undefined;
+					const task = await store.approveTask(id, { ...actor, agent: "supervisor-ui" }, { note, leaseSeconds });
+					const notified = await notifyTaskApprovalDecision(store, actor, task, "approved", note);
+					notifyMutation();
+					sendResponse(
+						res,
+						200,
+						"application/json; charset=utf-8",
+						JSON.stringify({ ok: true, task, notified_message_id: notified?.id ?? null }),
+						{ "Cache-Control": "no-store" },
+					);
+					return;
+				}
+
+				if (action === "reject") {
+					const note = typeof body.note === "string" ? body.note.trim() : undefined;
+					const reopen = Boolean(body.reopen);
+					const task = await store.rejectTask(id, { ...actor, agent: "supervisor-ui" }, { note, reopen });
+					const notified = await notifyTaskApprovalDecision(store, actor, task, "rejected", note);
+					notifyMutation();
+					sendResponse(
+						res,
+						200,
+						"application/json; charset=utf-8",
+						JSON.stringify({ ok: true, task, notified_message_id: notified?.id ?? null }),
+						{ "Cache-Control": "no-store" },
+					);
+					return;
+				}
+
+				if (action === "release") {
+					const existing = await store.getTask(id);
+					if (!existing) throw new BusError("task_not_found", `task #${id} not found`);
+					if (existing.status !== "claimed" || !existing.claimed_by_id) {
+						throw new BusError("invalid_state", `task #${id} is ${existing.status}, not claimed`);
+					}
+					const expectedEpoch =
+						body.epoch !== undefined && body.epoch !== null ? Number(body.epoch) : existing.epoch;
+					if (!Number.isInteger(expectedEpoch) || expectedEpoch <= 0) {
+						throw new BusError("validation_error", "epoch must be a positive integer");
+					}
+					if (!isLeaseActive(existing, Date.now())) {
+						sendResponse(
+							res,
+							200,
+							"application/json; charset=utf-8",
+							JSON.stringify({ ok: true, task: existing, already_expired: true }),
+							{ "Cache-Control": "no-store" },
+						);
+						return;
+					}
+					const task = await store.releaseTask(id, expectedEpoch, {
+						id: existing.claimed_by_id,
+						name: existing.claimed_by_name ?? existing.claimed_by_id,
+					});
+					notifyMutation();
+					sendResponse(
+						res,
+						200,
+						"application/json; charset=utf-8",
+						JSON.stringify({ ok: true, task }),
+						{ "Cache-Control": "no-store" },
+					);
+					return;
+				}
+			}
+
+			if (pathname === "/api/schedule") {
+				const to = typeof body.to === "string" ? body.to.trim() : "";
+				const text = typeof body.text === "string" ? body.text.trim() : "";
+				const rawKind = typeof body.kind === "string" ? body.kind.trim().toLowerCase() : "ask";
+				if (!to || !text) throw new BusError("validation_error", "to and text are required");
+				if (!VALID_KINDS.has(rawKind as Kind)) {
+					throw new BusError("validation_error", `invalid kind '${rawKind}'`);
+				}
+				const deliverAt = typeof body.deliverAt === "string" && body.deliverAt.trim() ? body.deliverAt.trim() : undefined;
+				const deliverInSeconds =
+					body.deliverInSeconds !== undefined && body.deliverInSeconds !== null
+						? Number(body.deliverInSeconds)
+						: undefined;
+				const channel = typeof body.channel === "string" && body.channel.trim() ? body.channel.trim() : undefined;
+				const replyTo =
+					body.replyTo !== undefined && body.replyTo !== null ? Number(body.replyTo) : undefined;
+				const labels = parseOptionalLabels(body.labels);
+				const scheduled = await store.scheduleMessage(actor, {
+					to,
+					kind: rawKind as Kind,
+					text,
+					deliverAt,
+					deliverInSeconds,
+					channel,
+					replyTo,
+					labels,
+				});
+				notifyMutation();
+				sendResponse(
+					res,
+					201,
+					"application/json; charset=utf-8",
+					JSON.stringify({ ok: true, scheduled }),
+					{ "Cache-Control": "no-store" },
+				);
+				return;
+			}
+
+			const cancelSchedMatch = /^\/api\/scheduled\/([^/]+)\/cancel$/.exec(pathname);
+			if (cancelSchedMatch) {
+				const rawId = cancelSchedMatch[1]!;
+				if (!/^\d+$/.test(rawId)) throw new BusError("validation_error", "invalid scheduled id");
+				const scheduled = await store.cancelScheduled(Number(rawId), actor, { force: true });
+				notifyMutation();
+				sendResponse(
+					res,
+					200,
+					"application/json; charset=utf-8",
+					JSON.stringify({ ok: true, scheduled }),
+					{ "Cache-Control": "no-store" },
+				);
+				return;
+			}
+
+			if (pathname === "/api/react") {
+				const messageId = Number(body.messageId);
+				const reaction = typeof body.reaction === "string" ? body.reaction.trim() : "";
+				if (!Number.isInteger(messageId) || messageId <= 0 || !reaction) {
+					throw new BusError("validation_error", "messageId and reaction are required");
+				}
+				if (body.remove) {
+					const removed = await store.removeReaction(messageId, actor.id, reaction);
+					notifyMutation();
+					sendResponse(
+						res,
+						200,
+						"application/json; charset=utf-8",
+						JSON.stringify({ ok: true, removed }),
+						{ "Cache-Control": "no-store" },
+					);
+					return;
+				}
+				const row = await store.addReaction(messageId, actor, reaction);
+				notifyMutation();
+				sendResponse(
+					res,
+					200,
+					"application/json; charset=utf-8",
+					JSON.stringify({ ok: true, reaction: row }),
+					{ "Cache-Control": "no-store" },
+				);
+				return;
+			}
+
 			sendResponse(res, 404, "application/json; charset=utf-8", JSON.stringify({ error: "Not Found" }));
 		} catch (error) {
-			const status = error instanceof BusError ? 400 : 500;
+			const status = mapErrorStatus(error);
 			sendResponse(
 				res,
 				status,
@@ -1074,20 +983,29 @@ export async function startUiServer(store: BusStore, options: UiServerOptions = 
 	const host = (options.host ?? "127.0.0.1").trim();
 	const port = options.port ?? 4173;
 	const allowRemote = Boolean(options.allowRemote);
+	const supervisor = Boolean(options.supervisor);
+	const trustTailscale = Boolean(options.trustTailscale);
+	const token = options.token?.trim() || undefined;
 
+	if (!isLoopbackHost(host) && supervisor && !token && !trustTailscale) {
+		throw new BusError(
+			"validation_error",
+			`refusing to bind --supervisor to non-loopback host '${host}' without --token or --trust-tailscale`,
+		);
+	}
 	if (!isLoopbackHost(host) && !allowRemote) {
 		throw new BusError(
 			"validation_error",
 			`refusing to bind peer-bus ui to non-loopback host '${host}' without --allow-remote (default is 127.0.0.1)`,
 		);
 	}
-	if (!isLoopbackHost(host) && allowRemote) {
+	if (!isLoopbackHost(host) && allowRemote && !token && !trustTailscale) {
 		process.stderr.write(
 			`peer-bus: warning: binding read-only UI to non-loopback host '${host}' (--allow-remote); peer-bus ui has no authentication\n`,
 		);
 	}
 
-	const handler = createUiHandler(store, { ...options, host, allowRemote });
+	const handler = createUiHandler(store, { ...options, host, allowRemote, supervisor, trustTailscale, token });
 	const server = createServer((req, res) => {
 		void handler.handleRequest(req, res);
 	});
