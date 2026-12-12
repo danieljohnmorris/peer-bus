@@ -163,10 +163,13 @@ export const INDEX_HTML = `<!doctype html>
         </button>
       </nav>
 
-      <div class="rail-apps" aria-label="Live sessions by app">
+      <div class="rail-apps" aria-label="Live sessions">
         <div class="rail-section-head">
-          <span>Apps</span>
-          <span id="roster-count" class="count">0</span>
+          <span class="rail-head-title"><span>Sessions</span><span id="roster-count" class="count">0</span></span>
+          <span class="rail-group-toggle" role="group" aria-label="Group sessions by">
+            <button type="button" id="group-by-status" class="mini-tab active" data-group="status">Status</button>
+            <button type="button" id="group-by-app" class="mini-tab" data-group="app">App</button>
+          </span>
         </div>
         <div id="roster-list" class="app-groups"></div>
         <div class="rail-section-head rail-channels-head">
@@ -585,14 +588,34 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   padding: 2px 9px;
   font-size: 12px;
   font-weight: 600;
   color: var(--ink-3);
 }
+.rail-head-title { display: inline-flex; align-items: center; gap: 6px; }
+.rail-group-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.mini-tab {
+  border: none;
+  background: transparent;
+  color: var(--ink-3);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 2px 0;
+  border-bottom: 1.5px solid transparent;
+  border-radius: 0;
+  line-height: 1.3;
+}
+.mini-tab:hover { color: var(--ink); }
+.mini-tab.active { color: var(--ink); border-bottom-color: var(--ink); }
 .rail-channels-head { margin-top: 8px; padding-top: 10px; border-top: 1px solid var(--line); }
-.app-groups { display: flex; flex-direction: column; gap: 12px; }
-.app-group { display: flex; flex-direction: column; gap: 2px; }
+.app-groups { display: flex; flex-direction: column; gap: 14px; }
+.app-group { display: flex; flex-direction: column; gap: 3px; }
 .app-label {
   display: flex;
   align-items: center;
@@ -602,6 +625,9 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   font-weight: 600;
   color: var(--ink-2);
 }
+.app-label-working { color: var(--accent); }
+.app-label-waiting { color: var(--warn-ink); }
+.app-label-idle { color: var(--ink-3); }
 .app-sub { font-weight: 400; color: var(--ink-3); font-family: var(--mono); font-size: 12px; }
 .agent-row {
   width: 100%;
@@ -610,12 +636,16 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   gap: 3px;
   padding: 8px 9px;
   border-radius: 7px;
-  border: none;
+  border: 1px solid transparent;
   background: transparent;
   text-align: left;
 }
 .agent-row:hover { background: var(--hover); }
-.agent-row.selected { background: var(--selected); }
+.agent-row.selected { background: var(--selected); border-color: var(--line); }
+.agent-row.is-working { background: rgba(106, 162, 255, 0.06); border-color: rgba(106, 162, 255, 0.16); }
+.agent-row.is-working:hover { background: rgba(106, 162, 255, 0.1); }
+.agent-row.is-working.selected { background: rgba(106, 162, 255, 0.13); border-color: rgba(106, 162, 255, 0.3); }
+.agent-row.is-waiting { background: var(--warn-bg); border-color: var(--warn-line); }
 .agent-row-top { display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
 .agent-row-top .dot { margin-top: 5px; }
 .agent-name {
@@ -630,11 +660,29 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   overflow: hidden;
 }
 .agent-sub { padding-left: 15px; font-size: 12px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.agent-age { font-family: var(--mono); font-size: 12px; color: var(--ink-3); font-variant-numeric: tabular-nums; flex-shrink: 0; margin-top: 1px; }
+.agent-right { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; margin-top: 2px; }
+.agent-age { font-family: var(--mono); font-size: 12px; color: var(--ink-3); font-variant-numeric: tabular-nums; flex-shrink: 0; }
+.working-dots { display: inline-flex; align-items: center; gap: 3px; padding: 2px 0; }
+.working-dots span {
+  width: 3.5px;
+  height: 3.5px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: pb-pulse 1.2s ease-in-out infinite;
+}
+.working-dots span:nth-child(2) { animation-delay: 0.2s; }
+.working-dots span:nth-child(3) { animation-delay: 0.4s; }
+@keyframes pb-pulse {
+  0%, 80%, 100% { opacity: 0.28; transform: scale(0.85); }
+  40% { opacity: 1; transform: scale(1.1); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .working-dots span { animation: none; opacity: 0.85; }
+}
 .agent-meta { padding-left: 15px; font-size: 12px; color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .st-warn { color: var(--warn-ink); }
 .st-err { color: var(--err-ink); }
-.st-work { color: var(--ink-2); }
+.st-work { color: var(--accent); font-weight: 500; }
 
 .channel-list { display: flex; flex-direction: column; gap: 2px; }
 .channel-btn {
@@ -1035,6 +1083,7 @@ export const APP_JS = String.raw`(() => {
     view: "inbox",
     selectedSessionId: null,
     detailSubtab: "thread",
+    rosterGroupBy: "status",
     channel: "",
     label: "",
     search: "",
@@ -1088,7 +1137,25 @@ export const APP_JS = String.raw`(() => {
   try {
     const saved = localStorage.getItem("peer-bus-theme");
     if (saved === "light") applyTheme("light");
+    const savedGroup = localStorage.getItem("peer-bus-roster-group");
+    if (savedGroup === "app" || savedGroup === "status") state.rosterGroupBy = savedGroup;
   } catch {}
+  function syncRosterGroupButtons() {
+    if (el("group-by-status")) el("group-by-status").classList.toggle("active", state.rosterGroupBy === "status");
+    if (el("group-by-app")) el("group-by-app").classList.toggle("active", state.rosterGroupBy === "app");
+  }
+  function setRosterGroupBy(mode) {
+    state.rosterGroupBy = mode === "app" ? "app" : "status";
+    try { localStorage.setItem("peer-bus-roster-group", state.rosterGroupBy); } catch {}
+    syncRosterGroupButtons();
+    if (state.snapshot) {
+      renderRosterInto(el("roster-list"), state.snapshot);
+      if (el("mobile-roster-list")) renderRosterInto(el("mobile-roster-list"), state.snapshot);
+    }
+  }
+  syncRosterGroupButtons();
+  if (el("group-by-status")) el("group-by-status").addEventListener("click", () => setRosterGroupBy("status"));
+  if (el("group-by-app")) el("group-by-app").addEventListener("click", () => setRosterGroupBy("app"));
   const toggleTheme = () => {
     const isLight = document.documentElement.classList.contains("light");
     applyTheme(isLight ? "dark" : "light");
@@ -1122,6 +1189,53 @@ export const APP_JS = String.raw`(() => {
     const slash = raw.lastIndexOf("/");
     const base = slash >= 0 ? raw.slice(slash + 1) : raw;
     return base.replace(/-\d{4}(-TP\d+)?$/i, "");
+  }
+
+  const BOILERPLATE_ACTIVITY_RE =
+    /^(?:complete assignment thoroughly:?|\[wait interrupted[^\]]*\]|\.{1,3}|try again|tatus|status|ok|yes|no|continue|#+\s*(?:target|task|assignment)\s*:?)$/i;
+
+  function cleanTextLine(raw) {
+    if (!raw) return "";
+    const line = String(raw).split("\n").map((s) => s.trim()).find((s) => s.length > 0 && !BOILERPLATE_ACTIVITY_RE.test(s)) || "";
+    return line.length > 110 ? line.slice(0, 109) + "…" : line;
+  }
+
+  function resolveSessionHeadline(session, latestMsgBySession) {
+    if (session.label && String(session.label).trim()) return String(session.label).trim();
+    const act = session.activity ? String(session.activity).trim() : "";
+    if (act && !BOILERPLATE_ACTIVITY_RE.test(act)) return act;
+    const msg = latestMsgBySession && latestMsgBySession.get(session.id);
+    if (msg) {
+      const snippet = cleanTextLine(msg.text);
+      if (snippet) return snippet;
+    }
+    return shortSessionName(session.name);
+  }
+
+  function buildLatestMsgMap(messages) {
+    const map = new Map();
+    for (const m of messages || []) {
+      if (m.from_id && !map.has(m.from_id)) map.set(m.from_id, m);
+    }
+    return map;
+  }
+
+  function mkWorkingDots() {
+    const wrap = mk("span", "working-dots");
+    wrap.setAttribute("aria-label", "Working");
+    wrap.appendChild(mk("span", ""));
+    wrap.appendChild(mk("span", ""));
+    wrap.appendChild(mk("span", ""));
+    return wrap;
+  }
+
+  function sessionBucket(session, taskByOwner) {
+    const heldTask = taskByOwner.get(session.id);
+    const effTask = heldTask ? (heldTask.effective_state || heldTask.status) : null;
+    const isStale = effTask === "claimed" && (session.age_seconds ?? 0) > STALE_SECONDS;
+    if (effTask === "waiting_human" || isStale) return { bucket: "waiting", heldTask, effTask, isStale };
+    if (session.status === "working" || effTask === "claimed") return { bucket: "working", heldTask, effTask, isStale };
+    return { bucket: "idle", heldTask, effTask, isStale };
   }
 
   function formatAge(sec) {
@@ -1447,6 +1561,54 @@ export const APP_JS = String.raw`(() => {
     return box;
   }
 
+  function renderSessionRow(s, info, latestMsgBySession, includeAppPrefix) {
+    const { bucket, heldTask, effTask, isStale } = info;
+    const rowCls = "agent-row"
+      + (bucket === "working" ? " is-working" : bucket === "waiting" ? " is-waiting" : "")
+      + (state.view === "detail" && state.selectedSessionId === s.id ? " selected" : "");
+    const btn = mk("button", rowCls);
+    btn.type = "button";
+    btn.addEventListener("click", () => setView("detail", s.id));
+
+    const top = mk("div", "agent-row-top");
+    const dotCls = effTask === "waiting_human" ? "dot dot-warn"
+      : isStale ? "dot dot-err"
+      : bucket === "working" ? "dot dot-accent" : "dot dot-idle";
+    top.appendChild(mk("span", dotCls));
+    const headline = resolveSessionHeadline(s, latestMsgBySession);
+    top.appendChild(mk("span", "agent-name", headline));
+    const right = mk("span", "agent-right");
+    if (bucket === "working") right.appendChild(mkWorkingDots());
+    right.appendChild(mk("span", "agent-age", formatAge(s.age_seconds)));
+    top.appendChild(right);
+    btn.appendChild(top);
+
+    const act = s.activity ? String(s.activity).trim() : "";
+    if (s.label && act && act !== s.label && !BOILERPLATE_ACTIVITY_RE.test(act)) {
+      btn.appendChild(mk("div", "agent-sub", act));
+    }
+
+    const meta = mk("div", "agent-meta");
+    const statusText = effTask === "waiting_human" ? "waiting" : isStale ? "stale" : bucket === "working" ? "working" : (s.status || "idle");
+    const statusCls = effTask === "waiting_human" ? "st-warn" : isStale ? "st-err" : bucket === "working" ? "st-work" : "";
+    meta.appendChild(mk("span", statusCls, statusText));
+    const bits = [];
+    if (includeAppPrefix) bits.push(deriveAppName(s));
+    const shortName = shortSessionName(s.name);
+    if (!includeAppPrefix || !shortName.startsWith(deriveAppName(s) + "#")) {
+      bits.push(shortName);
+    } else {
+      bits[bits.length - 1] = shortName;
+    }
+    const mdl = shortModelName(s.model);
+    if (mdl) bits.push(mdl);
+    if (s.agent) bits.push(s.agent);
+    if (heldTask) bits.push("#" + heldTask.id);
+    meta.appendChild(mk("span", "", " · " + bits.join(" · ")));
+    btn.appendChild(meta);
+    return btn;
+  }
+
   function renderRosterInto(container, data) {
     container.replaceChildren();
     const sessions = data.sessions || [];
@@ -1461,50 +1623,52 @@ export const APP_JS = String.raw`(() => {
         taskByOwner.set(t.claimed_by_id, t);
       }
     }
-    for (const [app, group] of groupSessionsByApp(sessions)) {
+    const latestMsgBySession = buildLatestMsgMap(data.messages);
+    const enriched = sessions.map((s) => ({ s, info: sessionBucket(s, taskByOwner) }));
+
+    if (state.rosterGroupBy === "status") {
+      const buckets = [
+        { key: "waiting", title: "Waiting on supervisor", cls: "app-label app-label-waiting" },
+        { key: "working", title: "Working", cls: "app-label app-label-working" },
+        { key: "idle", title: "Idle", cls: "app-label app-label-idle" },
+      ];
+      for (const b of buckets) {
+        const items = enriched
+          .filter((x) => x.info.bucket === b.key)
+          .sort((a, c) => (a.s.age_seconds ?? 0) - (c.s.age_seconds ?? 0));
+        if (items.length === 0) continue;
+        const grp = mk("div", "app-group");
+        grp.dataset.statusGroup = b.key;
+        const lbl = mk("div", b.cls);
+        lbl.appendChild(mk("span", "", b.title));
+        lbl.appendChild(mk("span", "app-sub", String(items.length)));
+        grp.appendChild(lbl);
+        for (const item of items) {
+          grp.appendChild(renderSessionRow(item.s, item.info, latestMsgBySession, true));
+        }
+        container.appendChild(grp);
+      }
+      return;
+    }
+
+    const bucketRank = { waiting: 0, working: 1, idle: 2 };
+    const appEntries = [...groupSessionsByApp(sessions)].map(([app, group]) => {
+      const items = group
+        .map((s) => ({ s, info: sessionBucket(s, taskByOwner) }))
+        .sort((a, b) => bucketRank[a.info.bucket] - bucketRank[b.info.bucket] || (a.s.age_seconds ?? 0) - (b.s.age_seconds ?? 0));
+      const bestRank = items.length ? bucketRank[items[0].info.bucket] : 2;
+      return { app, items, bestRank };
+    });
+    appEntries.sort((a, b) => a.bestRank - b.bestRank || a.app.localeCompare(b.app));
+
+    for (const { app, items } of appEntries) {
       const grp = mk("div", "app-group");
       const lbl = mk("div", "app-label");
       lbl.appendChild(mk("span", "", app));
-      lbl.appendChild(mk("span", "app-sub", group.length + (group.length === 1 ? " session" : " sessions")));
+      lbl.appendChild(mk("span", "app-sub", items.length + (items.length === 1 ? " session" : " sessions")));
       grp.appendChild(lbl);
-
-      for (const s of group) {
-        const heldTask = taskByOwner.get(s.id);
-        const effTask = heldTask ? (heldTask.effective_state || heldTask.status) : null;
-        const isStale = effTask === "claimed" && (s.age_seconds ?? 0) > STALE_SECONDS;
-        const btn = mk("button", "agent-row" + (state.view === "detail" && state.selectedSessionId === s.id ? " selected" : ""));
-        btn.type = "button";
-        btn.addEventListener("click", () => setView("detail", s.id));
-
-        const top = mk("div", "agent-row-top");
-        const dotCls = effTask === "waiting_human" ? "dot dot-warn"
-          : isStale ? "dot dot-err"
-          : s.status === "working" ? "dot dot-accent" : "dot dot-idle";
-        top.appendChild(mk("span", dotCls));
-        const primaryTitle = s.label || s.activity || shortSessionName(s.name);
-        top.appendChild(mk("span", "agent-name", primaryTitle));
-        top.appendChild(mk("span", "agent-age", formatAge(s.age_seconds)));
-        btn.appendChild(top);
-
-        if (s.label && s.activity && s.activity !== s.label) {
-          btn.appendChild(mk("div", "agent-sub", s.activity));
-        }
-
-        const meta = mk("div", "agent-meta");
-        const statusSpan = mk(
-          "span",
-          effTask === "waiting_human" ? "st-warn" : isStale ? "st-err" : s.status === "working" ? "st-work" : "",
-          effTask === "waiting_human" ? "waiting_human" : isStale ? "stale" : (s.status || "idle"),
-        );
-        meta.appendChild(statusSpan);
-        const bits = [shortSessionName(s.name)];
-        const mdl = shortModelName(s.model);
-        if (mdl) bits.push(mdl);
-        if (s.agent) bits.push(s.agent);
-        if (heldTask) bits.push("#" + heldTask.id);
-        meta.appendChild(mk("span", "", " · " + bits.join(" · ")));
-        btn.appendChild(meta);
-        grp.appendChild(btn);
+      for (const item of items) {
+        grp.appendChild(renderSessionRow(item.s, item.info, latestMsgBySession, false));
       }
       container.appendChild(grp);
     }
@@ -1651,11 +1815,18 @@ export const APP_JS = String.raw`(() => {
     }
     const waitingOwnerIds = new Set(waitingHuman.map((t) => t.claimed_by_id).filter(Boolean));
     const staleOwnerIds = new Set(staleClaims.map((t) => t.claimed_by_id).filter(Boolean));
-    for (const [app, group] of groupSessionsByApp(sessions)) {
+    const latestMsgBySession = buildLatestMsgMap(data.messages);
+    const appSummaries = [...groupSessionsByApp(sessions)].map(([app, group]) => {
       const waiting = group.filter((s) => waitingOwnerIds.has(s.id)).length;
       const stale = group.filter((s) => !waitingOwnerIds.has(s.id) && staleOwnerIds.has(s.id)).length;
       const working = group.filter((s) => !waitingOwnerIds.has(s.id) && !staleOwnerIds.has(s.id) && s.status === "working").length;
       const idle = group.length - waiting - stale - working;
+      const rank = waiting > 0 || stale > 0 ? 0 : working > 0 ? 1 : 2;
+      return { app, group, waiting, stale, working, idle, rank };
+    });
+    appSummaries.sort((a, b) => a.rank - b.rank || a.app.localeCompare(b.app));
+
+    for (const { app, group, waiting, stale, working, idle } of appSummaries) {
       const primary =
         group.find((s) => waitingOwnerIds.has(s.id)) ||
         group.find((s) => staleOwnerIds.has(s.id)) ||
@@ -1678,12 +1849,16 @@ export const APP_JS = String.raw`(() => {
         working > 0 ? working + " working" : null,
         idle > 0 ? idle + " idle" : null,
       ].filter(Boolean).join(" · ");
-      top.appendChild(mk("span", waiting > 0 ? "agent-age st-warn" : stale > 0 ? "agent-age st-err" : "agent-age", summary));
+      const right = mk("span", "agent-right");
+      if (working > 0) right.appendChild(mkWorkingDots());
+      right.appendChild(mk("span", waiting > 0 ? "agent-age st-warn" : stale > 0 ? "agent-age st-err" : working > 0 ? "agent-age st-work" : "agent-age", summary));
+      top.appendChild(right);
       row.appendChild(top);
 
       row.appendChild(mk("div", "flat-row-sub", hosts + " · " + group.map((s) => shortSessionName(s.name)).join(", ")));
-      if (primary.label || primary.activity) {
-        row.appendChild(mk("div", "flat-row-body", primary.label || primary.activity));
+      const primaryHeadline = resolveSessionHeadline(primary, latestMsgBySession);
+      if (primaryHeadline && primaryHeadline !== shortSessionName(primary.name)) {
+        row.appendChild(mk("div", "flat-row-body", primaryHeadline));
       }
       appsList.appendChild(row);
     }
@@ -1853,7 +2028,8 @@ export const APP_JS = String.raw`(() => {
       el("detail-meta").replaceChildren();
       return;
     }
-    el("detail-title").textContent = sess.label || sess.activity || sess.name;
+    const latestMsgBySession = buildLatestMsgMap(data.messages);
+    el("detail-title").textContent = resolveSessionHeadline(sess, latestMsgBySession);
     const meta = el("detail-meta");
     meta.replaceChildren();
     const stWrap = mk("span", "state-inline state-" + (sess.status || "idle"));

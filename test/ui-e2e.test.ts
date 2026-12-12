@@ -327,8 +327,9 @@ describeE2e("Real-browser Playwright E2E (dist/bus.js ui)", () => {
 		});
 		await store.heartbeat(sOmarchy, {
 			status: "working",
-			label: "Wayland status tray icons",
+			activity: "[Wait interrupted by message]",
 		});
+		await store.send(sOmarchy, "#omarchy", "note", "Building Wayland status tray icons");
 
 		// Waiting human approval task
 		const tGate = await store.createTask(sEarwigA, {
@@ -372,12 +373,36 @@ describeE2e("Real-browser Playwright E2E (dist/bus.js ui)", () => {
 		expect(asksText).toContain("→ all");
 		expect(asksText).not.toContain("Internal peer check: have you begun file edits?");
 
-		// 2. Sidebar shows short models and distinct activity subtitles under duplicate label
+		// 2. Default rail groups sessions by status: Waiting on supervisor -> Working (with pulse) -> Idle,
+		//    cleans boilerplate activity via latest message, and supports 1-click Status <-> App toggle
+		const groupKeys = await page.evaluate(() =>
+			[...document.querySelectorAll("#roster-list .app-group")].map((g) => (g as HTMLElement).dataset.statusGroup),
+		);
+		expect(groupKeys).toEqual(["waiting", "working", "idle"]);
+		expect(await page.locator('#roster-list [data-status-group="working"] .working-dots').count()).toBeGreaterThan(0);
+
 		const rosterText = await page.locator("#roster-list").textContent();
+		expect(rosterText).toContain("Waiting on supervisor");
+		expect(rosterText).toContain("Working");
+		expect(rosterText).toContain("Idle");
 		expect(rosterText).toContain("DeepSeek-V4.1-Flash");
 		expect(rosterText).toContain("gpt-6-astra");
 		expect(rosterText).toContain("Awaiting prod webhook cutover sign-off");
 		expect(rosterText).toContain("Checking idempotency replay logs");
+		expect(rosterText).toContain("Building Wayland status tray icons");
+		expect(rosterText).not.toContain("[Wait interrupted by message]");
+
+		// Toggle to App grouping and back to Status
+		await page.locator("#group-by-app").click();
+		const appLabels = await page.evaluate(() =>
+			[...document.querySelectorAll("#roster-list .app-label > span:first-child")].map((n) => n.textContent),
+		);
+		expect(appLabels).toEqual(["earwig", "omarchy"]);
+		await page.locator("#group-by-status").click();
+		const restoredKeys = await page.evaluate(() =>
+			[...document.querySelectorAll("#roster-list .app-group")].map((g) => (g as HTMLElement).dataset.statusGroup),
+		);
+		expect(restoredKeys).toEqual(["waiting", "working", "idle"]);
 
 		// 3. Reply directly to the human ask from Inbox -> removes it from Waiting on you & persists reply_to
 		await page.locator("#inbox-asks input.field").first().fill("Return 410 Gone immediately.");
