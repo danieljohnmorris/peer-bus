@@ -616,9 +616,21 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 }
 .agent-row:hover { background: var(--hover); }
 .agent-row.selected { background: var(--selected); }
-.agent-row-top { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.agent-name { flex: 1; font-size: 13px; font-weight: 500; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.agent-age { font-family: var(--mono); font-size: 12px; color: var(--ink-3); font-variant-numeric: tabular-nums; flex-shrink: 0; }
+.agent-row-top { display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
+.agent-row-top .dot { margin-top: 5px; }
+.agent-name {
+  flex: 1;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.35;
+  color: var(--ink);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.agent-sub { padding-left: 15px; font-size: 12px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.agent-age { font-family: var(--mono); font-size: 12px; color: var(--ink-3); font-variant-numeric: tabular-nums; flex-shrink: 0; margin-top: 1px; }
 .agent-meta { padding-left: 15px; font-size: 12px; color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .st-warn { color: var(--warn-ink); }
 .st-err { color: var(--err-ink); }
@@ -1104,6 +1116,14 @@ export const APP_JS = String.raw`(() => {
     return str;
   }
 
+  function shortModelName(model) {
+    if (!model) return "";
+    const raw = String(model).trim();
+    const slash = raw.lastIndexOf("/");
+    const base = slash >= 0 ? raw.slice(slash + 1) : raw;
+    return base.replace(/-\d{4}(-TP\d+)?$/i, "");
+  }
+
   function formatAge(sec) {
     const n = Math.max(0, Math.floor(Number(sec) || 0));
     if (n < 60) return n + "s";
@@ -1305,11 +1325,26 @@ export const APP_JS = String.raw`(() => {
     });
   }
 
+  function isAskForHuman(m, liveIds) {
+    if (m.kind !== "ask") return false;
+    if (m.labels && (m.labels.needs_human === "true" || m.labels.needs_human === "1")) return true;
+    const to = String(m.to_id || "");
+    if (to) {
+      if (state.actor && to === state.actor.id) return true;
+      if (/^(supervisor|human|user|ui)[:@]/i.test(to) || /^(supervisor|human)$/i.test(to)) return true;
+      return false;
+    }
+    const ch = String(m.channel || "").toLowerCase();
+    if (ch === "human" || ch === "supervisor") return true;
+    return !ch && liveIds.has(m.from_id);
+  }
+
   function computeAttention(data) {
     const tasks = data.tasks || [];
     const sessions = data.sessions || [];
     const messages = data.messages || [];
     const sessionById = new Map(sessions.map((s) => [s.id, s]));
+    const liveIds = new Set(sessions.map((s) => s.id));
 
     const waitingHuman = tasks.filter((t) => (t.effective_state || t.status) === "waiting_human");
 
@@ -1317,7 +1352,7 @@ export const APP_JS = String.raw`(() => {
     for (const m of messages) {
       if (m.reply_to) repliedIds.add(m.reply_to);
     }
-    const unansweredAsks = messages.filter((m) => m.kind === "ask" && !repliedIds.has(m.id)).slice(0, 8);
+    const unansweredAsks = messages.filter((m) => !repliedIds.has(m.id) && isAskForHuman(m, liveIds)).slice(0, 8);
 
     const staleClaims = tasks.filter((t) => {
       if ((t.effective_state || t.status) !== "claimed" || !t.claimed_by_id) return false;
@@ -1446,9 +1481,14 @@ export const APP_JS = String.raw`(() => {
           : isStale ? "dot dot-err"
           : s.status === "working" ? "dot dot-accent" : "dot dot-idle";
         top.appendChild(mk("span", dotCls));
-        top.appendChild(mk("span", "agent-name", s.label || s.activity || s.name));
+        const primaryTitle = s.label || s.activity || shortSessionName(s.name);
+        top.appendChild(mk("span", "agent-name", primaryTitle));
         top.appendChild(mk("span", "agent-age", formatAge(s.age_seconds)));
         btn.appendChild(top);
+
+        if (s.label && s.activity && s.activity !== s.label) {
+          btn.appendChild(mk("div", "agent-sub", s.activity));
+        }
 
         const meta = mk("div", "agent-meta");
         const statusSpan = mk(
@@ -1457,7 +1497,9 @@ export const APP_JS = String.raw`(() => {
           effTask === "waiting_human" ? "waiting_human" : isStale ? "stale" : (s.status || "idle"),
         );
         meta.appendChild(statusSpan);
-        const bits = [shortSessionName(s.name), s.host];
+        const bits = [shortSessionName(s.name)];
+        const mdl = shortModelName(s.model);
+        if (mdl) bits.push(mdl);
         if (s.agent) bits.push(s.agent);
         if (heldTask) bits.push("#" + heldTask.id);
         meta.appendChild(mk("span", "", " · " + bits.join(" · ")));
@@ -1515,7 +1557,10 @@ export const APP_JS = String.raw`(() => {
     for (const m of unansweredAsks) {
       const box = mk("div", "nudge-box");
       const top = mk("div", "nudge-top");
-      top.appendChild(mk("span", "nudge-heading", "#" + m.id + " ask from " + m.from_name));
+      const targetDesc = m.to_id
+        ? (state.actor && m.to_id === state.actor.id ? "you" : m.to_id)
+        : (m.channel ? "#" + m.channel : "all");
+      top.appendChild(mk("span", "nudge-heading", "#" + m.id + " ask · " + shortSessionName(m.from_name) + " → " + targetDesc));
       top.appendChild(mk("span", "nudge-meta", (m.channel ? "#" + m.channel + " · " : "") + formatTimeOnly(m.ts)));
       box.appendChild(top);
       box.appendChild(mk("p", "nudge-copy", m.text));

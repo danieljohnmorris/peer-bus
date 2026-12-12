@@ -152,40 +152,58 @@ function startDaemon(): void {
 	}
 }
 
+const ACTIVITY_BOILERPLATE_RE =
+	/^(?:complete assignment thoroughly:?|\[wait interrupted[^\]]*\]|#+\s*(?:target|task|assignment|instructions|context)\s*:?|---+)$/i;
+
 const firstLine = (text: string, max = 140): string => {
-	const line =
-		text
-			.split("\n")
-			.map((candidate) => candidate.trim())
-			.find((candidate) => candidate.length > 0) ?? "";
-	return line.length > max ? `${line.slice(0, max - 1)}…` : line;
+	const candidates = text
+		.split("\n")
+		.map((candidate) => candidate.trim())
+		.filter((candidate) => candidate.length > 0);
+	const substantive =
+		candidates.find((candidate) => !ACTIVITY_BOILERPLATE_RE.test(candidate)) ?? candidates[0] ?? "";
+	return substantive.length > max ? `${substantive.slice(0, max - 1)}…` : substantive;
 };
 
-/**
- * What the session is working on, derived from its own transcript: the newest
- * human message, clipped. Read defensively — this reaches into entries the SDK
- * marks as opaque, so every field is guarded rather than asserted.
- */
-function deriveActivity(entries: readonly unknown[]): string | null {
-	for (let i = entries.length - 1; i >= 0; i--) {
-		const entry = entries[i];
-		if (typeof entry !== "object" || entry === null) continue;
-		if (!("type" in entry) || entry.type !== "message") continue;
-		if (!("message" in entry)) continue;
-		const message = entry.message;
-		if (typeof message !== "object" || message === null) continue;
-		if (!("role" in message) || message.role !== "user") continue;
-		if (!("content" in message)) continue;
-		const content = message.content;
-		if (typeof content === "string") return firstLine(content);
-		if (!Array.isArray(content)) continue;
-		for (const part of content) {
-			if (typeof part !== "object" || part === null) continue;
-			if (!("type" in part) || part.type !== "text") continue;
-			if ("text" in part && typeof part.text === "string") return firstLine(part.text);
+function extractUserText(entry: unknown): string | null {
+	if (typeof entry !== "object" || entry === null) return null;
+	if (!("type" in entry) || entry.type !== "message") return null;
+	if (!("message" in entry)) return null;
+	const message = entry.message;
+	if (typeof message !== "object" || message === null) return null;
+	if (!("role" in message) || message.role !== "user") return null;
+	if (!("content" in message)) return null;
+	const content = message.content;
+	if (typeof content === "string") return firstLine(content) || null;
+	if (!Array.isArray(content)) return null;
+	for (const part of content) {
+		if (typeof part !== "object" || part === null) continue;
+		if (!("type" in part) || part.type !== "text") continue;
+		if ("text" in part && typeof part.text === "string") {
+			const line = firstLine(part.text);
+			if (line) return line;
 		}
 	}
 	return null;
+}
+
+/**
+ * What the session is working on, derived from its own transcript: the newest
+ * substantive human message, clipped. Skips boilerplate wrapper lines and tiny
+ * follow-ups ("..", "try again", "[Wait interrupted by message]") when an
+ * earlier substantive prompt exists. Read defensively — this reaches into
+ * entries the SDK marks as opaque, so every field is guarded rather than asserted.
+ */
+function deriveActivity(entries: readonly unknown[]): string | null {
+	let fallback: string | null = null;
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const line = extractUserText(entries[i]);
+		if (!line) continue;
+		if (fallback === null) fallback = line;
+		if (ACTIVITY_BOILERPLATE_RE.test(line)) continue;
+		if (line.length >= 16) return line;
+	}
+	return fallback;
 }
 
 function modelLabel(ctx: ExtensionContext): string | null {
