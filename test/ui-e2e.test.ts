@@ -16,7 +16,29 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
 import { prepareAttachments } from "../src/attachments.ts";
+import { localHost } from "../src/store/index.ts";
 import { SqliteBusStore } from "../src/store/sqlite.ts";
+
+function execRawSql(dbPath: string, sql: string): void {
+	const req = createRequire(import.meta.url);
+	if ("Bun" in globalThis) {
+		const { Database } = req("bun:sqlite") as { Database: new (p: string) => { exec(s: string): void; close(): void } };
+		const db = new Database(dbPath);
+		try {
+			db.exec(sql);
+		} finally {
+			db.close();
+		}
+		return;
+	}
+	const { DatabaseSync } = req("node:sqlite") as { DatabaseSync: new (p: string) => { exec(s: string): void; close(): void } };
+	const db = new DatabaseSync(dbPath);
+	try {
+		db.exec(sql);
+	} finally {
+		db.close();
+	}
+}
 
 interface PlaywrightChromium {
 	launch(opts: { executablePath?: string; headless: boolean }): Promise<PlaywrightBrowser>;
@@ -549,5 +571,150 @@ describeE2e("Real-browser Playwright E2E (dist/bus.js ui)", () => {
 			8_000,
 		);
 		await store.close();
+	}, 25_000);
+
+	test("stale ghosts (>5m) stay out of Working/Idle, stale working (>2m) demotes to Idle, and same-PID subagents nest cleanly under their live parent", async () => {
+		const { dbPath } = createTempWorkspace();
+		const store = new SqliteBusStore(dbPath);
+		await store.migrate();
+
+		const host = localHost();
+		const sharedPid = process.pid;
+		const otherLivePid = process.ppid > 1 ? process.ppid : process.pid;
+		const now = Date.now();
+		const isoAgo = (sec: number) => new Date(now - sec * 1000).toISOString();
+
+		// 1. Parent + 2 live subagents + 26h ghost ALL sharing (localHost, sharedPid)
+		await store.heartbeat(
+			{ id: "p-main", name: `earwig@${host}#khgt`, host, agent: "omp", cwd: "/Users/dan/code/earwig", pid: sharedPid, model: "openai-codex/gpt-6-astra" },
+			{ status: "idle", label: "Unified Earwig parent" },
+		);
+		await store.heartbeat(
+			{ id: "p-sub1", name: `earwig@${host}#fua4`, host, agent: "omp", cwd: "/Users/dan/code/earwig", pid: sharedPid, model: "openai-codex/gpt-5.6-luna" },
+			{ status: "working", label: "Subagent 1 active" },
+		);
+		await store.heartbeat(
+			{ id: "p-sub2", name: `earwig@${host}#cien`, host, agent: "omp", cwd: "/Users/dan/code/earwig", pid: sharedPid, model: "sparks/DeepSeek-V4.1-Flash-1017-TP3" },
+			{ status: "idle", label: "Subagent 2 idle" },
+		);
+		await store.heartbeat(
+			{ id: "p-ghost", name: `earwig@${host}#bhj6`, host, agent: "omp", cwd: "/Users/dan/code/earwig", pid: sharedPid, model: "sparks/DeepSeek-V4.1-Flash-1017-TP3" },
+			{ status: "working", label: "Ghost from yesterday" },
+		);
+
+		// 2. Stale working session (>2m, <=5m) with pid:null -> alive() keeps it (<300s), UI must demote to Idle (NOT Working)
+		await store.heartbeat(
+			{ id: "s-stalework", name: `omarchy@${host}#stwk`, host, agent: "omp", cwd: "/Users/dan/code/omarchy", pid: null },
+			{ status: "working", label: "Stale working 3m ago" },
+		);
+
+		// 3. Same PID on a DIFFERENT host -> must NOT nest under localHost parent
+		await store.heartbeat(
+			{ id: "s-remote", name: "earwig@spark1#rem1", host: "spark1", agent: "omp", cwd: "/Users/dan/code/earwig", pid: sharedPid },
+			{ status: "idle", label: "Remote spark1 same PID" },
+		);
+
+		// 4. Two pid:null sessions (e.g. agy) -> must NOT nest under each other
+		await store.heartbeat(
+			{ id: "s-null1", name: `code@${host}#nul1`, host, agent: "agy", cwd: "/Users/dan/code", pid: null },
+			{ status: "idle", label: "Null PID session A" },
+		);
+		await store.heartbeat(
+			{ id: "s-null2", name: `code@${host}#nul2`, host, agent: "agy", cwd: "/Users/dan/code", pid: null },
+			{ status: "idle", label: "Null PID session B" },
+		);
+
+		// 5. Stale (>5m) local session with live PID that STILL holds a claimed task -> must stay visible in Waiting on supervisor!
+		const staleHolderId = {
+			id: "s-holder",
+			name: `deploy@${host}#hold`,
+			host,
+			agent: "omp",
+			cwd: "/Users/dan/code/deploy",
+			pid: otherLivePid === sharedPid ? 1 : otherLivePid,
+		};
+		await store.heartbeat(staleHolderId, { status: "working", label: "Stale task holder" });
+		const held = await store.createTask(staleHolderId, { title: "Long running migration", channel: "deploy" });
+		await store.claimTask(staleHolderId, { id: held.id, leaseSeconds: 900 });
+
+		await store.close();
+
+		// Backdate started_at and last_seen directly in SQLite to mirror real production timestamps
+		execRawSql(
+			dbPath,
+			`
+			UPDATE sessions SET started_at = '${isoAgo(96012)}', last_seen = '${isoAgo(96012)}' WHERE id = 'p-ghost';
+			UPDATE sessions SET started_at = '${isoAgo(7200)}', last_seen = '${isoAgo(10)}' WHERE id = 'p-main';
+			UPDATE sessions SET started_at = '${isoAgo(1200)}', last_seen = '${isoAgo(10)}' WHERE id = 'p-sub1';
+			UPDATE sessions SET started_at = '${isoAgo(600)}', last_seen = '${isoAgo(10)}' WHERE id = 'p-sub2';
+			UPDATE sessions SET started_at = '${isoAgo(900)}', last_seen = '${isoAgo(180)}' WHERE id = 's-stalework';
+			UPDATE sessions SET started_at = '${isoAgo(900)}', last_seen = '${isoAgo(600)}' WHERE id = 's-holder';
+			`,
+		);
+
+		const { baseUrl } = await startBuiltUi(dbPath, ["--supervisor"]);
+		const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: "dark" });
+		cleanups.push(() => ctx.close());
+		const page = await ctx.newPage();
+		const errors = attachErrorWatchers(page);
+
+		await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
+		await page.waitForSelector("#roster-list button");
+
+		// 1. Waiting on supervisor contains stale task holder (NOT hidden as a ghost!)
+		const waitingText = (await page.locator('#roster-list [data-status-group="waiting"]').textContent()) ?? "";
+		expect(waitingText).toContain("Stale task holder");
+
+		// 2. Working contains ONLY the earwig parent tree (elevated because sub1 is working!) — NOT the 26h ghost or 3m stale-working session
+		const workingGroup = page.locator('#roster-list [data-status-group="working"]');
+		const workingText = (await workingGroup.textContent()) ?? "";
+		expect(workingText).toContain("Unified Earwig parent");
+		expect(workingText).toContain("2 subagents");
+		expect(workingText).not.toContain("Ghost from yesterday");
+		expect(workingText).not.toContain("Stale working 3m ago");
+		expect(await workingGroup.locator(".working-dots").count()).toBeGreaterThan(0);
+
+		// 3. Nested .subagent-tree under p-main contains ONLY p-sub1 and p-sub2 (NOT p-ghost, NOT s-remote, NOT null-pid)
+		const subTree = page.locator('#roster-list .subagent-tree[data-parent-id="p-main"]');
+		expect(await subTree.locator(".subagent-row").count()).toBe(2);
+		const subTreeText = (await subTree.textContent()) ?? "";
+		expect(subTreeText).toContain("Subagent 1 active");
+		expect(subTreeText).toContain("Subagent 2 idle");
+		expect(subTreeText).not.toContain("Ghost from yesterday");
+		expect(subTreeText).not.toContain("Remote spark1 same PID");
+
+		// 4. Idle contains s-stalework (demoted from Working), s-remote (different host), s-null1, s-null2 (independent pid:null)
+		const idleText = (await page.locator('#roster-list [data-status-group="idle"]').textContent()) ?? "";
+		expect(idleText).toContain("Stale working 3m ago");
+		expect(idleText).toContain("Remote spark1 same PID");
+		expect(idleText).toContain("Null PID session A");
+		expect(idleText).toContain("Null PID session B");
+		expect(idleText).not.toContain("Ghost from yesterday");
+		// Only 1 .subagent-tree exists in the entire rail (pid:null and cross-host sessions were NOT nested)
+		expect(await page.locator("#roster-list .subagent-tree").count()).toBe(1);
+
+		// 5. Stale (>5m) section is collapsed by default with 1 ghost, and expands on click
+		const staleDetails = page.locator('#roster-list details[data-status-group="stale"]');
+		expect(await staleDetails.count()).toBe(1);
+		expect(await page.evaluate(() => (document.querySelector('#roster-list details[data-status-group="stale"]') as HTMLDetailsElement)?.open)).toBe(false);
+		await staleDetails.locator("summary").click();
+		expect(await page.evaluate(() => (document.querySelector('#roster-list details[data-status-group="stale"]') as HTMLDetailsElement)?.open)).toBe(true);
+		expect((await staleDetails.textContent()) ?? "").toContain("Ghost from yesterday");
+
+		// 6. Workspace summary counts live trees + subagents + excludes stale ghost from active working count
+		const inboxMeta = (await page.locator("#inbox-apps-meta").textContent()) ?? "";
+		expect(inboxMeta).toContain("8 live");
+		expect(inboxMeta).toContain("1 stale");
+		const earwigWsText = (await page.locator("#inbox-apps-list .flat-row", { hasText: "earwig" }).textContent()) ?? "";
+		expect(earwigWsText).toContain("1 working");
+		expect(earwigWsText).toContain("2 subagents");
+
+		// 7. Clicking a nested subagent opens its own detail workspace
+		await subTree.locator(".subagent-row", { hasText: "Subagent 1 active" }).click();
+		await page.waitForSelector("#view-detail:not(.hidden)");
+		expect(await page.locator("#detail-title").textContent()).toBe("Subagent 1 active");
+
+		await expectNoHorizontalOverflow(page);
+		expect(errors).toEqual([]);
 	}, 25_000);
 });

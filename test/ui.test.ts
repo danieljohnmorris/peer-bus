@@ -1319,4 +1319,199 @@ describe("Local Web Inspector (peer-bus ui, FR-18..FR-21)", () => {
 			await store.close();
 		}
 	});
+
+	test("FakeDOM nests same-PID subagents, keeps pid:null and cross-host independent, and quarantines >5m ghosts into Stale", async () => {
+		const dir = makeTempDir();
+		const store = new SqliteBusStore(join(dir, "bus.sqlite"));
+		await store.migrate();
+
+		const baseNow = Date.now();
+		const mockSessions = [
+			{
+				id: "ghost-old",
+				name: "earwig@Hades#bhj6",
+				host: "Hades",
+				agent: "omp",
+				cwd: "/Users/dan/code/earwig",
+				model: "sparks/DeepSeek-V4.1-Flash-1017-TP3",
+				label: "Yesterday ghost",
+				activity: null,
+				status: "working",
+				pid: 15095,
+				version: "1.5.1",
+				started_at: new Date(baseNow - 96_000_000).toISOString(),
+				last_seen: new Date(baseNow - 96_000_000).toISOString(),
+				age_seconds: 96_000,
+			},
+			{
+				id: "live-parent",
+				name: "earwig@Hades#khgt",
+				host: "Hades",
+				agent: "omp",
+				cwd: "/Users/dan/code/earwig",
+				model: "openai-codex/gpt-6-astra",
+				label: "Earwig parent",
+				activity: "hows it going",
+				status: "idle",
+				pid: 15095,
+				version: "1.5.1",
+				started_at: new Date(baseNow - 7_200_000).toISOString(),
+				last_seen: new Date(baseNow - 10_000).toISOString(),
+				age_seconds: 10,
+			},
+			{
+				id: "live-sub",
+				name: "earwig@Hades#fua4",
+				host: "Hades",
+				agent: "omp",
+				cwd: "/Users/dan/code/earwig",
+				model: "openai-codex/gpt-5.6-luna",
+				label: "Earwig child worker",
+				activity: null,
+				status: "working",
+				pid: 15095,
+				version: "1.5.1",
+				started_at: new Date(baseNow - 600_000).toISOString(),
+				last_seen: new Date(baseNow - 10_000).toISOString(),
+				age_seconds: 10,
+			},
+			{
+				id: "remote-same-pid",
+				name: "earwig@spark1#rem1",
+				host: "spark1",
+				agent: "omp",
+				cwd: "/Users/dan/code/earwig",
+				model: "gpt-5.4",
+				label: "Spark1 independent",
+				activity: null,
+				status: "idle",
+				pid: 15095,
+				version: "1.5.1",
+				started_at: new Date(baseNow - 300_000).toISOString(),
+				last_seen: new Date(baseNow - 10_000).toISOString(),
+				age_seconds: 10,
+			},
+			{
+				id: "null-a",
+				name: "code@Hades#n1",
+				host: "Hades",
+				agent: "agy",
+				cwd: "/Users/dan/code",
+				model: "gemini-4-neon-high",
+				label: "Null pid A",
+				activity: null,
+				status: "idle",
+				pid: null,
+				version: "1.5.1",
+				started_at: new Date(baseNow - 200_000).toISOString(),
+				last_seen: new Date(baseNow - 5_000).toISOString(),
+				age_seconds: 5,
+			},
+			{
+				id: "null-b",
+				name: "code@Hades#n2",
+				host: "Hades",
+				agent: "agy",
+				cwd: "/Users/dan/code",
+				model: "gemini-4-neon-high",
+				label: "Null pid B",
+				activity: null,
+				status: "idle",
+				pid: null,
+				version: "1.5.1",
+				started_at: new Date(baseNow - 100_000).toISOString(),
+				last_seen: new Date(baseNow - 5_000).toISOString(),
+				age_seconds: 5,
+			},
+		];
+
+		const handler = createUiHandler(store, { host: "127.0.0.1", port: 4173, supervisor: true });
+		try {
+			const htmlRes = await invokeUi(handler, "/");
+			const jsRes = await invokeUi(handler, "/app.js");
+			const byId = new Map<string, FakeElement>();
+			const root = new FakeElement("body");
+			for (const m of htmlRes.body.matchAll(/id="([a-z0-9-]+)"/gi)) {
+				const id = m[1]!;
+				if (!byId.has(id)) {
+					const el = new FakeElement("div", id);
+					byId.set(id, el);
+					root.appendChild(el);
+				}
+			}
+			const consoleErrors: unknown[] = [];
+			const sandbox: Record<string, unknown> = {
+				URLSearchParams,
+				Date,
+				Math,
+				Map,
+				Set,
+				Array,
+				Object,
+				String,
+				Number,
+				RegExp,
+				JSON,
+				encodeURIComponent,
+				console: { error: (...a: unknown[]) => consoleErrors.push(a), warn: () => {}, log: () => {} },
+				localStorage: { getItem: () => null, setItem: () => {} },
+				setInterval: () => 1,
+				setTimeout,
+				clearTimeout,
+				document: {
+					documentElement: new FakeElement("html"),
+					getElementById: (id: string) => byId.get(id) ?? null,
+					createElement: (tag: string) => new FakeElement(tag),
+					createElementNS: (_ns: string, tag: string) => new FakeElement(tag),
+					querySelector: (sel: string) => root.querySelector(sel),
+					querySelectorAll: (sel: string) => root.querySelectorAll(sel),
+				},
+				fetch: async () => ({
+					ok: true,
+					status: 200,
+					json: async () => ({
+						backend: "sqlite",
+						supervisor: true,
+						actor: { id: "supervisor:Hades", name: "supervisor@Hades" },
+						sessions: mockSessions,
+						channels: [],
+						messages: [],
+						reactions: {},
+						tasks: [],
+						scheduled: [],
+						events: [],
+						latest_event_seq: 1,
+					}),
+				}),
+				EventSource: class {
+					addEventListener() {}
+				},
+			};
+			sandbox.window = sandbox;
+			vm.runInNewContext(jsRes.body, sandbox);
+			await new Promise((r) => setTimeout(r, 30));
+
+			expect(consoleErrors).toEqual([]);
+			// Live count excludes the 96,000s ghost (5 live, 1 stale)
+			expect(byId.get("roster-count")!.textContent).toBe("5");
+			expect(byId.get("inbox-apps-meta")!.textContent).toBe("5 live · 1 stale");
+
+			const roster = byId.get("roster-list")!;
+			const groups = roster.childNodes;
+			// Working, Idle, Stale (>5m)
+			expect(groups.map((g) => g.dataset.statusGroup)).toEqual(["working", "idle", "stale"]);
+			expect(groups[0]!.textContent).toContain("Earwig parent");
+			expect(groups[0]!.textContent).toContain("1 subagent");
+			expect(groups[0]!.textContent).toContain("Earwig child worker");
+			expect(groups[0]!.textContent).not.toContain("Yesterday ghost");
+			expect(groups[1]!.textContent).toContain("Spark1 independent");
+			expect(groups[1]!.textContent).toContain("Null pid A");
+			expect(groups[1]!.textContent).toContain("Null pid B");
+			expect(groups[2]!.textContent).toContain("Yesterday ghost");
+			expect(roster.querySelectorAll(".subagent-tree")).toHaveLength(1);
+		} finally {
+			handler.close();
+			await store.close();
+		}
+	});
 });

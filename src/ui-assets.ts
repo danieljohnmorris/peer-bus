@@ -684,6 +684,57 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 .st-err { color: var(--err-ink); }
 .st-work { color: var(--accent); font-weight: 500; }
 
+.session-tree { display: flex; flex-direction: column; gap: 2px; }
+.subagent-tree {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-left: 14px;
+  padding-left: 8px;
+  border-left: 1px solid var(--line);
+}
+.subagent-row {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  text-align: left;
+}
+.subagent-row:hover { background: var(--hover); }
+.subagent-row.selected { background: var(--selected); border-color: var(--line); }
+.subagent-row.is-working { background: rgba(106, 162, 255, 0.05); }
+.subagent-name {
+  flex: 1;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--ink-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.subagent-meta { padding-left: 15px; font-size: 12px; color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.stale-group { margin-top: 4px; }
+.stale-summary {
+  list-style: none;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 9px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-3);
+  border-radius: 6px;
+}
+.stale-summary::-webkit-details-marker { display: none; }
+.stale-summary:hover { background: var(--hover); color: var(--ink-2); }
+.stale-list { display: flex; flex-direction: column; gap: 2px; margin-top: 2px; opacity: 0.72; }
+
 .channel-list { display: flex; flex-direction: column; gap: 2px; }
 .channel-btn {
   width: 100%;
@@ -1079,6 +1130,8 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 
 export const APP_JS = String.raw`(() => {
   const STALE_SECONDS = 90;
+  const STALE_WORKING_SECONDS = 120;
+  const GHOST_SESSION_SECONDS = 300;
   const state = {
     view: "inbox",
     selectedSessionId: null,
@@ -1229,13 +1282,109 @@ export const APP_JS = String.raw`(() => {
     return wrap;
   }
 
+  function buildTaskOwnerMap(tasks) {
+    const taskByOwner = new Map();
+    for (const t of tasks || []) {
+      const eff = t.effective_state || t.status;
+      if ((eff === "waiting_human" || eff === "claimed") && t.claimed_by_id && !taskByOwner.has(t.claimed_by_id)) {
+        taskByOwner.set(t.claimed_by_id, t);
+      }
+    }
+    return taskByOwner;
+  }
+
   function sessionBucket(session, taskByOwner) {
     const heldTask = taskByOwner.get(session.id);
     const effTask = heldTask ? (heldTask.effective_state || heldTask.status) : null;
-    const isStale = effTask === "claimed" && (session.age_seconds ?? 0) > STALE_SECONDS;
-    if (effTask === "waiting_human" || isStale) return { bucket: "waiting", heldTask, effTask, isStale };
-    if (session.status === "working" || effTask === "claimed") return { bucket: "working", heldTask, effTask, isStale };
-    return { bucket: "idle", heldTask, effTask, isStale };
+    const age = Number(session.age_seconds ?? 0);
+    const isStaleTask = effTask === "claimed" && age > STALE_SECONDS;
+    if (effTask === "waiting_human" || isStaleTask) {
+      return { bucket: "waiting", heldTask, effTask, isStale: isStaleTask, isGhost: false };
+    }
+    if (!heldTask && age > GHOST_SESSION_SECONDS) {
+      return { bucket: "stale", heldTask: null, effTask: null, isStale: true, isGhost: true };
+    }
+    if ((session.status === "working" || effTask === "claimed") && age <= STALE_WORKING_SECONDS) {
+      return { bucket: "working", heldTask, effTask, isStale: false, isGhost: false };
+    }
+    return { bucket: "idle", heldTask, effTask, isStale: false, isGhost: false };
+  }
+
+  function parseStartedAtMs(session) {
+    const t = session && session.started_at ? Date.parse(session.started_at) : NaN;
+    return Number.isFinite(t) ? t : Number.MAX_SAFE_INTEGER;
+  }
+
+  function buildSessionTrees(sessions, taskByOwner) {
+    const bucketRank = { waiting: 0, working: 1, idle: 2, stale: 3 };
+    const live = [];
+    const staleGhosts = [];
+    for (const s of sessions || []) {
+      const info = sessionBucket(s, taskByOwner);
+      if (info.isGhost) staleGhosts.push({ s, info });
+      else live.push({ s, info });
+    }
+    staleGhosts.sort((a, b) => (a.s.age_seconds ?? 0) - (b.s.age_seconds ?? 0));
+
+    // Group live sessions sharing the same (host, pid) into parent + nested subagents.
+    // Never group sessions with missing/zero pid (e.g. external harnesses without a shared process).
+    const byPidKey = new Map();
+    const standalone = [];
+    for (const item of live) {
+      const pid = item.s.pid;
+      const host = item.s.host;
+      if (typeof pid === "number" && pid > 0 && host) {
+        const key = host + ":" + pid;
+        if (!byPidKey.has(key)) byPidKey.set(key, []);
+        byPidKey.get(key).push(item);
+      } else {
+        standalone.push(item);
+      }
+    }
+
+    const trees = [];
+    const makeTree = (parentItem, childItems) => {
+      const all = [parentItem, ...childItems];
+      let bestBucket = parentItem.info.bucket;
+      for (const it of childItems) {
+        if (bucketRank[it.info.bucket] < bucketRank[bestBucket]) bestBucket = it.info.bucket;
+      }
+      const workingChildren = childItems.filter((c) => c.info.bucket === "working").length;
+      const minAge = Math.min(...all.map((it) => Number(it.s.age_seconds ?? 0)));
+      return {
+        parent: parentItem,
+        children: childItems,
+        groupBucket: bestBucket,
+        workingChildren,
+        minAge,
+      };
+    };
+
+    for (const group of byPidKey.values()) {
+      if (group.length === 1) {
+        trees.push(makeTree(group[0], []));
+      } else {
+        const ordered = [...group].sort((a, b) => {
+          const ta = parseStartedAtMs(a.s);
+          const tb = parseStartedAtMs(b.s);
+          if (ta !== tb) return ta - tb;
+          const la = a.s.label ? 0 : 1;
+          const lb = b.s.label ? 0 : 1;
+          if (la !== lb) return la - lb;
+          return String(a.s.id).localeCompare(String(b.s.id));
+        });
+        const parentItem = ordered[0];
+        const childItems = ordered
+          .slice(1)
+          .sort((a, b) => bucketRank[a.info.bucket] - bucketRank[b.info.bucket] || (a.s.age_seconds ?? 0) - (b.s.age_seconds ?? 0));
+        trees.push(makeTree(parentItem, childItems));
+      }
+    }
+    for (const item of standalone) {
+      trees.push(makeTree(item, []));
+    }
+
+    return { trees, staleGhosts, liveCount: live.length };
   }
 
   function formatAge(sec) {
@@ -1561,10 +1710,11 @@ export const APP_JS = String.raw`(() => {
     return box;
   }
 
-  function renderSessionRow(s, info, latestMsgBySession, includeAppPrefix) {
-    const { bucket, heldTask, effTask, isStale } = info;
+  function renderSessionRow(s, info, latestMsgBySession, includeAppPrefix, childCount, workingChildren) {
+    const { bucket, heldTask, effTask, isStale, isGhost } = info;
+    const effectiveWorking = bucket === "working" || (workingChildren > 0 && bucket !== "waiting" && !isGhost);
     const rowCls = "agent-row"
-      + (bucket === "working" ? " is-working" : bucket === "waiting" ? " is-waiting" : "")
+      + (effectiveWorking ? " is-working" : bucket === "waiting" ? " is-waiting" : "")
       + (state.view === "detail" && state.selectedSessionId === s.id ? " selected" : "");
     const btn = mk("button", rowCls);
     btn.type = "button";
@@ -1572,13 +1722,13 @@ export const APP_JS = String.raw`(() => {
 
     const top = mk("div", "agent-row-top");
     const dotCls = effTask === "waiting_human" ? "dot dot-warn"
-      : isStale ? "dot dot-err"
-      : bucket === "working" ? "dot dot-accent" : "dot dot-idle";
+      : isStale && !isGhost ? "dot dot-err"
+      : effectiveWorking ? "dot dot-accent" : "dot dot-idle";
     top.appendChild(mk("span", dotCls));
     const headline = resolveSessionHeadline(s, latestMsgBySession);
     top.appendChild(mk("span", "agent-name", headline));
     const right = mk("span", "agent-right");
-    if (bucket === "working") right.appendChild(mkWorkingDots());
+    if (effectiveWorking) right.appendChild(mkWorkingDots());
     right.appendChild(mk("span", "agent-age", formatAge(s.age_seconds)));
     top.appendChild(right);
     btn.appendChild(top);
@@ -1589,8 +1739,12 @@ export const APP_JS = String.raw`(() => {
     }
 
     const meta = mk("div", "agent-meta");
-    const statusText = effTask === "waiting_human" ? "waiting" : isStale ? "stale" : bucket === "working" ? "working" : (s.status || "idle");
-    const statusCls = effTask === "waiting_human" ? "st-warn" : isStale ? "st-err" : bucket === "working" ? "st-work" : "";
+    const statusText = isGhost ? "stale"
+      : effTask === "waiting_human" ? "waiting"
+      : isStale ? "stale"
+      : effectiveWorking ? "working"
+      : "idle";
+    const statusCls = effTask === "waiting_human" ? "st-warn" : isStale && !isGhost ? "st-err" : effectiveWorking ? "st-work" : "";
     meta.appendChild(mk("span", statusCls, statusText));
     const bits = [];
     if (includeAppPrefix) bits.push(deriveAppName(s));
@@ -1603,10 +1757,80 @@ export const APP_JS = String.raw`(() => {
     const mdl = shortModelName(s.model);
     if (mdl) bits.push(mdl);
     if (s.agent) bits.push(s.agent);
+    if (childCount > 0) bits.push(childCount + (childCount === 1 ? " subagent" : " subagents"));
     if (heldTask) bits.push("#" + heldTask.id);
     meta.appendChild(mk("span", "", " · " + bits.join(" · ")));
     btn.appendChild(meta);
     return btn;
+  }
+
+  function renderSubagentRow(item, latestMsgBySession) {
+    const { s, info } = item;
+    const { bucket, heldTask, effTask, isStale } = info;
+    const cls = "subagent-row"
+      + (bucket === "working" ? " is-working" : "")
+      + (state.view === "detail" && state.selectedSessionId === s.id ? " selected" : "");
+    const btn = mk("button", cls);
+    btn.type = "button";
+    btn.addEventListener("click", () => setView("detail", s.id));
+
+    const top = mk("div", "agent-row-top");
+    const dotCls = effTask === "waiting_human" ? "dot dot-warn"
+      : isStale ? "dot dot-err"
+      : bucket === "working" ? "dot dot-accent" : "dot dot-idle";
+    top.appendChild(mk("span", dotCls));
+    top.appendChild(mk("span", "subagent-name", resolveSessionHeadline(s, latestMsgBySession)));
+    const right = mk("span", "agent-right");
+    if (bucket === "working") right.appendChild(mkWorkingDots());
+    right.appendChild(mk("span", "agent-age", formatAge(s.age_seconds)));
+    top.appendChild(right);
+    btn.appendChild(top);
+
+    const bits = [shortSessionName(s.name)];
+    const mdl = shortModelName(s.model);
+    if (mdl) bits.push(mdl);
+    if (heldTask) bits.push("#" + heldTask.id);
+    btn.appendChild(mk("div", "subagent-meta", bits.join(" · ")));
+    return btn;
+  }
+
+  function renderSessionTree(tree, latestMsgBySession, includeAppPrefix) {
+    const wrap = mk("div", "session-tree");
+    wrap.appendChild(
+      renderSessionRow(
+        tree.parent.s,
+        tree.parent.info,
+        latestMsgBySession,
+        includeAppPrefix,
+        tree.children.length,
+        tree.workingChildren,
+      ),
+    );
+    if (tree.children.length > 0) {
+      const sub = mk("div", "subagent-tree");
+      sub.dataset.parentId = tree.parent.s.id;
+      for (const child of tree.children) {
+        sub.appendChild(renderSubagentRow(child, latestMsgBySession));
+      }
+      wrap.appendChild(sub);
+    }
+    return wrap;
+  }
+
+  function renderStaleSection(container, staleGhosts, latestMsgBySession) {
+    if (!staleGhosts || staleGhosts.length === 0) return;
+    const details = mk("details", "stale-group");
+    details.dataset.statusGroup = "stale";
+    const summary = mk("summary", "stale-summary");
+    summary.appendChild(mk("span", "", "Stale (>5m)"));
+    summary.appendChild(mk("span", "app-sub", String(staleGhosts.length)));
+    details.appendChild(summary);
+    const list = mk("div", "stale-list");
+    for (const item of staleGhosts) {
+      list.appendChild(renderSessionRow(item.s, item.info, latestMsgBySession, true, 0, 0));
+    }
+    details.appendChild(list);
+    container.appendChild(details);
   }
 
   function renderRosterInto(container, data) {
@@ -1616,15 +1840,9 @@ export const APP_JS = String.raw`(() => {
       container.appendChild(mk("div", "muted", "No live sessions."));
       return;
     }
-    const taskByOwner = new Map();
-    for (const t of data.tasks || []) {
-      const eff = t.effective_state || t.status;
-      if ((eff === "waiting_human" || eff === "claimed") && t.claimed_by_id && !taskByOwner.has(t.claimed_by_id)) {
-        taskByOwner.set(t.claimed_by_id, t);
-      }
-    }
+    const taskByOwner = buildTaskOwnerMap(data.tasks);
     const latestMsgBySession = buildLatestMsgMap(data.messages);
-    const enriched = sessions.map((s) => ({ s, info: sessionBucket(s, taskByOwner) }));
+    const { trees, staleGhosts } = buildSessionTrees(sessions, taskByOwner);
 
     if (state.rosterGroupBy === "status") {
       const buckets = [
@@ -1633,9 +1851,9 @@ export const APP_JS = String.raw`(() => {
         { key: "idle", title: "Idle", cls: "app-label app-label-idle" },
       ];
       for (const b of buckets) {
-        const items = enriched
-          .filter((x) => x.info.bucket === b.key)
-          .sort((a, c) => (a.s.age_seconds ?? 0) - (c.s.age_seconds ?? 0));
+        const items = trees
+          .filter((tr) => tr.groupBucket === b.key)
+          .sort((a, c) => a.minAge - c.minAge);
         if (items.length === 0) continue;
         const grp = mk("div", "app-group");
         grp.dataset.statusGroup = b.key;
@@ -1643,35 +1861,41 @@ export const APP_JS = String.raw`(() => {
         lbl.appendChild(mk("span", "", b.title));
         lbl.appendChild(mk("span", "app-sub", String(items.length)));
         grp.appendChild(lbl);
-        for (const item of items) {
-          grp.appendChild(renderSessionRow(item.s, item.info, latestMsgBySession, true));
+        for (const tr of items) {
+          grp.appendChild(renderSessionTree(tr, latestMsgBySession, true));
         }
         container.appendChild(grp);
       }
+      renderStaleSection(container, staleGhosts, latestMsgBySession);
       return;
     }
 
     const bucketRank = { waiting: 0, working: 1, idle: 2 };
-    const appEntries = [...groupSessionsByApp(sessions)].map(([app, group]) => {
-      const items = group
-        .map((s) => ({ s, info: sessionBucket(s, taskByOwner) }))
-        .sort((a, b) => bucketRank[a.info.bucket] - bucketRank[b.info.bucket] || (a.s.age_seconds ?? 0) - (b.s.age_seconds ?? 0));
-      const bestRank = items.length ? bucketRank[items[0].info.bucket] : 2;
-      return { app, items, bestRank };
+    const byApp = new Map();
+    for (const tr of trees) {
+      const app = deriveAppName(tr.parent.s);
+      if (!byApp.has(app)) byApp.set(app, []);
+      byApp.get(app).push(tr);
+    }
+    const appEntries = [...byApp.entries()].map(([app, groupTrees]) => {
+      groupTrees.sort((a, b) => bucketRank[a.groupBucket] - bucketRank[b.groupBucket] || a.minAge - b.minAge);
+      const bestRank = groupTrees.length ? bucketRank[groupTrees[0].groupBucket] : 2;
+      return { app, trees: groupTrees, bestRank };
     });
     appEntries.sort((a, b) => a.bestRank - b.bestRank || a.app.localeCompare(b.app));
 
-    for (const { app, items } of appEntries) {
+    for (const { app, trees: groupTrees } of appEntries) {
       const grp = mk("div", "app-group");
       const lbl = mk("div", "app-label");
       lbl.appendChild(mk("span", "", app));
-      lbl.appendChild(mk("span", "app-sub", items.length + (items.length === 1 ? " session" : " sessions")));
+      lbl.appendChild(mk("span", "app-sub", groupTrees.length + (groupTrees.length === 1 ? " session" : " sessions")));
       grp.appendChild(lbl);
-      for (const item of items) {
-        grp.appendChild(renderSessionRow(item.s, item.info, latestMsgBySession, false));
+      for (const tr of groupTrees) {
+        grp.appendChild(renderSessionTree(tr, latestMsgBySession, false));
       }
       container.appendChild(grp);
     }
+    renderStaleSection(container, staleGhosts, latestMsgBySession);
   }
 
   function renderChannels(channels) {
@@ -1803,59 +2027,66 @@ export const APP_JS = String.raw`(() => {
 
     if (el("inbox-empty")) el("inbox-empty").classList.toggle("hidden", total > 0);
 
-    // Live sessions grouped by app summary
+    // Live sessions grouped by workspace summary (excludes stale ghosts and nests subagents cleanly)
     const appsList = el("inbox-apps-list");
     appsList.replaceChildren();
     const sessions = data.sessions || [];
-    if (el("inbox-apps-meta")) el("inbox-apps-meta").textContent = sessions.length + " live";
-    if (el("mobile-apps-meta")) el("mobile-apps-meta").textContent = sessions.length + " live";
-    if (sessions.length === 0) {
+    const taskByOwner = buildTaskOwnerMap(data.tasks);
+    const { trees, staleGhosts, liveCount } = buildSessionTrees(sessions, taskByOwner);
+    const liveMeta = staleGhosts.length > 0 ? liveCount + " live · " + staleGhosts.length + " stale" : liveCount + " live";
+    if (el("inbox-apps-meta")) el("inbox-apps-meta").textContent = liveMeta;
+    if (el("mobile-apps-meta")) el("mobile-apps-meta").textContent = liveMeta;
+    if (trees.length === 0) {
       appsList.appendChild(mk("div", "empty-note", "No active sessions registered."));
       return;
     }
-    const waitingOwnerIds = new Set(waitingHuman.map((t) => t.claimed_by_id).filter(Boolean));
-    const staleOwnerIds = new Set(staleClaims.map((t) => t.claimed_by_id).filter(Boolean));
     const latestMsgBySession = buildLatestMsgMap(data.messages);
-    const appSummaries = [...groupSessionsByApp(sessions)].map(([app, group]) => {
-      const waiting = group.filter((s) => waitingOwnerIds.has(s.id)).length;
-      const stale = group.filter((s) => !waitingOwnerIds.has(s.id) && staleOwnerIds.has(s.id)).length;
-      const working = group.filter((s) => !waitingOwnerIds.has(s.id) && !staleOwnerIds.has(s.id) && s.status === "working").length;
-      const idle = group.length - waiting - stale - working;
-      const rank = waiting > 0 || stale > 0 ? 0 : working > 0 ? 1 : 2;
-      return { app, group, waiting, stale, working, idle, rank };
+    const byWorkspace = new Map();
+    for (const tr of trees) {
+      const ws = deriveAppName(tr.parent.s);
+      if (!byWorkspace.has(ws)) byWorkspace.set(ws, []);
+      byWorkspace.get(ws).push(tr);
+    }
+    const appSummaries = [...byWorkspace.entries()].map(([app, wsTrees]) => {
+      const waiting = wsTrees.filter((tr) => tr.groupBucket === "waiting").length;
+      const working = wsTrees.filter((tr) => tr.groupBucket === "working").length;
+      const idle = wsTrees.filter((tr) => tr.groupBucket === "idle").length;
+      const subagents = wsTrees.reduce((acc, tr) => acc + tr.children.length, 0);
+      const rank = waiting > 0 ? 0 : working > 0 ? 1 : 2;
+      return { app, wsTrees, waiting, working, idle, subagents, rank };
     });
     appSummaries.sort((a, b) => a.rank - b.rank || a.app.localeCompare(b.app));
 
-    for (const { app, group, waiting, stale, working, idle } of appSummaries) {
-      const primary =
-        group.find((s) => waitingOwnerIds.has(s.id)) ||
-        group.find((s) => staleOwnerIds.has(s.id)) ||
-        group.find((s) => s.status === "working") ||
-        group[0];
-      const hosts = [...new Set(group.map((s) => s.host))].join(", ");
+    for (const { app, wsTrees, waiting, working, idle, subagents } of appSummaries) {
+      const primaryTree =
+        wsTrees.find((tr) => tr.groupBucket === "waiting") ||
+        wsTrees.find((tr) => tr.groupBucket === "working") ||
+        wsTrees[0];
+      const primary = primaryTree.parent.s;
+      const hosts = [...new Set(wsTrees.map((tr) => tr.parent.s.host))].join(", ");
       const row = mk("button", "flat-row flat-row-btn");
       row.type = "button";
       row.addEventListener("click", () => setView("detail", primary.id));
 
       const top = mk("div", "flat-row-top");
       const left = mk("span", "agent-row-top");
-      const dotCls = waiting > 0 ? "dot dot-warn" : stale > 0 ? "dot dot-err" : working > 0 ? "dot dot-accent" : "dot dot-idle";
+      const dotCls = waiting > 0 ? "dot dot-warn" : working > 0 ? "dot dot-accent" : "dot dot-idle";
       left.appendChild(mk("span", dotCls));
       left.appendChild(mk("span", "flat-row-title", app));
       top.appendChild(left);
       const summary = [
         waiting > 0 ? waiting + " waiting" : null,
-        stale > 0 ? stale + " stale" : null,
         working > 0 ? working + " working" : null,
+        subagents > 0 ? subagents + (subagents === 1 ? " subagent" : " subagents") : null,
         idle > 0 ? idle + " idle" : null,
       ].filter(Boolean).join(" · ");
       const right = mk("span", "agent-right");
       if (working > 0) right.appendChild(mkWorkingDots());
-      right.appendChild(mk("span", waiting > 0 ? "agent-age st-warn" : stale > 0 ? "agent-age st-err" : working > 0 ? "agent-age st-work" : "agent-age", summary));
+      right.appendChild(mk("span", waiting > 0 ? "agent-age st-warn" : working > 0 ? "agent-age st-work" : "agent-age", summary));
       top.appendChild(right);
       row.appendChild(top);
 
-      row.appendChild(mk("div", "flat-row-sub", hosts + " · " + group.map((s) => shortSessionName(s.name)).join(", ")));
+      row.appendChild(mk("div", "flat-row-sub", hosts + " · " + wsTrees.map((tr) => shortSessionName(tr.parent.s.name)).join(", ")));
       const primaryHeadline = resolveSessionHeadline(primary, latestMsgBySession);
       if (primaryHeadline && primaryHeadline !== shortSessionName(primary.name)) {
         row.appendChild(mk("div", "flat-row-body", primaryHeadline));
@@ -2344,7 +2575,8 @@ export const APP_JS = String.raw`(() => {
 
     el("backend-badge").textContent = data.backend || "-";
     el("mode-badge").textContent = state.supervisor ? (state.actor && state.actor.name ? state.actor.name : "supervisor") : "read-only";
-    el("roster-count").textContent = String(data.sessions ? data.sessions.length : 0);
+    const { liveCount } = buildSessionTrees(data.sessions || [], buildTaskOwnerMap(data.tasks));
+    el("roster-count").textContent = String(liveCount);
     el("nav-seq-count").textContent = "#" + (data.latest_event_seq || 0);
     if (data.tailscale_host && el("conn-host")) {
       el("conn-host").textContent = data.tailscale_host;
