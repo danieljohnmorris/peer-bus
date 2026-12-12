@@ -109,7 +109,7 @@ export const INDEX_HTML = `<!doctype html>
   <header class="m-header mobile-only" id="mobile-header">
     <button type="button" id="m-back-btn" class="m-back hidden">
       <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><use href="#ico-back"></use></svg>
-      <span>Apps</span>
+      <span>Sessions</span>
     </button>
     <span id="m-header-title" class="m-title">Inbox</span>
     <div class="m-header-right">
@@ -168,7 +168,7 @@ export const INDEX_HTML = `<!doctype html>
           <span class="rail-head-title"><span>Sessions</span><span id="roster-count" class="count">0</span></span>
           <span class="rail-group-toggle" role="group" aria-label="Group sessions by">
             <button type="button" id="group-by-status" class="mini-tab active" data-group="status">Status</button>
-            <button type="button" id="group-by-app" class="mini-tab" data-group="app">App</button>
+            <button type="button" id="group-by-app" class="mini-tab" data-group="app">Workspace</button>
           </span>
         </div>
         <div id="roster-list" class="app-groups"></div>
@@ -256,18 +256,18 @@ export const INDEX_HTML = `<!doctype html>
 
           <section class="section">
             <div class="section-head">
-              <h2 class="section-title">Live sessions by app</h2>
+              <h2 class="section-title">Live sessions by workspace</h2>
               <span id="inbox-apps-meta" class="section-meta">0 live</span>
             </div>
             <div id="inbox-apps-list" class="flat-list"></div>
           </section>
         </div>
 
-        <!-- VIEW: Mobile Apps List (<=760px Apps tab) -->
+        <!-- VIEW: Mobile Sessions List (<=760px Sessions tab) -->
         <div id="view-apps" class="ws-inner view hidden">
           <section class="section">
             <div class="section-head">
-              <h1 class="section-title">Apps &amp; live sessions</h1>
+              <h1 class="section-title">Live sessions</h1>
               <span id="mobile-apps-meta" class="section-meta">0 live</span>
             </div>
             <div id="mobile-roster-list" class="app-groups"></div>
@@ -377,7 +377,7 @@ export const INDEX_HTML = `<!doctype html>
     </button>
     <button type="button" class="m-tab tab-btn" data-tab="apps">
       <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><use href="#ico-apps"></use></svg>
-      <span>Apps</span>
+      <span>Sessions</span>
     </button>
     <button type="button" class="m-tab tab-btn" data-tab="tasks">
       <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><use href="#ico-tasks"></use></svg>
@@ -1296,7 +1296,7 @@ export const APP_JS = String.raw`(() => {
         mTitle.textContent = sess ? deriveAppName(sess) : "Session";
       } else {
         backBtn.classList.add("hidden");
-        const titles = { inbox: "Inbox", apps: "Apps", tasks: "Tasks", scheduled: "Scheduled", messages: "Feed" };
+        const titles = { inbox: "Inbox", apps: "Sessions", tasks: "Tasks", scheduled: "Scheduled", messages: "Feed" };
         mTitle.textContent = titles[nextView] || "peer-bus";
       }
     }
@@ -2276,7 +2276,7 @@ export const APP_JS = String.raw`(() => {
     }
     const labels = {
       inbox: "Waiting on you",
-      apps: "Apps & sessions",
+      apps: "Live sessions",
       tasks: "Tasks across all hosts",
       scheduled: "Scheduled queue",
       messages: "Feed & threads",
@@ -2430,15 +2430,40 @@ export const APP_JS = String.raw`(() => {
     if (el("m-conn-text")) el("m-conn-text").textContent = hostLabel;
   }
 
+  function scheduleSseReconnect() {
+    if (state.sseRetryTimer || state.authRequired) return;
+    state.sseRetryTimer = setTimeout(() => {
+      state.sseRetryTimer = null;
+      if (!state.sse && !state.authRequired) connectSse();
+    }, 1500);
+  }
+
   function connectSse() {
     if (state.sse) return;
     const es = new EventSource("/api/events");
     state.sse = es;
-    es.onopen = () => setLiveStatus(true);
+    const onLive = () => {
+      const recovered = Boolean(state.sseWasDown);
+      state.sseWasDown = false;
+      setLiveStatus(true);
+      if (recovered) void loadSnapshot();
+    };
+    es.onopen = onLive;
+    es.addEventListener("ready", onLive);
     es.addEventListener("changed", () => {
       void loadSnapshot();
     });
-    es.onerror = () => setLiveStatus(false);
+    es.onerror = () => {
+      state.sseWasDown = true;
+      setLiveStatus(false);
+      // If the browser permanently closed EventSource (e.g. server restart / reset),
+      // tear it down and reconnect cleanly on a short timer.
+      if (es.readyState === 2) {
+        try { es.close(); } catch {}
+        if (state.sse === es) state.sse = null;
+        scheduleSseReconnect();
+      }
+    };
   }
 
   void loadSnapshot().then(() => {

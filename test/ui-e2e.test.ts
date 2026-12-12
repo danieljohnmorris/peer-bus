@@ -137,15 +137,19 @@ describeE2e("Real-browser Playwright E2E (dist/bus.js ui)", () => {
 		if (browser) await browser.close();
 	});
 
-	async function startBuiltUi(dbPath: string, extraArgs: string[] = []): Promise<{ baseUrl: string; child: ChildProcess }> {
-		const port = await getFreePort();
+	async function startBuiltUi(
+		dbPath: string,
+		extraArgs: string[] = [],
+		fixedPort?: number,
+	): Promise<{ baseUrl: string; port: number; child: ChildProcess; stop: () => Promise<void> }> {
+		const port = fixedPort ?? (await getFreePort());
 		const baseUrl = `http://127.0.0.1:${port}`;
 		const child = spawn(
 			process.execPath,
 			[busBin, "ui", "--host", "127.0.0.1", "--port", String(port), "--backend", "sqlite", "--path", dbPath, ...extraArgs],
 			{ stdio: ["ignore", "pipe", "pipe"], env: { ...process.env } },
 		);
-		cleanups.push(async () => {
+		const stop = async () => {
 			if (!child.killed) {
 				child.kill("SIGTERM");
 				await new Promise<void>((r) => {
@@ -156,9 +160,10 @@ describeE2e("Real-browser Playwright E2E (dist/bus.js ui)", () => {
 					});
 				});
 			}
-		});
+		};
+		cleanups.push(stop);
 		await waitForServer(baseUrl);
-		return { baseUrl, child };
+		return { baseUrl, port, child, stop };
 	}
 
 	function createTempWorkspace() {
@@ -392,12 +397,13 @@ describeE2e("Real-browser Playwright E2E (dist/bus.js ui)", () => {
 		expect(rosterText).toContain("Building Wayland status tray icons");
 		expect(rosterText).not.toContain("[Wait interrupted by message]");
 
-		// Toggle to App grouping and back to Status
+		// Toggle to Workspace grouping and back to Status
+		expect(await page.locator("#group-by-app").textContent()).toBe("Workspace");
 		await page.locator("#group-by-app").click();
-		const appLabels = await page.evaluate(() =>
+		const workspaceLabels = await page.evaluate(() =>
 			[...document.querySelectorAll("#roster-list .app-label > span:first-child")].map((n) => n.textContent),
 		);
-		expect(appLabels).toEqual(["earwig", "omarchy"]);
+		expect(workspaceLabels).toEqual(["earwig", "omarchy"]);
 		await page.locator("#group-by-status").click();
 		const restoredKeys = await page.evaluate(() =>
 			[...document.querySelectorAll("#roster-list .app-group")].map((g) => (g as HTMLElement).dataset.statusGroup),
@@ -509,4 +515,39 @@ describeE2e("Real-browser Playwright E2E (dist/bus.js ui)", () => {
 		await store.close();
 		expect(errors).toEqual([]);
 	}, 30_000);
+
+	test("SSE automatically recovers from reconnecting to live after server restart without page reload", async () => {
+		const { dbPath } = createTempWorkspace();
+		const store = new SqliteBusStore(dbPath);
+		await store.migrate();
+		const s1 = { id: "rec-1", name: "earwig@Hades#rec1", host: "Hades", agent: "omp", cwd: "/Users/dan/code/earwig" };
+		await store.heartbeat(s1, { status: "idle", label: "Before restart" });
+
+		const first = await startBuiltUi(dbPath, ["--supervisor"]);
+		const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+		cleanups.push(() => ctx.close());
+		const page = await ctx.newPage();
+
+		await page.goto(first.baseUrl, { waitUntil: "domcontentloaded" });
+		await waitForCondition(async () => (await page.locator("#conn-host").textContent()) === "live", "initial SSE live");
+
+		// Kill server -> browser drops to "reconnecting"
+		await first.stop();
+		await waitForCondition(
+			async () => (await page.locator("#conn-host").textContent()) === "reconnecting",
+			"SSE enters reconnecting",
+		);
+
+		// Update DB while down, then restart server on the same port -> browser auto-recovers to "live" and refreshes data
+		await store.heartbeat(s1, { status: "working", label: "Recovered after server restart" });
+		await startBuiltUi(dbPath, ["--supervisor"], first.port);
+
+		await waitForCondition(async () => (await page.locator("#conn-host").textContent()) === "live", "SSE recovers to live", 10_000);
+		await waitForCondition(
+			async () => ((await page.locator("#roster-list").textContent()) ?? "").includes("Recovered after server restart"),
+			"snapshot refreshed on reconnect",
+			8_000,
+		);
+		await store.close();
+	}, 25_000);
 });
