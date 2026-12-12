@@ -1013,10 +1013,32 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 .act-row { padding: 10px 2px; border-bottom: 1px solid var(--line-soft); display: flex; flex-direction: column; gap: 4px; }
 .act-row:last-child { border-bottom: none; }
 .act-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; font-size: 12.5px; flex-wrap: wrap; }
+.act-head-left { display: inline-flex; align-items: baseline; gap: 6px; flex-wrap: wrap; min-width: 0; }
 .act-who { font-weight: 600; color: var(--ink); }
-.act-verb { color: var(--ink-3); font-weight: 400; margin-left: 6px; font-family: var(--mono); font-size: 12px; }
+.act-arrow { color: var(--ink-3); font-size: 12px; }
+.act-dest { font-weight: 500; color: var(--ink-2); }
+.act-kind { font-family: var(--mono); font-size: 12px; color: var(--ink-3); }
+.act-kind-ask { color: var(--warn-ink); }
+.act-kind-steer { color: var(--accent); }
+.act-id { font-family: var(--mono); font-size: 12px; color: var(--ink-3); }
 .act-time { font-family: var(--mono); font-size: 12px; color: var(--ink-3); }
-.act-text { margin: 0; font-size: 13.5px; color: var(--ink-2); white-space: pre-wrap; overflow-wrap: anywhere; max-width: 72ch; }
+.act-text { margin: 0; font-size: 13.5px; line-height: 1.5; color: var(--ink-2); white-space: pre-wrap; overflow-wrap: anywhere; max-width: 72ch; }
+.act-text.clamped {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.expand-btn {
+  align-self: flex-start;
+  background: transparent;
+  border: none;
+  padding: 2px 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--accent);
+}
+.expand-btn:hover { text-decoration: underline; }
 .act-foot { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 2px; font-size: 12px; color: var(--ink-3); }
 .meta-chip { font-family: var(--mono); font-size: 12px; color: var(--ink-3); }
 
@@ -1145,6 +1167,8 @@ export const APP_JS = String.raw`(() => {
     actor: null,
     authRequired: false,
     snapshot: null,
+    nameById: new Map(),
+    expandedMsgIds: new Set(),
     sse: null,
     toastTimer: null,
   };
@@ -1413,6 +1437,46 @@ export const APP_JS = String.raw`(() => {
     const d = new Date(iso);
     if (Number.isNaN(d.getTime())) return String(iso);
     return d.toISOString().replace("T", " ").slice(0, 19);
+  }
+
+  function formatRelativeTime(iso) {
+    if (!iso) return "";
+    const ms = Date.parse(iso);
+    if (!Number.isFinite(ms)) return String(iso);
+    const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+    if (diffSec < 45) return "just now";
+    if (diffSec < 3600) return Math.floor(diffSec / 60) + "m ago";
+    if (diffSec < 86400) return Math.floor(diffSec / 3600) + "h ago";
+    return Math.floor(diffSec / 86400) + "d ago";
+  }
+
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+  function buildNameMap(data) {
+    const map = new Map();
+    if (state.actor && state.actor.id) map.set(state.actor.id, "you");
+    for (const s of (data && data.sessions) || []) {
+      if (s.id && s.name) map.set(s.id, shortSessionName(s.name));
+    }
+    for (const m of (data && data.messages) || []) {
+      if (m.from_id && m.from_name && !map.has(m.from_id)) {
+        map.set(m.from_id, shortSessionName(m.from_name));
+      }
+    }
+    return map;
+  }
+
+  function resolvePeerName(rawId) {
+    if (!rawId) return "all";
+    const id = String(rawId);
+    if (state.nameById && state.nameById.has(id)) return state.nameById.get(id);
+    if (UUID_RE.test(id)) return id.slice(0, 8) + "…";
+    return shortSessionName(id);
+  }
+
+  function shortenCwd(cwd) {
+    if (!cwd) return "";
+    return String(cwd).replace(/^\/(?:Users|home)\/[^/]+/, "~");
   }
 
   function formatTimeOnly(iso) {
@@ -1946,7 +2010,7 @@ export const APP_JS = String.raw`(() => {
       const box = mk("div", "nudge-box");
       const top = mk("div", "nudge-top");
       const targetDesc = m.to_id
-        ? (state.actor && m.to_id === state.actor.id ? "you" : m.to_id)
+        ? resolvePeerName(m.to_id)
         : (m.channel ? "#" + m.channel : "all");
       top.appendChild(mk("span", "nudge-heading", "#" + m.id + " ask · " + shortSessionName(m.from_name) + " → " + targetDesc));
       top.appendChild(mk("span", "nudge-meta", (m.channel ? "#" + m.channel + " · " : "") + formatTimeOnly(m.ts)));
@@ -2185,15 +2249,40 @@ export const APP_JS = String.raw`(() => {
   function renderMessageRow(m, reactionsMap, showThreadBtn) {
     const row = mk("article", "act-row");
     const head = mk("div", "act-head");
-    const left = mk("span", "");
-    left.appendChild(mk("span", "act-who", m.from_name));
-    const dest = m.to_id ? m.to_id : (m.channel ? "#" + m.channel : "all");
-    left.appendChild(mk("span", "act-verb", "#" + m.id + " " + m.kind + " -> " + dest));
+    const left = mk("span", "act-head-left");
+    left.appendChild(mk("span", "act-who", shortSessionName(m.from_name)));
+    const dest = m.to_id ? resolvePeerName(m.to_id) : (m.channel ? "#" + m.channel : "all");
+    left.appendChild(mk("span", "act-arrow", "→"));
+    left.appendChild(mk("span", "act-dest", dest));
+    left.appendChild(mk("span", "act-kind" + (m.kind === "ask" ? " act-kind-ask" : m.kind === "steer" ? " act-kind-steer" : ""), m.kind));
+    left.appendChild(mk("span", "act-id", "#" + m.id));
     head.appendChild(left);
-    head.appendChild(mk("span", "act-time", formatTs(m.ts)));
+    const timeEl = mk("span", "act-time", formatRelativeTime(m.ts));
+    timeEl.title = formatTs(m.ts);
+    head.appendChild(timeEl);
     row.appendChild(head);
 
-    row.appendChild(mk("p", "act-text", m.text));
+    const textStr = String(m.text || "");
+    const isLong = textStr.length > 240 || textStr.split("\n").length > 4;
+    const isExpanded = state.expandedMsgIds.has(m.id);
+    const body = mk("p", isLong && !isExpanded ? "act-text clamped" : "act-text", textStr);
+    row.appendChild(body);
+    if (isLong) {
+      const toggle = mk("button", "expand-btn", isExpanded ? "Show less" : "Show more");
+      toggle.type = "button";
+      toggle.addEventListener("click", () => {
+        if (state.expandedMsgIds.has(m.id)) {
+          state.expandedMsgIds.delete(m.id);
+          body.classList.add("clamped");
+          toggle.textContent = "Show more";
+        } else {
+          state.expandedMsgIds.add(m.id);
+          body.classList.remove("clamped");
+          toggle.textContent = "Show less";
+        }
+      });
+      row.appendChild(toggle);
+    }
 
     const attachments = m.meta && Array.isArray(m.meta.attachments) ? m.meta.attachments : [];
     for (let idx = 0; idx < attachments.length; idx++) {
@@ -2214,7 +2303,12 @@ export const APP_JS = String.raw`(() => {
 
     const foot = mk("div", "act-foot");
     if (m.channel && m.to_id) foot.appendChild(mk("span", "meta-chip", "#" + m.channel));
-    if (m.reply_to) foot.appendChild(mk("span", "meta-chip", "reply #" + m.reply_to));
+    if (m.reply_to) {
+      const repBtn = mk("button", "text-action", "reply #" + m.reply_to);
+      repBtn.type = "button";
+      repBtn.addEventListener("click", () => void openThread(m.reply_to));
+      foot.appendChild(repBtn);
+    }
     if (m.labels) {
       for (const [k, v] of Object.entries(m.labels)) {
         foot.appendChild(mk("span", "meta-chip", k + "=" + v));
@@ -2269,7 +2363,7 @@ export const APP_JS = String.raw`(() => {
     meta.appendChild(stWrap);
     if (sess.cwd) {
       meta.appendChild(mk("span", "sep", "·"));
-      meta.appendChild(mk("span", "mono", sess.cwd));
+      meta.appendChild(mk("span", "mono", shortenCwd(sess.cwd)));
     }
     meta.appendChild(mk("span", "sep", "·"));
     meta.appendChild(mk("span", "tabular", "seen " + formatAge(sess.age_seconds) + " ago"));
@@ -2572,6 +2666,7 @@ export const APP_JS = String.raw`(() => {
     state.snapshot = data;
     state.supervisor = Boolean(data.supervisor);
     state.actor = data.actor || null;
+    state.nameById = buildNameMap(data);
 
     el("backend-badge").textContent = data.backend || "-";
     el("mode-badge").textContent = state.supervisor ? (state.actor && state.actor.name ? state.actor.name : "supervisor") : "read-only";

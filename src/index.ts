@@ -1290,7 +1290,7 @@ export default function peerBus(pi: ExtensionAPI, options: PeerBusExtensionOptio
 								"[peer-bus] You are on a shared message bus with other coding agent sessions.",
 								`On the bus now: ${names}.`,
 								"Talk to them with peer_send({ to, text, kind?, channel?, labels?, deliver_in_seconds?, attachments? }) — target a session, '#channel', or 'all'; 'note' informs, 'ask' asks a question, 'steer' redirects. peer_ask({ to, question }) blocks for a reply; peer_sessions() lists who is live; peer_receive({ channel?, thread_id?, labels?, search?, attachment_index? }) catches up; peer_label({ label?, channels? }) sets task/channel subscriptions; peer_tasks({ action }) coordinates claimable tasks; peer_schedule({ action }) manages deferred reminders; peer_react({ message_id, reaction, remove? }) sends non-waking acks without waking idle peers. Messages from peers arrive as [peer-bus …] injections — answer asks with peer_send({ to, reply_to }).",
-								"Use it for coordination between agents: handovers, questions, 'is the port free', 'what changed in X'. Don't spam; don't send secrets.",
+								"Use it for coordination between agents: handovers, questions, 'is the port free', 'what changed in X'. Keep peer chatter terse; write peer_label, approval prompts, and needs_human asks in 1 plain-English line for a human supervisor. Don't spam; don't send secrets.",
 							].join("\n"),
 							display: true,
 							attribution: "agent",

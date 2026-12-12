@@ -713,8 +713,83 @@ describeE2e("Real-browser Playwright E2E (dist/bus.js ui)", () => {
 		await subTree.locator(".subagent-row", { hasText: "Subagent 1 active" }).click();
 		await page.waitForSelector("#view-detail:not(.hidden)");
 		expect(await page.locator("#detail-title").textContent()).toBe("Subagent 1 active");
+		expect((await page.locator("#detail-meta").textContent()) ?? "").toContain("~/code/earwig");
 
 		await expectNoHorizontalOverflow(page);
 		expect(errors).toEqual([]);
 	}, 25_000);
+
+	test("human readability: resolves UUID recipients to peer names, shortens unknown UUIDs, clamps long messages with Show more/less, and opens threads from reply link", async () => {
+		const { dbPath } = createTempWorkspace();
+		const store = new SqliteBusStore(dbPath);
+		await store.migrate();
+
+		const knownUuid = "01a2675b-6316-759a-909d-c8aa9e59b13d";
+		const unknownUuid = "12345678-1234-4123-8123-1234567890ab";
+		const sender = {
+			id: "read-sender",
+			name: "earwig@Hades#afvn",
+			host: localHost(),
+			agent: "omp",
+			cwd: "/Users/dan/code/earwig",
+			pid: process.pid,
+		};
+		await store.heartbeat(sender, { status: "idle", label: "Readability check" });
+
+		// Past message from an exited peer lets UI resolve knownUuid -> earwig#fua4 from message history
+		const rootMsg = await store.send(
+			{ id: knownUuid, name: "earwig@Hades#fua4" },
+			sender.id,
+			"ask",
+			"Status now: have you begun file edits?",
+		);
+		const longBody =
+			"Assignment #1387 acknowledged, but #1399 (23:20Z) stopped P1 and assigned it to fresh worker sfrn, so I am not implementing further. " +
+			"Status: one file already created before the stop: worktrees/unified-earwig-app/Implementation/Webapp/unified_app/media_storage.py " +
+			"(version-aware quarantine/evidence adapter: presign_post, inspect_quarantine, download_quarantine, put_evidence, open_evidence, delete_version).";
+		await store.send(sender, knownUuid, "reply", longBody, { replyTo: rootMsg.id, channel: "unified-j05-p1" });
+		await store.heartbeat(
+			{ id: unknownUuid, name: "earwig@Hades#gone", host: "spark9", agent: "omp", cwd: "/Users/dan/code/earwig", pid: null },
+			{ status: "idle" },
+		);
+		await store.send(sender, unknownUuid, "note", "Pinged unknown exited session.");
+		await store.setStatus(unknownUuid, "offline");
+		await store.close();
+
+		const { baseUrl } = await startBuiltUi(dbPath, ["--supervisor"]);
+		const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: "dark" });
+		cleanups.push(() => ctx.close());
+		const page = await ctx.newPage();
+		const errors = attachErrorWatchers(page);
+
+		await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
+		await page.waitForSelector("#roster-list button");
+		await page.locator('.nav-item[data-view="messages"]').click();
+		await page.waitForSelector("#view-messages:not(.hidden)");
+
+		const feedText = (await page.locator("#message-list").textContent()) ?? "";
+		// Resolved knownUuid to earwig#fua4 and shortened unknownUuid to 12345678…
+		expect(feedText).toContain("earwig#fua4");
+		expect(feedText).not.toContain(knownUuid);
+		expect(feedText).toContain("12345678…");
+		expect(feedText).not.toContain(unknownUuid);
+
+		// Long message starts clamped with Show more and toggles to Show less
+		const expandBtn = page.locator("#message-list .expand-btn").first();
+		expect(await expandBtn.textContent()).toBe("Show more");
+		expect(await page.locator("#message-list .act-text.clamped").count()).toBe(1);
+		await expandBtn.click();
+		expect(await expandBtn.textContent()).toBe("Show less");
+		expect(await page.locator("#message-list .act-text.clamped").count()).toBe(0);
+		await expandBtn.click();
+		expect(await expandBtn.textContent()).toBe("Show more");
+
+		// Clicking reply #<id> opens the thread drawer directly
+		await page.locator("#message-list button", { hasText: `reply #${rootMsg.id}` }).click();
+		await page.waitForSelector("#thread-drawer:not(.hidden)");
+		expect(await page.locator("#thread-messages .act-row").count()).toBe(2);
+
+		await expectNoHorizontalOverflow(page);
+		expect(errors).toEqual([]);
+	}, 20_000);
 });

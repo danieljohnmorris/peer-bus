@@ -53,7 +53,7 @@ const SERVER_INFO = { name: "peer-bus", version: "1.5.1" };
 const SERVER_INSTRUCTIONS =
 	"You are connected to peer-bus, a shared message bus, live roster, and claimable task queue for coding agent sessions (Claude Code, Codex, Cursor, OpenCode, Antigravity/agy, VS Code, Claude Desktop, omp, Hermes, T3 Code). " +
 	"Use peer_sessions to see who is online, peer_label to advertise your task, subscribe to channels, or atomically CAS-update message labels (message_id + set/unset/if_match), peer_send/peer_ask (supporting '#channel', labels, structured JSON data <= 16 KB, reply_to threads, deliver_in_seconds, and bounded attachments) to coordinate, peer_receive (supporting channel/thread_id/labels/search/attachment_index) to read traffic, peer_tasks to create/claim/renew/hold/approve/reject/complete/fail shared tasks with leases, human approval gates, and dependencies, peer_schedule to create/list/cancel deferred messages, and peer_react for lightweight non-waking acknowledgments (ack, eyes, done, emoji) that do not wake idle peers. " +
-	"Never send secrets or credentials over the bus.";
+	"Keep peer chatter terse; write peer_label, approval prompts, and needs_human asks in 1 plain-English line for a human supervisor. Never send secrets or credentials over the bus.";
 
 const TOOLS = [
 	{
