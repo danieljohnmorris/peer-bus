@@ -1201,4 +1201,122 @@ describe("Local Web Inspector (peer-bus ui, FR-18..FR-21)", () => {
 			}
 		});
 	}
+
+	test("Waiting on you excludes agent-to-agent & dead asks, shows human asks with from→to, and renders short model + activity", async () => {
+		const dir = makeTempDir();
+		const store = new SqliteBusStore(join(dir, "bus.sqlite"));
+		await store.migrate();
+
+		const liveA = {
+			id: "live-a",
+			name: "earwig@Hades#khgt",
+			host: "Hades",
+			agent: "omp",
+			cwd: "/Users/dan/code/earwig",
+			model: "sparks/DeepSeek-V4.1-Flash-1017-TP3",
+		};
+		const liveB = {
+			id: "live-b",
+			name: "earwig@Hades#bhj6",
+			host: "Hades",
+			agent: "omp",
+			cwd: "/Users/dan/code/earwig",
+			model: "openai-codex/gpt-6-astra",
+		};
+		await store.heartbeat(liveA, {
+			status: "working",
+			label: "Unified Earwig app: local PM plan",
+			activity: "Verifying navigation shell",
+		});
+		await store.heartbeat(liveB, { status: "idle", label: "Unified Earwig app: local PM plan" });
+
+		// 1. Direct agent-to-agent ask (MUST NOT appear in Waiting on you)
+		await store.send(liveA, liveB.id, "ask", "Status now: have you begun file edits?", { channel: "unified-j05-p2" });
+		// 2. Broadcast ask from an exited/dead session (MUST NOT appear in Waiting on you)
+		await store.send({ id: "exited-worker", name: "earwig@Hades#dead" }, "all", "ask", "Old dead broadcast ask");
+		// 3. Human-labeled ask (MUST appear in Waiting on you)
+		await store.send(liveA, liveB.id, "ask", "Need human sign-off on v2 webhook cutover", {
+			labels: { needs_human: "true" },
+		});
+		// 4. Unchanneled broadcast ask from a live session (MUST appear in Waiting on you)
+		await store.send(liveB, "all", "ask", "Which API base URL should staging use?");
+
+		const handler = createUiHandler(store, {
+			host: "127.0.0.1",
+			port: 4173,
+			supervisor: true,
+		});
+		try {
+			const htmlRes = await invokeUi(handler, "/");
+			const jsRes = await invokeUi(handler, "/app.js");
+			const byId = new Map<string, FakeElement>();
+			const root = new FakeElement("body");
+			for (const m of htmlRes.body.matchAll(/id="([a-z0-9-]+)"/gi)) {
+				const id = m[1]!;
+				if (!byId.has(id)) {
+					const el = new FakeElement("div", id);
+					byId.set(id, el);
+					root.appendChild(el);
+				}
+			}
+			const consoleErrors: unknown[] = [];
+			const docEl = new FakeElement("html");
+			const sandbox: Record<string, unknown> = {
+				URLSearchParams,
+				Date,
+				Math,
+				Map,
+				Set,
+				Array,
+				Object,
+				String,
+				Number,
+				RegExp,
+				JSON,
+				encodeURIComponent,
+				console: { error: (...a: unknown[]) => consoleErrors.push(a), warn: () => {}, log: () => {} },
+				localStorage: { getItem: () => null, setItem: () => {} },
+				setInterval: () => 1,
+				setTimeout,
+				clearTimeout,
+				document: {
+					documentElement: docEl,
+					getElementById: (id: string) => byId.get(id) ?? null,
+					createElement: (tag: string) => new FakeElement(tag),
+					createElementNS: (_ns: string, tag: string) => new FakeElement(tag),
+					querySelector: (sel: string) => root.querySelector(sel),
+					querySelectorAll: (sel: string) => root.querySelectorAll(sel),
+				},
+				fetch: async (url: string) => {
+					const res = await invokeUi(handler, url);
+					return { ok: res.status >= 200 && res.status < 300, status: res.status, json: async () => JSON.parse(res.body) };
+				},
+				EventSource: class {
+					addEventListener() {}
+				},
+			};
+			sandbox.window = sandbox;
+			vm.runInNewContext(jsRes.body, sandbox);
+			await new Promise((r) => setTimeout(r, 30));
+
+			expect(consoleErrors).toEqual([]);
+			// Only the 2 human/live-broadcast asks appear in Waiting on you — NOT the agent-to-agent or dead-session asks
+			const asksText = byId.get("inbox-asks")!.textContent;
+			expect(byId.get("nav-inbox-count")!.textContent).toBe("2");
+			expect(asksText).toContain("Need human sign-off on v2 webhook cutover");
+			expect(asksText).toContain("Which API base URL should staging use?");
+			expect(asksText).toContain("→ all");
+			expect(asksText).not.toContain("Status now: have you begun file edits?");
+			expect(asksText).not.toContain("Old dead broadcast ask");
+
+			// Roster renders short model names and distinct activity subtitle alongside shared label
+			const rosterText = byId.get("roster-list")!.textContent;
+			expect(rosterText).toContain("DeepSeek-V4.1-Flash");
+			expect(rosterText).toContain("gpt-6-astra");
+			expect(rosterText).toContain("Verifying navigation shell");
+		} finally {
+			handler.close();
+			await store.close();
+		}
+	});
 });

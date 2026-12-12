@@ -545,4 +545,69 @@ describe("omp extension (src/index.ts) delivery modes & lifecycle", () => {
 		expect(badKind.status).not.toBe(0);
 		expect(badKind.stderr).toContain("cannot be combined with --kind");
 	});
+
+	test("omp heartbeat skips boilerplate prompt headers and tiny follow-ups when deriving session activity", async () => {
+		const dir = makeTempDir();
+		const { store, engine, connectSocket } = await startTestDaemon(join(dir, "bus.sqlite"));
+
+		const subagent = createMockPi("omp-subagent", join(dir, "earwig"));
+		let subagentEntries: unknown[] = [
+			{
+				type: "message",
+				message: {
+					role: "user",
+					content: "Complete assignment thoroughly:\nBuild unified Earwig navigation shell and test routes",
+				},
+			},
+		];
+		subagent.ctx.sessionManager.getEntries = () => subagentEntries;
+
+		const interactive = createMockPi("omp-interactive", join(dir, "earwig"));
+		let interactiveEntries: unknown[] = [
+			{
+				type: "message",
+				message: { role: "user", content: "Refactor Postgres connection pool retry handling for Neon" },
+			},
+			{
+				type: "message",
+				message: { role: "user", content: "[Wait interrupted by message]" },
+			},
+			{
+				type: "message",
+				message: { role: "user", content: "try again" },
+			},
+			{
+				type: "message",
+				message: { role: "user", content: ".." },
+			},
+		];
+		interactive.ctx.sessionManager.getEntries = () => interactiveEntries;
+
+		peerBus(subagent.pi, { connectSocket, coalesceMs: 15, beatMs: 60_000, autoSpawnDaemon: false });
+		peerBus(interactive.pi, { connectSocket, coalesceMs: 15, beatMs: 60_000, autoSpawnDaemon: false });
+		cleanups.push(async () => {
+			await subagent.emit("session_shutdown");
+			await interactive.emit("session_shutdown");
+		});
+
+		await subagent.emit("session_start");
+		await interactive.emit("session_start");
+		await subagent.emit("agent_start");
+		await interactive.emit("agent_start");
+		await new Promise((r) => setTimeout(r, 40));
+		await engine.publishRegistry();
+
+		const subRow = (await store.findSessions("omp-subagent"))[0];
+		const intRow = (await store.findSessions("omp-interactive"))[0];
+		expect(subRow?.activity).toBe("Build unified Earwig navigation shell and test routes");
+		expect(intRow?.activity).toBe("Refactor Postgres connection pool retry handling for Neon");
+
+		// If the session only has a short prompt, still fall back to it cleanly
+		subagentEntries = [{ type: "message", message: { role: "user", content: "status" } }];
+		await subagent.emit("agent_end");
+		await new Promise((r) => setTimeout(r, 40));
+		await engine.publishRegistry();
+		const subRow2 = (await store.findSessions("omp-subagent"))[0];
+		expect(subRow2?.activity).toBe("status");
+	});
 });
