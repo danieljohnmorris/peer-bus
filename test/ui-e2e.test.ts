@@ -9,7 +9,7 @@
  * installed (keeping `package.json` zero runtime dependencies).
  */
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import net from "node:net";
 import { tmpdir } from "node:os";
@@ -163,13 +163,14 @@ describeE2e("Real-browser Playwright E2E (dist/bus.js ui)", () => {
 		dbPath: string,
 		extraArgs: string[] = [],
 		fixedPort?: number,
+		extraEnv?: Record<string, string>,
 	): Promise<{ baseUrl: string; port: number; child: ChildProcess; stop: () => Promise<void> }> {
 		const port = fixedPort ?? (await getFreePort());
 		const baseUrl = `http://127.0.0.1:${port}`;
 		const child = spawn(
 			process.execPath,
 			[busBin, "ui", "--host", "127.0.0.1", "--port", String(port), "--backend", "sqlite", "--path", dbPath, ...extraArgs],
-			{ stdio: ["ignore", "pipe", "pipe"], env: { ...process.env } },
+			{ stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...extraEnv } },
 		);
 		const stop = async () => {
 			if (!child.killed) {
@@ -788,6 +789,83 @@ describeE2e("Real-browser Playwright E2E (dist/bus.js ui)", () => {
 		await page.locator("#message-list button", { hasText: `reply #${rootMsg.id}` }).click();
 		await page.waitForSelector("#thread-drawer:not(.hidden)");
 		expect(await page.locator("#thread-messages .act-row").count()).toBe(2);
+
+		await expectNoHorizontalOverflow(page);
+		expect(errors).toEqual([]);
+	}, 20_000);
+
+	test("idle session with 0 bus messages auto-loads local omp/agy Transcript tab and reports remote host cleanly", async () => {
+		const { dir, dbPath } = createTempWorkspace();
+		const fakeHome = join(dir, "fake-home");
+		const store = new SqliteBusStore(dbPath);
+		await store.migrate();
+
+		const host = localHost();
+		const ompDir = join(fakeHome, ".omp", "agent", "sessions", "-Users-dan-code");
+		mkdirSync(ompDir, { recursive: true });
+		writeFileSync(
+			join(ompDir, "2026-12-12T00-03-21-545Z_e2e-omp-yp4b.jsonl"),
+			[
+				JSON.stringify({
+					type: "message",
+					timestamp: "2026-12-12T10:10:00Z",
+					message: { role: "user", content: "Route 1 — hosted, wired into omp" },
+				}),
+				JSON.stringify({
+					type: "message",
+					timestamp: "2026-12-12T10:11:00Z",
+					message: {
+						role: "assistant",
+						content: [
+							{ type: "thinking", thinking: "PRIVATE_THINKING_MUST_NOT_SHOW" },
+							{ type: "text", text: "Finished wiring hosted Route 1 into omp. Ready for your review." },
+						],
+					},
+				}),
+			].join("\n") + "\n",
+			"utf8",
+		);
+
+		await store.heartbeat(
+			{ id: "e2e-omp-yp4b", name: `code@${host}#yp4b`, host, agent: "omp", cwd: "/Users/dan/code", pid: process.pid },
+			{ status: "idle", label: "Route 1 — hosted, wired into omp" },
+		);
+		await store.heartbeat(
+			{ id: "e2e-rem-spark", name: "earwig@spark1#rem9", host: "spark1", agent: "omp", cwd: "/Users/dan/code/earwig", pid: null },
+			{ status: "idle", label: "Remote spark1 worker" },
+		);
+		await store.close();
+
+		const { baseUrl } = await startBuiltUi(dbPath, ["--supervisor"], undefined, { HOME: fakeHome });
+		const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: "dark" });
+		cleanups.push(() => ctx.close());
+		const page = await ctx.newPage();
+		const errors = attachErrorWatchers(page);
+
+		await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
+		await page.waitForSelector("#roster-list button");
+
+		// Click idle session with 0 peer-bus messages -> Transcript tab auto-selects and displays where it got to!
+		await page.locator("#roster-list button", { hasText: "Route 1 — hosted, wired into omp" }).click();
+		await page.waitForSelector("#view-detail:not(.hidden)");
+		await waitForCondition(
+			async () => ((await page.locator("#detail-transcript").textContent()) ?? "").includes("Finished wiring hosted Route 1 into omp"),
+			"auto-loaded local omp transcript",
+		);
+		expect(await page.locator("#detail-transcript").isVisible()).toBe(true);
+		expect(await page.locator("#detail-tab-transcript").textContent()).toBe("Transcript (2)");
+		const trText = (await page.locator("#detail-transcript").textContent()) ?? "";
+		expect(trText).toContain("Local omp transcript");
+		expect(trText).toContain("Route 1 — hosted, wired into omp");
+		expect(trText).not.toContain("PRIVATE_THINKING_MUST_NOT_SHOW");
+
+		// Click remote session -> Transcript tab cleanly notes remote host
+		await page.locator("#roster-list button", { hasText: "Remote spark1 worker" }).click();
+		await page.locator("#detail-tab-transcript").click();
+		await waitForCondition(
+			async () => ((await page.locator("#detail-transcript").textContent()) ?? "").includes("spark1"),
+			"remote transcript notice",
+		);
 
 		await expectNoHorizontalOverflow(page);
 		expect(errors).toEqual([]);

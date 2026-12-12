@@ -302,11 +302,13 @@ export const INDEX_HTML = `<!doctype html>
           <section class="section">
             <div class="seg-tabs" role="tablist">
               <div class="seg-group">
+                <button type="button" id="detail-tab-transcript" class="seg-tab" data-subtab="transcript" role="tab" aria-selected="false">Transcript</button>
                 <button type="button" id="detail-tab-thread" class="seg-tab active" data-subtab="thread" role="tab" aria-selected="true">Messages</button>
                 <button type="button" id="detail-tab-events" class="seg-tab" data-subtab="events" role="tab" aria-selected="false">Events</button>
               </div>
               <span id="detail-seq" class="section-meta">seq #0</span>
             </div>
+            <div id="detail-transcript" class="activity-list hidden"></div>
             <div id="detail-messages" class="activity-list"></div>
             <ol id="detail-events" class="event-list hidden"></ol>
           </section>
@@ -1015,6 +1017,9 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 .act-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; font-size: 12.5px; flex-wrap: wrap; }
 .act-head-left { display: inline-flex; align-items: baseline; gap: 6px; flex-wrap: wrap; min-width: 0; }
 .act-who { font-weight: 600; color: var(--ink); }
+.act-role-user { font-weight: 600; color: var(--accent); }
+.act-role-assistant { font-weight: 600; color: var(--ink); }
+.transcript-banner { font-size: 12px; color: var(--ink-3); font-family: var(--mono); padding: 6px 2px 4px; }
 .act-arrow { color: var(--ink-3); font-size: 12px; }
 .act-dest { font-weight: 500; color: var(--ink-2); }
 .act-kind { font-family: var(--mono); font-size: 12px; color: var(--ink-3); }
@@ -1158,6 +1163,9 @@ export const APP_JS = String.raw`(() => {
     view: "inbox",
     selectedSessionId: null,
     detailSubtab: "thread",
+    detailUserPickedTab: false,
+    transcriptBySession: new Map(),
+    transcriptLoadingId: null,
     rosterGroupBy: "status",
     channel: "",
     label: "",
@@ -1487,8 +1495,13 @@ export const APP_JS = String.raw`(() => {
   }
 
   function setView(nextView, sessionId) {
+    const prevSession = state.selectedSessionId;
     state.view = nextView;
     if (sessionId !== undefined) state.selectedSessionId = sessionId;
+    if (nextView === "detail" && state.selectedSessionId !== prevSession) {
+      state.detailUserPickedTab = false;
+      state.detailSubtab = "thread";
+    }
     for (const name of ["inbox", "apps", "detail", "tasks", "scheduled", "messages"]) {
       const node = el("view-" + name);
       if (node) node.classList.toggle("hidden", name !== nextView);
@@ -1515,7 +1528,10 @@ export const APP_JS = String.raw`(() => {
     }
     if (state.snapshot) {
       updateCrumb(state.snapshot);
-      if (nextView === "detail") renderDetail(state.snapshot);
+      if (nextView === "detail") {
+        renderDetail(state.snapshot);
+        if (state.selectedSessionId) void loadTranscript(state.selectedSessionId);
+      }
       syncComposerTarget();
     }
   }
@@ -2442,18 +2458,153 @@ export const APP_JS = String.raw`(() => {
     el("detail-tab-thread").textContent = "Messages (" + relatedMessages.length + ")";
     el("detail-tab-events").textContent = "Events (" + events.length + ")";
     el("detail-seq").textContent = "seq #" + (data.latest_event_seq || 0);
+    renderTranscriptPane(sess, relatedMessages.length);
     renderDetailSubtab();
   }
 
-  function renderDetailSubtab() {
-    const isThread = state.detailSubtab === "thread";
-    el("detail-tab-thread").classList.toggle("active", isThread);
-    el("detail-tab-events").classList.toggle("active", !isThread);
-    el("detail-messages").classList.toggle("hidden", !isThread);
-    el("detail-events").classList.toggle("hidden", isThread);
+  async function loadTranscript(sessionId) {
+    if (!sessionId) return;
+    state.transcriptLoadingId = sessionId;
+    if (state.view === "detail" && state.selectedSessionId === sessionId) {
+      const sess = findSelectedSession();
+      if (sess) renderTranscriptPane(sess, countSessionMessages(sess));
+    }
+    try {
+      const res = await fetch("/api/sessions/" + encodeURIComponent(sessionId) + "/transcript?limit=16");
+      if (res.status === 401) {
+        showAuthGate();
+        return;
+      }
+      if (!res.ok) {
+        state.transcriptBySession.set(sessionId, { available: false, harness: null, reason: "not_found", turns: [] });
+      } else {
+        const data = await res.json();
+        state.transcriptBySession.set(sessionId, data);
+      }
+    } catch {
+      state.transcriptBySession.set(sessionId, { available: false, harness: null, reason: "not_found", turns: [] });
+    } finally {
+      if (state.transcriptLoadingId === sessionId) state.transcriptLoadingId = null;
+      if (state.view === "detail" && state.selectedSessionId === sessionId && state.snapshot) {
+        const sess = findSelectedSession();
+        if (sess) {
+          const msgCount = countSessionMessages(sess);
+          const tr = state.transcriptBySession.get(sessionId);
+          if (!state.detailUserPickedTab && msgCount === 0 && tr && tr.available && tr.turns && tr.turns.length > 0) {
+            state.detailSubtab = "transcript";
+          }
+          renderTranscriptPane(sess, msgCount);
+          renderDetailSubtab();
+        }
+      }
+    }
   }
-  el("detail-tab-thread").addEventListener("click", () => { state.detailSubtab = "thread"; renderDetailSubtab(); });
-  el("detail-tab-events").addEventListener("click", () => { state.detailSubtab = "events"; renderDetailSubtab(); });
+
+  function countSessionMessages(sess) {
+    if (!state.snapshot || !sess) return 0;
+    const sessChans = new Set(Array.isArray(sess.channels) ? sess.channels : []);
+    return (state.snapshot.messages || []).filter((m) =>
+      m.from_id === sess.id || m.to_id === sess.id || (m.channel && sessChans.has(m.channel)),
+    ).length;
+  }
+
+  function renderTranscriptPane(sess, msgCount) {
+    const tabBtn = el("detail-tab-transcript");
+    const box = el("detail-transcript");
+    if (!box || !tabBtn) return;
+    box.replaceChildren();
+    const cached = state.transcriptBySession.get(sess.id);
+    if (!cached) {
+      tabBtn.textContent = "Transcript";
+      box.appendChild(mk("div", "empty-note", state.transcriptLoadingId === sess.id ? "Loading local transcript…" : "Click Transcript to load local conversation."));
+      return;
+    }
+    const turns = Array.isArray(cached.turns) ? cached.turns : [];
+    tabBtn.textContent = cached.available ? "Transcript (" + turns.length + ")" : "Transcript";
+    if (!cached.available) {
+      const msg = cached.reason === "remote_host"
+        ? "Transcript lives on " + (cached.host || sess.host || "remote host") + " (local host reads only)."
+        : "No local harness transcript found for this session.";
+      box.appendChild(mk("div", "empty-note", msg));
+      return;
+    }
+    if (!state.detailUserPickedTab && msgCount === 0 && turns.length > 0) {
+      state.detailSubtab = "transcript";
+    }
+    box.appendChild(mk("div", "transcript-banner", "Local " + (cached.harness || "harness") + " transcript · newest first · read-only"));
+    if (turns.length === 0) {
+      box.appendChild(mk("div", "empty-note", "Transcript file is empty."));
+      return;
+    }
+    for (let idx = 0; idx < turns.length; idx++) {
+      const t = turns[idx];
+      const row = mk("article", "act-row");
+      const head = mk("div", "act-head");
+      const left = mk("span", "act-head-left");
+      left.appendChild(mk("span", t.role === "user" ? "act-role-user" : "act-role-assistant", t.role === "user" ? "You" : "Assistant"));
+      if (Array.isArray(t.tools) && t.tools.length > 0) {
+        left.appendChild(mk("span", "act-kind", "tools: " + t.tools.slice(0, 4).join(", ")));
+      }
+      head.appendChild(left);
+      if (t.ts) {
+        const timeEl = mk("span", "act-time", formatRelativeTime(t.ts));
+        timeEl.title = formatTs(t.ts);
+        head.appendChild(timeEl);
+      }
+      row.appendChild(head);
+
+      const textStr = String(t.text || "");
+      const key = "tr:" + sess.id + ":" + idx;
+      const isLong = textStr.length > 280 || textStr.split("\n").length > 5;
+      const isExpanded = state.expandedMsgIds.has(key);
+      const body = mk("p", isLong && !isExpanded ? "act-text clamped" : "act-text", textStr);
+      row.appendChild(body);
+      if (isLong) {
+        const toggle = mk("button", "expand-btn", isExpanded ? "Show less" : "Show more");
+        toggle.type = "button";
+        toggle.addEventListener("click", () => {
+          if (state.expandedMsgIds.has(key)) {
+            state.expandedMsgIds.delete(key);
+            body.classList.add("clamped");
+            toggle.textContent = "Show more";
+          } else {
+            state.expandedMsgIds.add(key);
+            body.classList.remove("clamped");
+            toggle.textContent = "Show less";
+          }
+        });
+        row.appendChild(toggle);
+      }
+      box.appendChild(row);
+    }
+  }
+
+  function renderDetailSubtab() {
+    const isTr = state.detailSubtab === "transcript";
+    const isThread = state.detailSubtab === "thread";
+    const isEv = state.detailSubtab === "events";
+    if (el("detail-tab-transcript")) {
+      el("detail-tab-transcript").classList.toggle("active", isTr);
+      el("detail-tab-transcript").setAttribute("aria-selected", String(isTr));
+    }
+    el("detail-tab-thread").classList.toggle("active", isThread);
+    el("detail-tab-thread").setAttribute("aria-selected", String(isThread));
+    el("detail-tab-events").classList.toggle("active", isEv);
+    el("detail-tab-events").setAttribute("aria-selected", String(isEv));
+    if (el("detail-transcript")) el("detail-transcript").classList.toggle("hidden", !isTr);
+    el("detail-messages").classList.toggle("hidden", !isThread);
+    el("detail-events").classList.toggle("hidden", !isEv);
+  }
+  if (el("detail-tab-transcript")) {
+    el("detail-tab-transcript").addEventListener("click", () => {
+      state.detailUserPickedTab = true;
+      state.detailSubtab = "transcript";
+      renderDetailSubtab();
+      if (state.selectedSessionId) void loadTranscript(state.selectedSessionId);
+    });
+  }
+  el("detail-tab-thread").addEventListener("click", () => { state.detailUserPickedTab = true; state.detailSubtab = "thread"; renderDetailSubtab(); });
+  el("detail-tab-events").addEventListener("click", () => { state.detailUserPickedTab = true; state.detailSubtab = "events"; renderDetailSubtab(); });
 
   function renderTasks(tasks) {
     const board = el("task-board");
@@ -2712,6 +2863,9 @@ export const APP_JS = String.raw`(() => {
     renderSnapshot(data);
     if (state.openThreadId !== null) {
       void openThread(state.openThreadId);
+    }
+    if (state.view === "detail" && state.detailSubtab === "transcript" && state.selectedSessionId) {
+      void loadTranscript(state.selectedSessionId);
     }
   }
 

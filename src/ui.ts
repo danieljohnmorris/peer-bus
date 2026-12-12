@@ -31,6 +31,7 @@ import {
 	type MessageFilter,
 	type TaskFilterStatus,
 } from "./store/index.ts";
+import { readLocalSessionTranscript } from "./transcript.ts";
 import { APP_CSS, APP_JS, ICON_SVG, INDEX_HTML, MANIFEST_JSON } from "./ui-assets.ts";
 
 export interface UiServerOptions {
@@ -42,6 +43,7 @@ export interface UiServerOptions {
 	allowUsers?: string[];
 	token?: string;
 	pollIntervalMs?: number;
+	transcriptHomeDir?: string;
 }
 
 export interface UiServerHandle {
@@ -640,6 +642,38 @@ export function createUiHandler(store: BusStore, options: UiServerOptions = {}):
 						200,
 						"application/json; charset=utf-8",
 						JSON.stringify({ latest_seq: latestSeq, events }),
+						{ "Cache-Control": "no-store" },
+						headOnly,
+					);
+					return;
+				}
+				const transcriptMatch = /^\/api\/sessions\/([^/]+)\/transcript$/.exec(pathname);
+				if (transcriptMatch) {
+					let sessionId: string;
+					try {
+						sessionId = decodeURIComponent(transcriptMatch[1]!);
+					} catch {
+						sendResponse(res, 400, "application/json; charset=utf-8", JSON.stringify({ error: "invalid session id" }));
+						return;
+					}
+					const sessions = await store.listSessions(200);
+					const session = sessions.find((s) => s.id === sessionId);
+					if (!session) {
+						sendResponse(res, 404, "application/json; charset=utf-8", JSON.stringify({ error: "session not found" }));
+						return;
+					}
+					const limitRaw = Number(url.searchParams.get("limit") ?? 16);
+					const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(40, Math.round(limitRaw))) : 16;
+					const result = readLocalSessionTranscript(session, {
+						localHost: localHost(),
+						limit,
+						homeDir: options.transcriptHomeDir,
+					});
+					sendResponse(
+						res,
+						200,
+						"application/json; charset=utf-8",
+						JSON.stringify({ session_id: session.id, host: session.host, ...result }),
 						{ "Cache-Control": "no-store" },
 						headOnly,
 					);

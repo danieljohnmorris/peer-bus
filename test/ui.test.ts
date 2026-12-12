@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "vitest";
 import { spawn, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { Readable } from "node:stream";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 import { prepareAttachments } from "../src/attachments.ts";
 import { BusError, MarkdownBusStore, PostgresBusStore, SqliteBusStore, localHost, type DbClient } from "../src/store/index.ts";
+import { readLocalSessionTranscript } from "../src/transcript.ts";
 import { createUiHandler, startUiServer, type UiRequestHandler } from "../src/ui.ts";
 
 const DIST_BUS_BIN = fileURLToPath(new URL("../dist/bus.js", import.meta.url));
@@ -1511,6 +1512,182 @@ describe("Local Web Inspector (peer-bus ui, FR-18..FR-21)", () => {
 			expect(roster.querySelectorAll(".subagent-tree")).toHaveLength(1);
 		} finally {
 			handler.close();
+			await store.close();
+		}
+	});
+
+	test("GET /api/sessions/:id/transcript reads local omp/agy/claude JSONL tails safely and blocks traversal/remote/unauth", async () => {
+		const dir = makeTempDir();
+		const fakeHome = join(dir, "home");
+		const store = new SqliteBusStore(join(dir, "bus.sqlite"));
+		await store.migrate();
+
+		const host = localHost();
+		// Seed omp transcript
+		const ompDir = join(fakeHome, ".omp", "agent", "sessions", "-Users-dan-code");
+		mkdirSync(ompDir, { recursive: true });
+		writeFileSync(
+			join(ompDir, "2026-12-12T00-03-21-545Z_omp-sess-1234.jsonl"),
+			[
+				JSON.stringify({
+					type: "message",
+					timestamp: "2026-12-12T00:05:00.000Z",
+					message: { role: "user", content: "Wire hosted Route 1 into omp" },
+				}),
+				JSON.stringify({
+					type: "message",
+					timestamp: "2026-12-12T00:06:00.000Z",
+					message: {
+						role: "assistant",
+						content: [
+							{ type: "thinking", thinking: "SECRET_INTERNAL_THINKING_SHOULD_NEVER_LEAK" },
+							{ type: "toolCall", name: "edit_file" },
+							{ type: "text", text: "Wired Route 1 into omp config and verified all 12 tests pass." },
+						],
+					},
+				}),
+				JSON.stringify({
+					type: "message",
+					timestamp: "2026-12-12T00:06:05.000Z",
+					message: { role: "toolResult", content: [{ type: "text", text: "RAW_TOOL_STDOUT_SHOULD_SKIP" }] },
+				}),
+			].join("\n") + "\n",
+			"utf8",
+		);
+
+		// Seed agy transcript
+		const agyConv = "3f28f969-9358-4790-89c9-63722bcb1095";
+		const agyDir = join(fakeHome, ".gemini", "antigravity-cli", "brain", agyConv, ".system_generated", "logs");
+		mkdirSync(agyDir, { recursive: true });
+		writeFileSync(
+			join(agyDir, "transcript.jsonl"),
+			[
+				JSON.stringify({ type: "USER_INPUT", created_at: "2026-12-12T10:00:00Z", content: "Check transcript support" }),
+				JSON.stringify({
+					type: "PLANNER_RESPONSE",
+					created_at: "2026-12-12T10:00:05Z",
+					thinking: "AGY_PRIVATE_THOUGHTS",
+					content: "Implemented local transcript reader cleanly.",
+				}),
+			].join("\n") + "\n",
+			"utf8",
+		);
+
+		// Seed claude transcript
+		const claudeDir = join(fakeHome, ".claude", "projects", "-Users-dan-code");
+		mkdirSync(claudeDir, { recursive: true });
+		writeFileSync(
+			join(claudeDir, "claude-sess-9999.jsonl"),
+			[
+				JSON.stringify({
+					type: "user",
+					timestamp: "2026-12-12T09:00:00Z",
+					message: { role: "user", content: "Run migration dry-run" },
+				}),
+				JSON.stringify({
+					type: "assistant",
+					timestamp: "2026-12-12T09:01:00Z",
+					message: {
+						role: "assistant",
+						content: [
+							{ type: "thinking", thinking: "CLAUDE_HIDDEN_THOUGHT" },
+							{ type: "text", text: "Dry-run completed with 0 lock waits." },
+						],
+					},
+				}),
+			].join("\n") + "\n",
+			"utf8",
+		);
+
+		await store.heartbeat(
+			{ id: "omp-sess-1234", name: `code@${host}#yp4b`, host, agent: "omp", cwd: "/Users/dan/code", pid: process.pid },
+			{ status: "idle", label: "Route 1 — hosted, wired into omp" },
+		);
+		await store.heartbeat(
+			{ id: `agy:${agyConv}`, name: `code@${host}#3f28`, host, agent: "agy", cwd: "/Users/dan/code", pid: null },
+			{ status: "working", label: "Supervisor UI" },
+		);
+		await store.heartbeat(
+			{ id: "claude-sess-9999", name: `code@${host}#cl99`, host, agent: "claude", cwd: "/Users/dan/code", pid: null },
+			{ status: "idle" },
+		);
+		await store.heartbeat(
+			{ id: "remote-sess-7777", name: "earwig@spark1#rem7", host: "spark1", agent: "omp", cwd: "/Users/dan/code/earwig", pid: null },
+			{ status: "idle" },
+		);
+
+		// Path traversal guard in readLocalSessionTranscript
+		expect(
+			readLocalSessionTranscript({ id: "../../etc/passwd", host, agent: "omp" }, { localHost: host, homeDir: fakeHome }),
+		).toMatchObject({ available: false, reason: "invalid_id" });
+
+		const handler = createUiHandler(store, {
+			host: "127.0.0.1",
+			port: 4173,
+			supervisor: true,
+			transcriptHomeDir: fakeHome,
+		});
+		try {
+			// omp
+			const ompRes = await invokeUi(handler, "/api/sessions/omp-sess-1234/transcript");
+			expect(ompRes.status).toBe(200);
+			const ompJson = JSON.parse(ompRes.body) as { available: boolean; harness: string; turns: { role: string; text: string }[] };
+			expect(ompJson.available).toBe(true);
+			expect(ompJson.harness).toBe("omp");
+			expect(ompJson.turns).toHaveLength(2);
+			expect(ompJson.turns[0]!.role).toBe("assistant");
+			expect(ompJson.turns[0]!.text).toContain("Wired Route 1 into omp config");
+			expect(ompRes.body).not.toContain("SECRET_INTERNAL_THINKING");
+			expect(ompRes.body).not.toContain("RAW_TOOL_STDOUT_SHOULD_SKIP");
+
+			// agy
+			const agyRes = await invokeUi(handler, `/api/sessions/${encodeURIComponent(`agy:${agyConv}`)}/transcript`);
+			expect(agyRes.status).toBe(200);
+			const agyJson = JSON.parse(agyRes.body) as { available: boolean; harness: string; turns: { role: string; text: string }[] };
+			expect(agyJson.available).toBe(true);
+			expect(agyJson.harness).toBe("agy");
+			expect(agyJson.turns[0]!.text).toContain("Implemented local transcript reader cleanly.");
+			expect(agyRes.body).not.toContain("AGY_PRIVATE_THOUGHTS");
+
+			// claude
+			const clRes = await invokeUi(handler, "/api/sessions/claude-sess-9999/transcript");
+			expect(clRes.status).toBe(200);
+			const clJson = JSON.parse(clRes.body) as { available: boolean; harness: string; turns: { role: string; text: string }[] };
+			expect(clJson.available).toBe(true);
+			expect(clJson.harness).toBe("claude");
+			expect(clJson.turns[0]!.text).toContain("Dry-run completed with 0 lock waits.");
+			expect(clRes.body).not.toContain("CLAUDE_HIDDEN_THOUGHT");
+
+			// remote host
+			const remRes = await invokeUi(handler, "/api/sessions/remote-sess-7777/transcript");
+			expect(remRes.status).toBe(200);
+			expect(JSON.parse(remRes.body)).toMatchObject({ available: false, reason: "remote_host", host: "spark1" });
+
+			// unknown session -> 404
+			expect((await invokeUi(handler, "/api/sessions/does-not-exist/transcript")).status).toBe(404);
+		} finally {
+			handler.close();
+		}
+
+		// Token auth gates transcript endpoint too (401 when unauthenticated)
+		const gated = createUiHandler(store, {
+			host: "127.0.0.1",
+			port: 4173,
+			supervisor: true,
+			token: "tr-secret",
+			transcriptHomeDir: fakeHome,
+		});
+		try {
+			expect((await invokeUi(gated, "/api/sessions/omp-sess-1234/transcript")).status).toBe(401);
+			expect(
+				(
+					await invokeUi(gated, "/api/sessions/omp-sess-1234/transcript", {
+						headers: { authorization: "Bearer tr-secret" },
+					})
+				).status,
+			).toBe(200);
+		} finally {
+			gated.close();
 			await store.close();
 		}
 	});
