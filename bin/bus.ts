@@ -18,8 +18,12 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { startBoardCompatServer } from "../src/board-compat.ts";
 import { runAgyHook, runAgySidecar, runAgyWatch } from "../src/agy.ts";
 import { runClaudeFastPreToolUse, runClaudeHook, runClaudeWatch } from "../src/claude.ts";
+import { runCodexHook } from "../src/codex.ts";
+import { deliverViaRexDoorbell } from "../src/rex.ts";
+import { waitForUrgentWake } from "../src/wake.ts";
 import { formatByteSize, prepareAttachments } from "../src/attachments.ts";
 import { flagList, flagString, parseCliArgs, type ParsedCliArgs } from "../src/cli-args.ts";
 import {
@@ -30,6 +34,21 @@ import {
 	formatTaskDetail,
 	formatTasks,
 } from "../src/format.ts";
+import {
+	normalizeRepoKey,
+	syncLocalReservationCache,
+} from "../src/reservations.ts";
+import {
+	assertNoInlineSecrets,
+	inferTrustZone,
+	scanValueForInjection,
+} from "../src/security.ts";
+import {
+	formatWatchdogReport,
+	inspectSwarmHealth,
+	isHandoffV1Data,
+	validateHandoffV1,
+} from "../src/swarm.ts";
 import { runMcpServer } from "../src/mcp.ts";
 import { startUiServer } from "../src/ui.ts";
 import {
@@ -48,16 +67,19 @@ import {
 	clampLeaseSeconds,
 	cliIdentity,
 	createStore,
+	localHost,
 	messageMatchesFilter,
 	normalizeChannelList,
 	notifyTaskApprovalDecision,
 	parseDurationSeconds,
 	parseLabelConditions,
 	parseLabelPairs,
+	sessionMatchesRole,
 	sleep,
 	validateMessageData,
 	type BusStore,
 	type Identity,
+	type SessionProfilePatch,
 	type Kind,
 	type MessageFilter,
 	type ScheduledStatus,
@@ -116,7 +138,11 @@ function parseJsonDataFlag(raw?: string): Record<string, unknown> | undefined {
 	} catch {
 		throw new BusError("validation_error", "--data must be valid JSON");
 	}
-	return validateMessageData(parsed);
+	const validated = validateMessageData(parsed);
+	if (validated && isHandoffV1Data(validated)) {
+		return validateHandoffV1(validated) as unknown as Record<string, unknown>;
+	}
+	return validated;
 }
 
 async function runTasksCommand(bus: BusStore, args: ParsedCliArgs): Promise<number> {
@@ -132,6 +158,9 @@ async function runTasksCommand(bus: BusStore, args: ParsedCliArgs): Promise<numb
 			const title = args.positional.join(" ").trim();
 			let body = flagString(args, "body");
 			if (body === "-") body = (await readStdin()).trim();
+			if (!args.flags["allow-sensitive"]) {
+				assertNoInlineSecrets({ title, body, labels }, "tasks create");
+			}
 			const me = await resolveIdentity(bus, args);
 			const task = await bus.createTask(me, {
 				title,
@@ -142,6 +171,29 @@ async function runTasksCommand(bus: BusStore, args: ParsedCliArgs): Promise<numb
 			});
 			if (args.flags.json) console.log(JSON.stringify(task, null, 2));
 			else console.log(`created task #${task.id}: ${task.title}`);
+			return 0;
+		}
+		case "edit":
+		case "update": {
+			const id = Number(args.positional.shift() ?? 0);
+			if (!id) throw new Error("tasks edit needs a task id: `peer-bus tasks edit <id> [--title ...] [--body ...]`");
+			const title = flagString(args, "title");
+			let body = flagString(args, "body");
+			if (body === "-") body = (await readStdin()).trim();
+			if (title === undefined && body === undefined) {
+				throw new Error("tasks edit requires --title and/or --body");
+			}
+			if (!args.flags["allow-sensitive"]) {
+				assertNoInlineSecrets({ title, body }, "tasks edit");
+			}
+			const me = await resolveIdentity(bus, args);
+			const task = await bus.updateTask(id, me, { title, body });
+			if (args.flags.json) console.log(JSON.stringify(task, null, 2));
+			else if (task.status === "waiting_human") {
+				console.log(`held task #${task.id} (waiting_human — brief edit auto-blocked, epoch ${task.epoch}): ${task.title}`);
+			} else {
+				console.log(`updated task #${task.id}: ${task.title}`);
+			}
 			return 0;
 		}
 		case "list":
@@ -197,6 +249,35 @@ async function runTasksCommand(bus: BusStore, args: ParsedCliArgs): Promise<numb
 				}
 				await sleep(Math.min(500, Math.max(50, deadline - Date.now())));
 			}
+		}
+		case "reserve": {
+			const paths = [...args.positional, ...flagList(args, "path")];
+			if (paths.length === 0) {
+				throw new Error("tasks reserve needs at least one path: `peer-bus tasks reserve src/auth/ [--lease 15m]`");
+			}
+			const me = await resolveIdentity(bus, args);
+			const task = await bus.reserveTask(me, {
+				paths,
+				repo: normalizeRepoKey(flagString(args, "repo"), me.cwd ?? process.cwd()),
+				title: flagString(args, "title") ?? flagString(args, "reason"),
+				body: flagString(args, "body"),
+				channel,
+				labels,
+				exclusive: !Boolean(args.flags.shared),
+				leaseSeconds,
+			});
+			try {
+				syncLocalReservationCache(await bus.listTasks({ status: "all", limit: 200 }));
+			} catch {
+				// best effort
+			}
+			if (args.flags.json) console.log(JSON.stringify(task, null, 2));
+			else {
+				console.log(
+					`reserved task #${task.id} (epoch ${task.epoch}, lease until ${task.lease_expires_at}): ${paths.join(", ")}`,
+				);
+			}
+			return 0;
 		}
 		case "renew": {
 			const id = Number(args.positional.shift() ?? 0);
@@ -291,6 +372,19 @@ async function runTasksCommand(bus: BusStore, args: ParsedCliArgs): Promise<numb
 			const task = await bus.cancelTask(id, me);
 			if (args.flags.json) console.log(JSON.stringify(task, null, 2));
 			else console.log(`cancelled task #${task.id}: ${task.title}`);
+			return 0;
+		}
+		case "stalled": {
+			const staleReadyMinutes = Number(flagString(args, "stale-ready") ?? 10);
+			const [sessions, tasks] = await Promise.all([
+				bus.listSessions(200),
+				bus.listTasks({ status: "all", limit: 500 }),
+			]);
+			const report = inspectSwarmHealth(sessions, tasks, {
+				staleReadyMinutes: Number.isFinite(staleReadyMinutes) ? staleReadyMinutes : 10,
+			});
+			if (args.flags.json) console.log(JSON.stringify(report, null, 2));
+			else console.log(formatWatchdogReport(report));
 			return 0;
 		}
 		case "run": {
@@ -437,11 +531,17 @@ const USAGE = [
 	"                           remove peer-bus entries from harness configs (--purge also deletes postgres.env)",
 	"  doctor [--json]          check runtime, store, and configured harnesses",
 	"  mcp [--agent <harness>]  run the stdio MCP server",
-	"  hook agy|claude          handle Antigravity or Claude Code lifecycle hooks",
+	"  hook agy|claude|codex    handle Antigravity, Claude Code, or Codex CLI lifecycle hooks",
+	"  wait-wake --session <id> [--timeout 600] [--rex-block <b>] [--codex-thread <t>]",
+	"                           block quietly until urgent mail arrives (exit 2 + stderr for asyncRewake, 0 on timeout)",
+	"  wake-rex --block <id> --msg <id>  safe Rex v1.0.1 doorbell (primary screen + idle + allowlisted agent)",
 	"  agy-watch | agy-sidecar  push incoming peer messages into Antigravity via agentapi",
 	"  claude-watch             spool incoming peer messages for a Claude Code session",
 	"",
-	"  roster [--limit n] [--json]",
+	"  roster [--limit n] [--role <role>] [--repo <substr>] [--json]",
+	"  profile [--role <r>] [--seat <s>] [--cap a,b] --as <session>",
+	"  pins [--channel <ch>] [--limit n] [--json]  read pinned blackboard notes (survive prune)",
+	"  watchdog [--stale-ready <mins>] [--json]    swarm stall & decisions-needed report",
 	"  send <to|#ch|all|last> <text|-> [--kind note|ask|steer] [--channel <ch>] [--label k=v] [--data '{...}'] [--attach <file>] [--allow-sensitive] [--in <dur>|--at <iso>] [--reply-to n] [--as <session>]",
 	"  attach <message-id> <index> --out <dest>",
 	"  schedule <to|#ch|all|last> <text|-> (--in <dur>|--at <iso>) [--kind note|ask|steer] [--channel <ch>] [--label k=v] [--data '{...}']",
@@ -464,8 +564,12 @@ const USAGE = [
 	"  tasks claim [<id>] [--channel <ch>] [--label k=v] [--lease 15m] [--wait 10m]",
 	"  tasks renew|complete|fail|release <id> --epoch <n> [<text|->]",
 	"  tasks hold <id> --epoch <n> --reason <text> | tasks approve|reject <id> [--note <text>] [--reopen] [--force]",
+	"  tasks reserve <path...> [--repo <r>] [--shared] [--lease 15m]  claim advisory file reservation",
+	"  tasks stalled [--stale-ready <mins>] [--json]                  run swarm stall watchdog",
 	"  tasks run [<id>] [--channel <ch>] [--label k=v] [--lease 15m] -- <command...>",
-	"  ui [--port 4173] [--host 127.0.0.1] [--allow-remote] [--open]",
+	"  ui [--port 4173] [--host 127.0.0.1] [--supervisor] [--trust-tailscale] [--allow-user <login>] [--token <secret>] [--allow-remote] [--open]",
+	"  serve --board-compat [--port 4100] [--host 127.0.0.1] [--token <secret>] [--connect-secret <secret>] [--allow-remote]",
+	"                           run vercel/board wire-compatible loopback HTTP + SSE + HMAC /connect adapter",
 	"  migrate | stats",
 	"  prune [--days n]         old messages, unreferenced terminal tasks, and gone sessions",
 	"",
@@ -548,7 +652,10 @@ async function main(argv: string[]): Promise<number> {
 		if (target === "claude" || target === "claude-code") {
 			return await runClaudeHook(storeConfig);
 		}
-		throw new Error(`unknown hook target '${target}' (supported: agy, claude)`);
+		if (target === "codex") {
+			return await runCodexHook(storeConfig);
+		}
+		throw new Error(`unknown hook target '${target}' (supported: agy, claude, codex)`);
 	}
 	if (args.command === "agy-watch") {
 		const conversationId = flagString(args, "conversation") ?? process.env.ANTIGRAVITY_CONVERSATION_ID ?? "";
@@ -560,7 +667,11 @@ async function main(argv: string[]): Promise<number> {
 		});
 	}
 	if (args.command === "agy-sidecar") {
-		return await runAgySidecar(storeConfig);
+		const idleExit = Boolean(args.flags["idle-exit"]);
+		const idleExitMs = idleExit
+			? Number(process.env.PEER_BUS_AGY_SIDECAR_IDLE_MS ?? 30 * 60 * 1000)
+			: 0;
+		return await runAgySidecar(storeConfig, undefined, { idleExitMs });
 	}
 	if (args.command === "claude-watch") {
 		const sessionId = flagString(args, "session") ?? process.env.CLAUDE_SESSION_ID ?? "";
@@ -580,7 +691,19 @@ async function main(argv: string[]): Promise<number> {
 		case "roster":
 		case "sessions":
 		case "ls": {
-			const rows = await bus.listSessions(Number(flagString(args, "limit") ?? 40));
+			const limit = Number(flagString(args, "limit") ?? 40);
+			const roleFilter = flagString(args, "role")?.trim() ?? null;
+			const repoFilter = flagString(args, "repo")?.trim().toLowerCase() ?? null;
+			let rows = await bus.listSessions(roleFilter || repoFilter ? Math.max(limit, 100) : limit);
+			if (roleFilter) rows = rows.filter((r) => sessionMatchesRole(r, roleFilter));
+			if (repoFilter) {
+				rows = rows.filter(
+					(r) =>
+						(r.repo && r.repo.toLowerCase().includes(repoFilter)) ||
+						(r.cwd && r.cwd.toLowerCase().includes(repoFilter)),
+				);
+			}
+			rows = rows.slice(0, limit);
 			if (args.flags.json) console.log(JSON.stringify(rows, null, 2));
 			else console.log(formatRoster(rows, flagString(args, "as")));
 			return 0;
@@ -619,29 +742,46 @@ async function main(argv: string[]): Promise<number> {
 					: undefined;
 			const inFlag = flagString(args, "in");
 			const atFlag = flagString(args, "at");
+			const bodyText = await messageText(args);
+			if (!args.flags["allow-sensitive"]) {
+				assertNoInlineSecrets({ text: bodyText, data, labels }, `peer-bus ${args.command}`);
+			}
+			const injScan = scanValueForInjection({ text: bodyText, data });
+			const provMeta: Record<string, unknown> = {
+				provenance: {
+					trust: inferTrustZone(me, localHost()),
+					origin_kind: me.agent ?? "cli",
+					origin_host: localHost(),
+				},
+				...(injScan.flagged ? { security: { injection_flagged: true, findings: injScan.findings } } : {}),
+			};
 			if ((args.command === "send" || args.command === "steer") && (inFlag !== undefined || atFlag !== undefined)) {
 				const sched = await bus.scheduleMessage(me, {
 					to,
 					kind,
-					text: await messageText(args),
+					text: bodyText,
 					replyTo: replyTo ? Number(replyTo) : null,
 					channel,
 					labels,
 					data,
 					deliverInSeconds: inFlag ? parseDurationSeconds(inFlag) : undefined,
 					deliverAt: atFlag,
-					meta: attachments && attachments.length > 0 ? { attachments } : undefined,
+					meta: {
+						...provMeta,
+						...(attachments && attachments.length > 0 ? { attachments } : {}),
+					},
 				});
 				if (args.flags.json) console.log(JSON.stringify(sched, null, 2));
 				else console.log(`scheduled #${sched.id} ${sched.kind} -> ${sched.to_ref} at ${sched.deliver_at}`);
 				return 0;
 			}
-			const result = await bus.send(me, to, kind, await messageText(args), {
+			const result = await bus.send(me, to, kind, bodyText, {
 				replyTo: replyTo ? Number(replyTo) : null,
 				channel,
 				labels,
 				data,
 				attachments,
+				meta: provMeta,
 			});
 			const who = result.broadcast
 				? `broadcast to ${result.recipients.length} live session(s)`
@@ -703,6 +843,7 @@ async function main(argv: string[]): Promise<number> {
 				channel: flagString(args, "channel"),
 				labels: rawLabels.length > 0 ? parseLabelPairs(rawLabels) : undefined,
 				search: flagString(args, "search"),
+				pinnedOnly: Boolean(args.flags.pinned),
 			};
 			const rows = (await bus.recent(me.id, Number(flagString(args, "limit") ?? 20), filter)).reverse();
 			const rxMap = await bus.listReactions(rows.map((r) => r.id));
@@ -713,6 +854,67 @@ async function main(argv: string[]): Promise<number> {
 				);
 			}
 			return 0;
+		}
+		case "pins": {
+			const me = await resolveIdentity(bus, args);
+			const filter: MessageFilter = {
+				channel: flagString(args, "channel"),
+				search: flagString(args, "search"),
+				pinnedOnly: true,
+			};
+			const rows = (await bus.recent(me.id, Number(flagString(args, "limit") ?? 50), filter)).reverse();
+			const rxMap = await bus.listReactions(rows.map((r) => r.id));
+			if (args.flags.json) console.log(JSON.stringify(rows, null, 2));
+			else {
+				console.log(
+					rows.map((row) => formatMessage(row, me.id, { reactions: rxMap[row.id] })).join("\n\n") ||
+						"(no pinned blackboard notes)",
+				);
+			}
+			return 0;
+		}
+		case "watchdog": {
+			const staleReadyMinutes = Number(flagString(args, "stale-ready") ?? 10);
+			const [sessions, tasks] = await Promise.all([
+				bus.listSessions(200),
+				bus.listTasks({ status: "all", limit: 500 }),
+			]);
+			const report = inspectSwarmHealth(sessions, tasks, {
+				staleReadyMinutes: Number.isFinite(staleReadyMinutes) ? staleReadyMinutes : 10,
+			});
+			if (args.flags.json) console.log(JSON.stringify(report, null, 2));
+			else console.log(formatWatchdogReport(report));
+			return 0;
+		}
+		case "wait-wake": {
+			const sessionId = flagString(args, "session") ?? (await resolveIdentity(bus, args)).id;
+			const timeoutSeconds = Number(flagString(args, "timeout") ?? 600);
+			const intervalSeconds = Number(flagString(args, "interval") ?? 1);
+			const res = await waitForUrgentWake(bus, {
+				sessionId,
+				reader: flagString(args, "reader") ?? "wait-wake",
+				timeoutSeconds: Number.isFinite(timeoutSeconds) ? timeoutSeconds : 600,
+				intervalMs: Math.max(50, Math.round((Number.isFinite(intervalSeconds) ? intervalSeconds : 1) * 1000)),
+				rexBlock: flagString(args, "rex-block") ?? null,
+				codexThread: flagString(args, "codex-thread") ?? null,
+			});
+			if (res.woke && res.stderrText) {
+				process.stderr.write(res.stderrText);
+			}
+			return res.exitCode;
+		}
+		case "wake-rex": {
+			const blockId = flagString(args, "block") ?? process.env.REX_BLOCK ?? "";
+			const msgId = Number(flagString(args, "msg") ?? args.positional.shift() ?? 0);
+			if (!blockId || !msgId) {
+				throw new Error("wake-rex requires --block <rex-block-id> --msg <message-id>");
+			}
+			const row = await bus.getMessage(msgId);
+			if (!row) throw new BusError("not_found", `message #${msgId} not found`);
+			const res = deliverViaRexDoorbell(blockId, row);
+			if (args.flags.json) console.log(JSON.stringify(res, null, 2));
+			else console.log(res.delivered ? `rex doorbell delivered: ${res.pointer}` : `rex doorbell skipped: ${res.reason}`);
+			return res.delivered ? 0 : 1;
 		}
 		case "react": {
 			const msgId = Number(args.positional.shift() ?? 0);
@@ -899,6 +1101,29 @@ async function main(argv: string[]): Promise<number> {
 			}
 			return 0;
 		}
+		case "profile": {
+			const me = await resolveIdentity(bus, args);
+			const patch: SessionProfilePatch = {};
+			const roleFlag = flagString(args, "role");
+			const seatFlag = flagString(args, "seat");
+			const caps = flagList(args, "cap").flatMap((s) => s.split(",").map((x) => x.trim()).filter(Boolean));
+			if (roleFlag !== undefined) patch.role = roleFlag === "none" || roleFlag === "" ? null : roleFlag;
+			if (seatFlag !== undefined) patch.seat = seatFlag === "none" || seatFlag === "" ? null : seatFlag;
+			if (caps.length > 0) patch.capabilities = caps.includes("none") ? null : caps;
+			const updated = await bus.setSessionProfile(me.id, patch);
+			if (args.flags.json) console.log(JSON.stringify(updated, null, 2));
+			else {
+				const summary = [
+					updated?.role ? `role=${updated.role}` : null,
+					updated?.seat ? `seat=${updated.seat}` : null,
+					updated?.capabilities?.length ? `caps=${updated.capabilities.join(",")}` : null,
+				]
+					.filter(Boolean)
+					.join(" ");
+				console.log(`${me.name}: ${summary || "(profile cleared)"}`);
+			}
+			return 0;
+		}
 		case "label": {
 			const me = await resolveIdentity(bus, args);
 			const label = (args.positional.join(" ").trim() || flagString(args, "text") || "").trim();
@@ -974,7 +1199,26 @@ async function main(argv: string[]): Promise<number> {
 			}
 			const host = flagString(args, "host") ?? "127.0.0.1";
 			const allowRemote = Boolean(args.flags["allow-remote"]);
-			const handle = await startUiServer(bus, { host, port, allowRemote });
+			const supervisor = Boolean(args.flags.supervisor);
+			const trustTailscale = Boolean(args.flags["trust-tailscale"]);
+			const rawUsers = [
+				...flagList(args, "allow-user"),
+				...(process.env.PEER_BUS_UI_ALLOW_USER ? [process.env.PEER_BUS_UI_ALLOW_USER] : []),
+			];
+			const allowUsers = rawUsers
+				.flatMap((entry) => entry.split(","))
+				.map((s) => s.trim())
+				.filter(Boolean);
+			const token = flagString(args, "token") ?? process.env.PEER_BUS_UI_TOKEN?.trim() ?? undefined;
+			const handle = await startUiServer(bus, {
+				host,
+				port,
+				allowRemote,
+				supervisor,
+				trustTailscale,
+				allowUsers,
+				token,
+			});
 			const stopped = new Promise<void>((resolveStop) => {
 				const shutdown = () => {
 					void handle.close().finally(resolveStop);
@@ -982,7 +1226,13 @@ async function main(argv: string[]): Promise<number> {
 				process.once("SIGINT", shutdown);
 				process.once("SIGTERM", shutdown);
 			});
-			console.log(`peer-bus ui listening at ${handle.url} (backend: ${bus.kind}; ctrl-c to stop)`);
+			const modeLabel = supervisor ? "supervisor" : "read-only";
+			const authModes = [
+				...(trustTailscale ? ["tailscale"] : []),
+				...(token ? ["token"] : []),
+			];
+			const authLabel = authModes.length > 0 ? `; auth: ${authModes.join("+")}` : "";
+			console.log(`peer-bus ui listening at ${handle.url} (mode: ${modeLabel}; backend: ${bus.kind}${authLabel}; ctrl-c to stop)`);
 			if (args.flags.open) {
 				const openCmd = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
 				const openArgs = process.platform === "win32" ? ["/c", "start", "", handle.url] : [handle.url];
@@ -993,6 +1243,40 @@ async function main(argv: string[]): Promise<number> {
 					// best effort
 				}
 			}
+			await stopped;
+			return 0;
+		}
+		case "serve": {
+			if (!args.flags["board-compat"]) {
+				throw new Error("serve currently requires --board-compat: `peer-bus serve --board-compat [--port 4100]`");
+			}
+			const portFlag = flagString(args, "port");
+			const port = portFlag !== undefined ? Number(portFlag) : 4100;
+			if (!Number.isInteger(port) || port < 0 || port > 65535) {
+				throw new BusError("validation_error", `invalid port '${portFlag}'`);
+			}
+			const host = flagString(args, "host") ?? "127.0.0.1";
+			const allowRemote = Boolean(args.flags["allow-remote"]);
+			const token = flagString(args, "token") ?? process.env.PEER_BUS_BOARD_TOKEN?.trim() ?? undefined;
+			const connectSecret =
+				flagString(args, "connect-secret") ?? process.env.PEER_BUS_CONNECT_SECRET?.trim() ?? undefined;
+			const handle = await startBoardCompatServer(bus, {
+				host,
+				port,
+				allowRemote,
+				token,
+				connectSecret,
+			});
+			const stopped = new Promise<void>((resolveStop) => {
+				const shutdown = () => {
+					void handle.close().finally(resolveStop);
+				};
+				process.once("SIGINT", shutdown);
+				process.once("SIGTERM", shutdown);
+			});
+			console.log(
+				`peer-bus board-compat listening at ${handle.url} (backend: ${bus.kind}${token ? "; bearer-auth" : ""}${connectSecret ? "; hmac-connect" : ""}; ctrl-c to stop)`,
+			);
 			await stopped;
 			return 0;
 		}

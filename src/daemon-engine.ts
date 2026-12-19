@@ -565,12 +565,14 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 
 	async function handleBeat(conn: AttachedSession, message: BeatMessage): Promise<void> {
 		const nextLabel = message.label !== undefined ? (message.label?.trim() || null) : conn.label;
+		const nextStatus = message.status ?? conn.status;
 		const labelChanged = nextLabel !== conn.label;
+		const statusChanged = nextStatus !== conn.status;
 		conn.label = nextLabel;
-		conn.status = message.status ?? conn.status;
+		conn.status = nextStatus;
 		conn.activity = message.activity ?? null;
 		lastEvent = Date.now();
-		if (labelChanged) {
+		if (labelChanged || statusChanged) {
 			await bus.heartbeat(identity(conn), { status: conn.status, label: conn.label, activity: conn.activity });
 		}
 		if (message.channelsSet) {

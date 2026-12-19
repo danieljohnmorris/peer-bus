@@ -699,10 +699,73 @@ describe("Daemon, UI SSE, CLI, MCP, and Postgres mock integration for Slice 3", 
 		await expect(outdated.latestEventSeq()).rejects.toThrow(/peer-bus migrate/);
 	});
 
-	test("schema.sql defines bus.events table and indexes", () => {
+	test("schema.sql defines bus.events table, indexes, and lock-free DO-guarded ALTER TABLE migrations", () => {
 		const ddl = readFileSync(fileURLToPath(new URL("../schema.sql", import.meta.url)), "utf8");
 		expect(ddl).toMatch(/create table if not exists bus\.events/i);
 		expect(ddl).toMatch(/events_ts_idx/i);
 		expect(ddl).toMatch(/events_type_seq_idx/i);
+		expect(ddl).not.toMatch(/alter table if exists/i);
+		expect(ddl).toMatch(/information_schema\.columns/i);
+	});
+
+	test("PostgresBusStore.migrate skips DDL when schema is up-to-date and poll() uses FOR UPDATE + GREATEST()", async () => {
+		const queries: string[] = [];
+		const upToDateClient: DbClient = {
+			async unsafe<T = Record<string, unknown>>(sql: string): Promise<T[]> {
+				const norm = sql.replace(/\s+/g, " ").trim();
+				queries.push(norm);
+				if (/from information_schema\.columns/i.test(norm)) {
+					return [
+						{ table_name: "sessions", column_name: "agent" },
+						{ table_name: "messages", column_name: "channel" },
+						{ table_name: "messages", column_name: "thread_id" },
+						{ table_name: "messages", column_name: "labels" },
+						{ table_name: "cursors", column_name: "last_id" },
+						{ table_name: "tasks", column_name: "epoch" },
+						{ table_name: "scheduled_messages", column_name: "deliver_at" },
+						{ table_name: "reactions", column_name: "reaction" },
+						{ table_name: "events", column_name: "seq" },
+					] as T[];
+				}
+				if (/select last_id from bus\.cursors.*for update/i.test(norm)) {
+					return [{ last_id: "1" }] as T[];
+				}
+				if (/from bus\.messages where id > \$1/i.test(norm)) {
+					return [
+						{
+							id: 2,
+							ts: "2026-12-19T00:00:00.000Z",
+							from_id: "peer-1",
+							from_name: "peer@h#1",
+							to_id: "me",
+							kind: "note",
+							text: "hello",
+							reply_to: null,
+							channel: null,
+							thread_id: 2,
+							labels: {},
+							meta: {},
+						} as T,
+					];
+				}
+				return [] as T[];
+			},
+			async begin<T>(fn: (tx: DbClient) => Promise<T>): Promise<T> {
+				return await fn(upToDateClient);
+			},
+			async close() {},
+		};
+
+		const pg = new PostgresBusStore(undefined, undefined, upToDateClient);
+		await pg.migrate();
+		// Zero DDL statements sent when schema is already up to date!
+		expect(queries).toHaveLength(1);
+		expect(queries[0]).toMatch(/information_schema\.columns/i);
+
+		queries.length = 0;
+		const polled = await pg.poll("agy", "me", 10, { materialize: false });
+		expect(polled).toHaveLength(1);
+		expect(queries.some((q) => /select last_id from bus\.cursors.*for update/i.test(q))).toBe(true);
+		expect(queries.some((q) => /greatest\(bus\.cursors\.last_id, excluded\.last_id\)/i.test(q))).toBe(true);
 	});
 });

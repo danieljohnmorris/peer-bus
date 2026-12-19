@@ -24,9 +24,30 @@ import {
 } from "./agy.ts";
 import { resolveActiveClaudeSession, updateClaudeSessionLabel } from "./claude.ts";
 import { formatAttachmentPreview, prepareAttachments, type AttachmentInput } from "./attachments.ts";
+import { budgetOutput, detectEnvironmentMeta } from "./context.ts";
 import { formatMessage, formatRoster, formatScheduled, formatTaskDetail, formatTasks } from "./format.ts";
 import { LeaseKeeper } from "./lease-keeper.ts";
 import { lineSplitter } from "./protocol.ts";
+import {
+	buildReservationsBySession,
+	normalizeRepoKey,
+	syncLocalReservationCache,
+} from "./reservations.ts";
+import {
+	assertNoInlineSecrets,
+	createSessionSigner,
+	enforceSteerTrust,
+	inferTrustZone,
+	scanValueForInjection,
+} from "./security.ts";
+import {
+	analyzeThreadChatter,
+	formatWatchdogReport,
+	inspectSwarmHealth,
+	isHandoffV1Data,
+	PIN_LABEL_KEY,
+	validateHandoffV1,
+} from "./swarm.ts";
 import {
 	BusError,
 	createStore,
@@ -34,9 +55,11 @@ import {
 	normalizeChannelList,
 	notifyTaskApprovalDecision,
 	resolveApprovalPolicy,
+	sessionMatchesRole,
 	type Identity,
 	type Kind,
 	type ScheduledStatus,
+	type SessionProfilePatch,
 	type TaskFilterStatus,
 } from "./store/index.ts";
 
@@ -53,30 +76,36 @@ const SERVER_INFO = { name: "peer-bus", version: "1.5.1" };
 const SERVER_INSTRUCTIONS =
 	"You are connected to peer-bus, a shared message bus, live roster, and claimable task queue for coding agent sessions (Claude Code, Codex, Cursor, OpenCode, Antigravity/agy, VS Code, Claude Desktop, omp, Hermes, T3 Code). " +
 	"Use peer_sessions to see who is online, peer_label to advertise your task, subscribe to channels, or atomically CAS-update message labels (message_id + set/unset/if_match), peer_send/peer_ask (supporting '#channel', labels, structured JSON data <= 16 KB, reply_to threads, deliver_in_seconds, and bounded attachments) to coordinate, peer_receive (supporting channel/thread_id/labels/search/attachment_index) to read traffic, peer_tasks to create/claim/renew/hold/approve/reject/complete/fail shared tasks with leases, human approval gates, and dependencies, peer_schedule to create/list/cancel deferred messages, and peer_react for lightweight non-waking acknowledgments (ack, eyes, done, emoji) that do not wake idle peers. " +
-	"Never send secrets or credentials over the bus.";
+	"Keep peer chatter terse; write peer_label, approval prompts, and needs_human asks in 1 plain-English line for a human supervisor. Never send secrets or credentials over the bus.";
 
 const TOOLS = [
 	{
 		name: "peer_sessions",
-		description: "List live coding agent sessions registered on the shared peer-bus (with harness, host, model, status, and label).",
+		description:
+			"List live coding agent sessions registered on the shared peer-bus (with harness, host, model, status, role, seat, repo@branch, active file locks, and label).",
 		inputSchema: {
 			type: "object",
 			properties: {
 				limit: { type: "number", description: "Max sessions to return (default 40)" },
 				include_self: { type: "boolean", description: "Include this session in the roster (default false)" },
+				role: { type: "string", description: "Optional role or capability filter (e.g. 'reviewer', 'backend')" },
+				repo: { type: "string", description: "Optional repo substring filter (e.g. 'peer-bus')" },
 			},
 		},
 	},
 	{
 		name: "peer_send",
 		description:
-			"Send a message (note, ask, reply, or steer) to another session, '#channel', 'host:<host>', 'last', or 'all'. " +
+			"Send a message (note, ask, reply, or steer) to another session, 'role:<role>' (directed anycast), 'seat:<seat>' (persistent seat), '#channel', 'host:<host>', 'last', or 'all'. " +
 			"Setting reply_to sets kind='reply', links into the thread, and preserves channel broadcast or DM routing. Don't send secrets.",
 		inputSchema: {
 			type: "object",
 			required: ["to", "text"],
 			properties: {
-				to: { type: "string", description: "Recipient: session name, id, '#channel', 'host:<host>', 'last', or 'all'" },
+				to: {
+					type: "string",
+					description: "Recipient: session name, id, 'role:<role>', 'seat:<seat>', '#channel', 'host:<host>', 'last', or 'all'",
+				},
 				text: { type: "string", description: "Message body (markdown supported)" },
 				kind: {
 					type: "string",
@@ -160,6 +189,10 @@ const TOOLS = [
 					description: "Filter by exact key-value labels",
 				},
 				search: { type: "string", description: "Case-insensitive substring search on message text" },
+				pinned_only: {
+					type: "boolean",
+					description: "Return only pinned blackboard messages (survive prune; cannot combine with unread_only)",
+				},
 				limit: { type: "number", description: "Max messages to return (default 15)" },
 			},
 		},
@@ -167,11 +200,21 @@ const TOOLS = [
 	{
 		name: "peer_label",
 		description:
-			"Set a short label describing what this session is working on, configure channel subscriptions (pass channels: null to clear), or atomically update labels on a message with compare-and-swap (pass message_id with set/unset/if_match).",
+			"Set session label, role, capabilities, persistent seat (survives /clear & harness swaps), channel subscriptions (channels: null clears), or atomically CAS-update message labels (message_id + set/unset/if_match).",
 		inputSchema: {
 			type: "object",
 			properties: {
 				label: { type: "string", description: "Short description of current task" },
+				role: { type: ["string", "null"], description: "Session role for role:<role> routing (e.g. 'reviewer', 'backend'); null clears" },
+				capabilities: {
+					type: ["array", "null"],
+					items: { type: "string" },
+					description: "Capability tags (e.g. ['rust', 'postgres']); null clears",
+				},
+				seat: {
+					type: ["string", "null"],
+					description: "Persistent seat name (e.g. 'backend', 'qa') transferred atomically across /clear or harness swaps; null clears",
+				},
 				channels: {
 					type: ["array", "null"],
 					items: { type: "string" },
@@ -196,13 +239,17 @@ const TOOLS = [
 					additionalProperties: { type: ["string", "null"] },
 					description: "Compare-and-swap preconditions on message_id ('' or null asserts key absence)",
 				},
+				pin: {
+					type: ["boolean", "string"],
+					description: "Shorthand with message_id to pin/unpin a blackboard decision (true or category string pins; false unpins)",
+				},
 			},
 		},
 	},
 	{
 		name: "peer_tasks",
 		description:
-			"Manage the shared claimable task queue with TTL leases, fencing epochs (`claim_lost`), and `needs` dependencies.",
+			"Manage the shared claimable task queue with TTL leases, fencing epochs (`claim_lost`), `needs` dependencies, and advisory file/path reservations (`reserve` / `paths`).",
 		inputSchema: {
 			type: "object",
 			required: ["action"],
@@ -211,6 +258,8 @@ const TOOLS = [
 					type: "string",
 					enum: [
 						"create",
+						"update",
+						"reserve",
 						"list",
 						"get",
 						"claim",
@@ -222,22 +271,36 @@ const TOOLS = [
 						"approve",
 						"reject",
 						"cancel",
+						"stalled",
 					],
-					description: "Task operation to perform",
+					description: "Task operation to perform ('reserve' claims leased path locks; 'update' edits title/body with BRIEF-EDIT-AUTOBLOCK; 'stalled' runs swarm stall watchdog)",
 				},
 				id: { type: "number", description: "Task id (for get/claim/renew/complete/fail/release/hold/approve/reject/cancel)" },
-				title: { type: "string", description: "Short task title (for create)" },
-				body: { type: "string", description: "Detailed task description (for create)" },
-				channel: { type: "string", description: "Optional channel scope (for create/list/claim)" },
+				title: { type: "string", description: "Short task title (for create/reserve)" },
+				body: { type: "string", description: "Detailed task description (for create/reserve)" },
+				channel: { type: "string", description: "Optional channel scope (for create/reserve/list/claim)" },
 				labels: {
 					type: "object",
 					additionalProperties: { type: "string" },
-					description: "Key-value labels (for create/list/claim)",
+					description: "Key-value labels (for create/reserve/list/claim)",
 				},
 				needs: {
 					type: "array",
 					items: { type: "number" },
 					description: "Prerequisite task ids that must complete first (for create)",
+				},
+				paths: {
+					type: "array",
+					items: { type: "string" },
+					description: "Optional repo-relative files/dirs/globs to reserve (e.g. ['src/auth/', 'schema.sql']) for create/reserve/claim",
+				},
+				repo: {
+					type: "string",
+					description: "Optional repo slug for path reservations (auto-detected from cwd git repo when omitted)",
+				},
+				exclusive: {
+					type: "boolean",
+					description: "Whether path reservation is exclusive (default true; false = shared advisory intent)",
 				},
 				status: {
 					type: "string",
@@ -379,6 +442,7 @@ export function runMcpServer(argv: string[]): Promise<number> {
 	let beatTimer: ReturnType<typeof setInterval> | null = null;
 	let closing: Promise<void> | null = null;
 	const leaseKeeper = new LeaseKeeper(store, { autoTimer: true });
+	const sessionSigner = createSessionSigner();
 
 	async function ensureMigrated(): Promise<void> {
 		if (migrated) return;
@@ -391,11 +455,14 @@ export function runMcpServer(argv: string[]): Promise<number> {
 		if (registerPromise) return registerPromise;
 		registerPromise = (async () => {
 			await ensureMigrated();
-			await store.heartbeat(defaultIdentity, { status: "idle", label: currentLabel });
+			const envMeta = { ...detectEnvironmentMeta(cwd), pubkey: sessionSigner.pubkeyB64 };
+			await store.heartbeat(defaultIdentity, { status: "idle", label: currentLabel, meta: envMeta });
 			await store.initCursor("mcp", defaultIdentity.id);
 			registered = true;
 			beatTimer = setInterval(() => {
-				void store.heartbeat(defaultIdentity, { label: currentLabel }).catch(() => {});
+				void store
+					.heartbeat(defaultIdentity, { label: currentLabel, meta: { ...detectEnvironmentMeta(cwd), pubkey: sessionSigner.pubkeyB64 } })
+					.catch(() => {});
 			}, 20_000);
 			beatTimer.unref?.();
 		})().catch((error) => {
@@ -474,9 +541,37 @@ export function runMcpServer(argv: string[]): Promise<number> {
 				case "peer_sessions": {
 					const limit = typeof args.limit === "number" ? args.limit : 40;
 					const includeSelf = Boolean(args.include_self);
-					const rows = await store.listSessions(limit);
-					const visible = includeSelf ? rows : rows.filter((r) => r.id !== me.id);
-					return { content: [{ type: "text", text: formatRoster(visible, me.id) }] };
+					const roleFilter = typeof args.role === "string" && args.role.trim() ? args.role.trim() : null;
+					const repoFilter = typeof args.repo === "string" && args.repo.trim() ? args.repo.trim().toLowerCase() : null;
+					const rows = await store.listSessions(roleFilter || repoFilter ? Math.max(limit, 100) : limit);
+					let visible = includeSelf ? rows : rows.filter((r) => r.id !== me.id);
+					if (roleFilter) visible = visible.filter((r) => sessionMatchesRole(r, roleFilter));
+					if (repoFilter) {
+						visible = visible.filter(
+							(r) =>
+								(r.repo && r.repo.toLowerCase().includes(repoFilter)) ||
+								(r.cwd && r.cwd.toLowerCase().includes(repoFilter)),
+						);
+					}
+					visible = visible.slice(0, limit);
+					let reservationsBySession: Record<string, string[]> | undefined;
+					try {
+						const activeTasks = await store.listTasks({ status: "all", limit: 200 });
+						const map = buildReservationsBySession(activeTasks);
+						if (Object.keys(map).length > 0) reservationsBySession = map;
+					} catch {
+						// best effort
+					}
+					return {
+						content: [
+							{
+								type: "text",
+								text: budgetOutput(formatRoster(visible, me.id, { reservationsBySession }), {
+									hint: "narrow with role/repo/limit",
+								}),
+							},
+						],
+					};
 				}
 				case "peer_send": {
 					let sender = me;
@@ -489,7 +584,11 @@ export function runMcpServer(argv: string[]): Promise<number> {
 						args.labels && typeof args.labels === "object" && !Array.isArray(args.labels)
 							? (args.labels as Record<string, string>)
 							: undefined;
-					const data = args.data !== undefined ? (args.data as Record<string, unknown>) : undefined;
+					let data = args.data !== undefined ? (args.data as Record<string, unknown>) : undefined;
+					if (data && isHandoffV1Data(data)) {
+						data = validateHandoffV1(data) as unknown as Record<string, unknown>;
+					}
+					assertNoInlineSecrets({ text, data, labels }, "peer_send");
 					const deliverInSeconds = typeof args.deliver_in_seconds === "number" ? args.deliver_in_seconds : undefined;
 					const deliverAt = typeof args.deliver_at === "string" ? args.deliver_at : undefined;
 					const preparedAttachments =
@@ -549,17 +648,62 @@ export function runMcpServer(argv: string[]): Promise<number> {
 							],
 						};
 					}
+					let loopGuardMeta: Record<string, unknown> | undefined;
+					let loopHint: string | null = null;
+					if (replyTo !== null && deliverInSeconds === undefined && deliverAt === undefined) {
+						try {
+							const thread = await store.getThread(replyTo);
+							const chatter = analyzeThreadChatter({
+								thread,
+								senderId: sender.id,
+								kind,
+								text,
+							});
+							if (chatter.tripped) {
+								loopGuardMeta = {
+									tripped: true,
+									reason: chatter.reason,
+									suppressWake: chatter.suppressWake,
+									hint: chatter.hint,
+									pairTurns: chatter.pairTurns,
+									threadCount: chatter.threadCount,
+								};
+								loopHint = chatter.hint;
+								if (kind === "ask") kind = "note";
+							}
+						} catch {
+							// best effort
+						}
+					}
+					const senderTrust = inferTrustZone(sender, host);
+					kind = enforceSteerTrust(kind, senderTrust);
+					const injScan = scanValueForInjection({ text, data });
+					const provenance = {
+						trust: senderTrust,
+						origin_kind: sender.agent ?? agent,
+						origin_host: host,
+						pubkey: sessionSigner.pubkeyB64,
+						sig: sessionSigner.signMessage({ fromId: sender.id, toRef: to, kind, channel, text, data }),
+						sig_verified: true,
+					};
+					const extraMeta: Record<string, unknown> = {
+						provenance,
+						...(loopGuardMeta ? { loop_guard: loopGuardMeta } : {}),
+						...(injScan.flagged ? { security: { injection_flagged: true, findings: injScan.findings } } : {}),
+					};
 					const res = await store.send(sender, to, kind, text, {
 						replyTo,
 						channel,
 						labels,
 						data,
 						attachments: preparedAttachments,
+						meta: extraMeta,
 					});
 					const destLabel =
 						res.recipients.map((r) => r.name).join(", ") ||
 						(channel ? `#${channel.replace(/^#/, "")}` : "(broadcast)");
-					return { content: [{ type: "text", text: `#${res.id} ${kind} -> ${destLabel}` }] };
+					const suffix = loopHint ? `\n[loop-guard: ${loopHint}]` : "";
+					return { content: [{ type: "text", text: `#${res.id} ${kind} -> ${destLabel}${suffix}` }] };
 				}
 				case "peer_ask": {
 					const to = String(args.to ?? "").trim();
@@ -571,7 +715,22 @@ export function runMcpServer(argv: string[]): Promise<number> {
 								? args.timeout_seconds
 								: 60;
 					const waitSec = Math.min(300, Math.max(1, rawWait));
-					const res = await store.send(me, to, "ask", text);
+					assertNoInlineSecrets(text, "peer_ask");
+					const senderTrust = inferTrustZone(me, host);
+					const injScan = scanValueForInjection(text);
+					const res = await store.send(me, to, "ask", text, {
+						meta: {
+							provenance: {
+								trust: senderTrust,
+								origin_kind: me.agent ?? agent,
+								origin_host: host,
+								pubkey: sessionSigner.pubkeyB64,
+								sig: sessionSigner.signMessage({ fromId: me.id, toRef: to, kind: "ask", text }),
+								sig_verified: true,
+							},
+							...(injScan.flagged ? { security: { injection_flagged: true, findings: injScan.findings } } : {}),
+						},
+					});
 					const reply = await store.awaitReply(reader, me.id, res.id, waitSec * 1000, 1000);
 					if (!reply) {
 						return {
@@ -624,9 +783,11 @@ export function runMcpServer(argv: string[]): Promise<number> {
 							? (args.labels as Record<string, string>)
 							: undefined;
 					const search = typeof args.search === "string" ? args.search : undefined;
+					const pinnedOnly = Boolean(args.pinned_only);
 					const hasAdHocFilter = Boolean(
 						channel ||
 							threadId !== undefined ||
+							pinnedOnly ||
 							(labels && Object.keys(labels).length > 0) ||
 							(search && search.trim()),
 					);
@@ -634,7 +795,7 @@ export function runMcpServer(argv: string[]): Promise<number> {
 					if (args.unread_only && hasAdHocFilter) {
 						throw new BusError(
 							"validation_error",
-							"unread_only cannot be combined with ad-hoc filters (channel/thread_id/labels/search) because advancing the shared cursor would skip unread DMs; omit unread_only for filtered reads or set persistent channels via peer_label",
+							"unread_only cannot be combined with ad-hoc filters (channel/thread_id/labels/search/pinned_only) because advancing the shared cursor would skip unread DMs; omit unread_only for filtered reads or set persistent channels via peer_label",
 						);
 					}
 
@@ -647,13 +808,14 @@ export function runMcpServer(argv: string[]): Promise<number> {
 							return { content: [{ type: "text", text: `no thread #${threadId}` }], isError: true };
 						}
 						const rxMap = await store.listReactions(visible.map((v) => v.row.id));
+						const rendered = visible
+							.map((v) => formatMessage(v.row, v.viewerId, { reactions: rxMap[v.row.id] }))
+							.join("\n\n");
 						return {
 							content: [
 								{
 									type: "text",
-									text: visible
-										.map((v) => formatMessage(v.row, v.viewerId, { reactions: rxMap[v.row.id] }))
-										.join("\n\n"),
+									text: budgetOutput(rendered, { hint: "fetch specific message with peer_receive({ id })" }),
 								},
 							],
 						};
@@ -665,15 +827,21 @@ export function runMcpServer(argv: string[]): Promise<number> {
 						const rows = await store.poll(reader, me.id, limit);
 						const rxMap = await store.listReactions(rows.map((r) => r.id));
 						const text = rows.length
-							? rows.map((r) => formatMessage(r, me.id, { reactions: rxMap[r.id] })).join("\n\n")
+							? budgetOutput(
+									rows.map((r) => formatMessage(r, me.id, { reactions: rxMap[r.id] })).join("\n\n"),
+									{ hint: "fetch individual messages via peer_receive({ id })" },
+								)
 							: "(no unread messages)";
 						return { content: [{ type: "text", text }] };
 					}
-					const rows = await store.recent(me.id, limit, { channel, labels, search });
+					const rows = await store.recent(me.id, limit, { channel, labels, search, pinnedOnly: pinnedOnly || undefined });
 					const ordered = rows.reverse();
 					const rxMap = await store.listReactions(ordered.map((r) => r.id));
 					const text = ordered.length
-						? ordered.map((r) => formatMessage(r, me.id, { reactions: rxMap[r.id] })).join("\n\n")
+						? budgetOutput(
+								ordered.map((r) => formatMessage(r, me.id, { reactions: rxMap[r.id] })).join("\n\n"),
+								{ hint: "narrow with channel/labels/search/limit or fetch by id" },
+							)
 						: "(no traffic yet)";
 					return { content: [{ type: "text", text }] };
 				}
@@ -681,8 +849,11 @@ export function runMcpServer(argv: string[]): Promise<number> {
 					const hasMessageId = args.message_id !== undefined;
 					const hasLabel = args.label !== undefined;
 					const hasChannels = args.channels !== undefined;
-					if (!hasMessageId && !hasLabel && !hasChannels) {
-						throw new BusError("validation_error", "peer_label requires label, channels, or message_id");
+					const hasRole = args.role !== undefined;
+					const hasCapabilities = args.capabilities !== undefined;
+					const hasSeat = args.seat !== undefined;
+					if (!hasMessageId && !hasLabel && !hasChannels && !hasRole && !hasCapabilities && !hasSeat) {
+						throw new BusError("validation_error", "peer_label requires label, channels, role, capabilities, seat, or message_id");
 					}
 					const parts: string[] = [];
 					if (hasMessageId) {
@@ -690,11 +861,24 @@ export function runMcpServer(argv: string[]): Promise<number> {
 						if (!Number.isInteger(messageId) || messageId <= 0) {
 							throw new BusError("validation_error", "message_id must be a positive integer");
 						}
-						const set =
+						const set: Record<string, string> | undefined =
 							args.set && typeof args.set === "object" && !Array.isArray(args.set)
-								? (args.set as Record<string, string>)
+								? { ...(args.set as Record<string, string>) }
+								: args.pin !== undefined && args.pin !== false
+									? {}
+									: undefined;
+						const unset: string[] | undefined = Array.isArray(args.unset)
+							? args.unset.map(String)
+							: args.pin === false
+								? []
 								: undefined;
-						const unset = Array.isArray(args.unset) ? args.unset.map(String) : undefined;
+						if (args.pin !== undefined) {
+							if (args.pin === false) {
+								if (unset && !unset.includes(PIN_LABEL_KEY)) unset.push(PIN_LABEL_KEY);
+							} else if (set) {
+								set[PIN_LABEL_KEY] = typeof args.pin === "string" && args.pin.trim() ? args.pin.trim() : "true";
+							}
+						}
 						const ifMatch =
 							args.if_match && typeof args.if_match === "object" && !Array.isArray(args.if_match)
 								? (args.if_match as Record<string, string | null>)
@@ -716,6 +900,23 @@ export function runMcpServer(argv: string[]): Promise<number> {
 						updateClaudeSessionLabel(me.id, currentLabel);
 						parts.push(`label = ${currentLabel ?? "(cleared)"}`);
 					}
+					if (hasRole || hasCapabilities || hasSeat) {
+						const patch: SessionProfilePatch = {};
+						if (hasRole) patch.role = args.role === null ? null : String(args.role);
+						if (hasCapabilities) {
+							patch.capabilities =
+								args.capabilities === null
+									? null
+									: Array.isArray(args.capabilities)
+										? args.capabilities.map(String)
+										: null;
+						}
+						if (hasSeat) patch.seat = args.seat === null ? null : String(args.seat);
+						const updated = await store.setSessionProfile(me.id, patch);
+						if (hasRole) parts.push(`role = ${updated?.role ?? "(cleared)"}`);
+						if (hasCapabilities) parts.push(`capabilities = ${updated?.capabilities?.join(",") ?? "(cleared)"}`);
+						if (hasSeat) parts.push(`seat = ${updated?.seat ?? "(cleared)"}`);
+					}
 					if (hasChannels) {
 						const rawCh = args.channels === null ? null : Array.isArray(args.channels) ? args.channels.map(String) : null;
 						const norm = normalizeChannelList(rawCh);
@@ -734,24 +935,93 @@ export function runMcpServer(argv: string[]): Promise<number> {
 							? (args.labels as Record<string, string>)
 							: undefined;
 					const leaseSeconds = typeof args.lease_seconds === "number" ? args.lease_seconds : undefined;
+					const paths = Array.isArray(args.paths) ? args.paths.map(String) : undefined;
+					const repo = typeof args.repo === "string" ? args.repo : paths && paths.length > 0 ? normalizeRepoKey(null, me.cwd ?? cwd) : undefined;
+					const exclusive = typeof args.exclusive === "boolean" ? args.exclusive : undefined;
+					const refreshLocalCache = async () => {
+						try {
+							syncLocalReservationCache(await store.listTasks({ status: "all", limit: 200 }));
+						} catch {
+							// best effort
+						}
+					};
 					switch (action) {
 						case "create": {
 							const needs = Array.isArray(args.needs) ? args.needs.map(Number) : undefined;
+							const titleStr = String(args.title ?? "");
+							const bodyStr = typeof args.body === "string" ? args.body : undefined;
+							assertNoInlineSecrets({ title: titleStr, body: bodyStr, labels }, "peer_tasks create");
 							const task = await store.createTask(me, {
-								title: String(args.title ?? ""),
-								body: typeof args.body === "string" ? args.body : undefined,
+								title: titleStr,
+								body: bodyStr,
 								channel,
 								labels,
 								needs,
+								paths,
+								repo,
+								exclusive,
 							});
 							return { content: [{ type: "text", text: `created #${task.id}: ${task.title}` }] };
+						}
+						case "update": {
+							if (id === undefined) throw new BusError("validation_error", "update requires id");
+							const titleStr = typeof args.title === "string" ? args.title : undefined;
+							const bodyStr = typeof args.body === "string" ? args.body : undefined;
+							assertNoInlineSecrets({ title: titleStr, body: bodyStr }, "peer_tasks update");
+							const task = await store.updateTask(id, me, { title: titleStr, body: bodyStr });
+							if (task.status === "waiting_human") {
+								return {
+									content: [
+										{
+											type: "text",
+											text: `held #${task.id} (waiting_human — brief edit auto-blocked for human_only review, epoch ${task.epoch}): ${task.title}`,
+										},
+									],
+								};
+							}
+							return { content: [{ type: "text", text: `updated #${task.id}: ${task.title}` }] };
+						}
+						case "reserve": {
+							if (!paths || paths.length === 0) {
+								throw new BusError("validation_error", "reserve requires non-empty paths[]");
+							}
+							assertNoInlineSecrets({ title: args.title, body: args.body, labels }, "peer_tasks reserve");
+							const task = await store.reserveTask(me, {
+								paths,
+								repo: normalizeRepoKey(typeof args.repo === "string" ? args.repo : null, me.cwd ?? cwd),
+								title: typeof args.title === "string" ? args.title : undefined,
+								body: typeof args.body === "string" ? args.body : undefined,
+								channel,
+								labels,
+								exclusive,
+								leaseSeconds,
+							});
+							leaseKeeper.track(task.id, me, leaseSeconds);
+							await refreshLocalCache();
+							return {
+								content: [
+									{
+										type: "text",
+										text: `reserved #${task.id} (epoch ${task.epoch}, lease until ${task.lease_expires_at}): ${paths.join(", ")}`,
+									},
+								],
+							};
 						}
 						case "list": {
 							const status = (typeof args.status === "string" ? args.status : "all") as TaskFilterStatus;
 							const limit = typeof args.limit === "number" ? args.limit : 50;
 							const all = await store.listTasks({ status: "all", limit: 500 });
 							const rows = await store.listTasks({ status, channel, labels, limit });
-							return { content: [{ type: "text", text: formatTasks(rows, all) }] };
+							return {
+								content: [
+									{
+										type: "text",
+										text: budgetOutput(formatTasks(rows, all), {
+											hint: "narrow with status/channel/labels/limit or peer_tasks({ action: 'get', id })",
+										}),
+									},
+								],
+							};
 						}
 						case "get": {
 							if (id === undefined) throw new BusError("validation_error", "get requires id");
@@ -761,9 +1031,10 @@ export function runMcpServer(argv: string[]): Promise<number> {
 							return { content: [{ type: "text", text: formatTaskDetail(task, all) }] };
 						}
 						case "claim": {
-							const task = await store.claimTask(me, { id, channel, labels, leaseSeconds });
+							const task = await store.claimTask(me, { id, channel, labels, leaseSeconds, paths, repo, exclusive });
 							if (!task) return { content: [{ type: "text", text: "peer-bus: no ready task available to claim" }] };
 							leaseKeeper.track(task.id, me, leaseSeconds);
+							await refreshLocalCache();
 							return {
 								content: [
 									{
@@ -779,6 +1050,7 @@ export function runMcpServer(argv: string[]): Promise<number> {
 							}
 							const task = await store.renewTask(id, epoch, me, leaseSeconds);
 							leaseKeeper.track(task.id, me, leaseSeconds);
+							await refreshLocalCache();
 							return {
 								content: [
 									{ type: "text", text: `renewed #${task.id} (epoch ${task.epoch}, lease until ${task.lease_expires_at})` },
@@ -790,8 +1062,10 @@ export function runMcpServer(argv: string[]): Promise<number> {
 								throw new BusError("validation_error", "complete requires id and epoch");
 							}
 							const result = typeof args.result === "string" ? args.result : undefined;
+							assertNoInlineSecrets(result, "peer_tasks complete");
 							const task = await store.completeTask(id, epoch, me, result);
 							leaseKeeper.untrack(task.id);
+							await refreshLocalCache();
 							return { content: [{ type: "text", text: `completed #${task.id}: ${task.title}` }] };
 						}
 						case "fail": {
@@ -799,8 +1073,10 @@ export function runMcpServer(argv: string[]): Promise<number> {
 								throw new BusError("validation_error", "fail requires id and epoch");
 							}
 							const result = typeof args.result === "string" ? args.result : undefined;
+							assertNoInlineSecrets(result, "peer_tasks fail");
 							const task = await store.failTask(id, epoch, me, result);
 							leaseKeeper.untrack(task.id);
+							await refreshLocalCache();
 							return { content: [{ type: "text", text: `failed #${task.id}: ${task.title}` }] };
 						}
 						case "release": {
@@ -809,6 +1085,7 @@ export function runMcpServer(argv: string[]): Promise<number> {
 							}
 							const task = await store.releaseTask(id, epoch, me);
 							leaseKeeper.untrack(task.id);
+							await refreshLocalCache();
 							return { content: [{ type: "text", text: `released #${task.id}: ${task.title}` }] };
 						}
 						case "hold": {
@@ -888,7 +1165,16 @@ export function runMcpServer(argv: string[]): Promise<number> {
 							if (id === undefined) throw new BusError("validation_error", "cancel requires id");
 							const task = await store.cancelTask(id, me);
 							leaseKeeper.untrack(task.id);
+							await refreshLocalCache();
 							return { content: [{ type: "text", text: `cancelled #${task.id}: ${task.title}` }] };
+						}
+						case "stalled": {
+							const [sessions, tasks] = await Promise.all([
+								store.listSessions(200),
+								store.listTasks({ status: "all", limit: 500 }),
+							]);
+							const report = inspectSwarmHealth(sessions, tasks);
+							return { content: [{ type: "text", text: formatWatchdogReport(report) }] };
 						}
 						default:
 							throw new BusError("validation_error", `unknown peer_tasks action '${action}'`);
@@ -935,10 +1221,12 @@ export function runMcpServer(argv: string[]): Promise<number> {
 								kind = "reply";
 							}
 							const data = args.data !== undefined ? (args.data as Record<string, unknown>) : undefined;
+							const schedText = String(args.text ?? "");
+							assertNoInlineSecrets({ text: schedText, data, labels }, "peer_schedule create");
 							const sched = await store.scheduleMessage(sender, {
 								to,
 								kind,
-								text: String(args.text ?? ""),
+								text: schedText,
 								replyTo,
 								channel,
 								labels,

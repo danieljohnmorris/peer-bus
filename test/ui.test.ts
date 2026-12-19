@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, test } from "vitest";
 import { spawn, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { Readable } from "node:stream";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 import { prepareAttachments } from "../src/attachments.ts";
 import { BusError, MarkdownBusStore, PostgresBusStore, SqliteBusStore, localHost, type DbClient } from "../src/store/index.ts";
+import { readLocalSessionTranscript } from "../src/transcript.ts";
 import { createUiHandler, startUiServer, type UiRequestHandler } from "../src/ui.ts";
 
 const DIST_BUS_BIN = fileURLToPath(new URL("../dist/bus.js", import.meta.url));
@@ -36,12 +38,27 @@ interface MockHttpResult {
 async function invokeUi(
 	handler: UiRequestHandler,
 	path: string,
-	options: { method?: string; headers?: Record<string, string> } = {},
+	options: {
+		method?: string;
+		headers?: Record<string, string>;
+		body?: string | Buffer;
+		remoteAddress?: string;
+	} = {},
 ): Promise<MockHttpResult> {
-	const req = new EventEmitter() as unknown as IncomingMessage;
+	const rawBody =
+		options.body === undefined
+			? undefined
+			: typeof options.body === "string"
+				? Buffer.from(options.body, "utf8")
+				: options.body;
+	const stream = Readable.from(rawBody ? [rawBody] : []);
+	const req = stream as unknown as IncomingMessage;
 	req.method = options.method ?? "GET";
 	req.url = path;
 	req.headers = { host: "127.0.0.1:4173", ...normalizeHeaders(options.headers ?? {}) };
+	if (options.remoteAddress !== undefined) {
+		(req as unknown as { socket: { remoteAddress: string } }).socket = { remoteAddress: options.remoteAddress };
+	}
 
 	let status = 200;
 	const headers: Record<string, string> = {};
@@ -282,6 +299,17 @@ describe("Local Web Inspector (peer-bus ui, FR-18..FR-21)", () => {
 				const fav = await invokeUi(handler, "/favicon.ico");
 				expect(fav.status).toBe(204);
 
+				const manifest = await invokeUi(handler, "/manifest.json");
+				expect(manifest.status).toBe(200);
+				expect(manifest.headers["content-type"]).toContain("application/manifest+json");
+				expect(manifest.body).not.toMatch(/https?:\/\//i);
+				expect(JSON.parse(manifest.body).display).toBe("standalone");
+
+				const icon = await invokeUi(handler, "/icon.svg");
+				expect(icon.status).toBe(200);
+				expect(icon.headers["content-type"]).toContain("image/svg+xml");
+				expect(icon.body).not.toMatch(/https?:\/\//i);
+
 				const css = await invokeUi(handler, "/app.css");
 				expect(css.status).toBe(200);
 				expect(css.headers["content-type"]).toContain("text/css");
@@ -503,9 +531,14 @@ describe("Local Web Inspector (peer-bus ui, FR-18..FR-21)", () => {
 				}
 				const messagesGrid = new FakeElement("div", "messages-grid");
 				root.appendChild(messagesGrid);
-				for (const tab of ["messages", "tasks", "scheduled", "roster"]) {
-					const btn = new FakeElement("button", tab === "messages" ? "tab-btn active" : "tab-btn");
+				for (const tab of ["inbox", "apps", "tasks", "messages"]) {
+					const btn = new FakeElement("button", tab === "inbox" ? "tab-btn active" : "tab-btn");
 					btn.dataset.tab = tab;
+					root.appendChild(btn);
+				}
+				for (const view of ["inbox", "tasks", "scheduled", "messages"]) {
+					const btn = new FakeElement("button", view === "inbox" ? "nav-item active" : "nav-item");
+					btn.dataset.view = view;
 					root.appendChild(btn);
 				}
 
@@ -549,9 +582,12 @@ describe("Local Web Inspector (peer-bus ui, FR-18..FR-21)", () => {
 						documentElement: docEl,
 						getElementById: (id: string) => byId.get(id) ?? null,
 						createElement: (tag: string) => new FakeElement(tag),
+						createElementNS: (_ns: string, tag: string) => new FakeElement(tag),
 						querySelector: (sel: string) => root.querySelector(sel),
 						querySelectorAll: (sel: string) => root.querySelectorAll(sel),
 					},
+					setTimeout,
+					clearTimeout,
 					fetch: async (url: string) => {
 						fetchedUrls.push(url);
 						const res = await invokeUi(handler, url);
@@ -585,14 +621,17 @@ describe("Local Web Inspector (peer-bus ui, FR-18..FR-21)", () => {
 				expect(sandbox.__xss).toBeUndefined();
 				expect(byId.get("backend-badge")!.textContent).toBe("sqlite");
 				expect(byId.get("roster-count")!.textContent).toBe("2");
-				expect(byId.get("roster-list")!.childNodes).toHaveLength(2);
-				expect(byId.get("mobile-roster-list")!.childNodes).toHaveLength(2);
+				expect(byId.get("roster-list")!.textContent).toContain("building auth");
+				expect(byId.get("roster-list")!.textContent).toContain("reviewing PR");
+				expect(byId.get("mobile-roster-list")!.textContent).toContain("building auth");
 				expect(byId.get("channel-list")!.textContent).toContain("#auth/api");
 				expect(byId.get("channel-list")!.textContent).toContain("#dev");
 				expect(byId.get("message-list")!.textContent).toContain("<script>window.__xss=1</script>");
 				expect(byId.get("message-list")!.textContent).toContain("ack 2");
 				expect(byId.get("message-list")!.textContent).toContain("eyes 1");
 				expect(byId.get("scheduled-count")!.textContent).toBe("1");
+				// Read-only mode hides supervisor composer
+				expect(byId.get("steer-dock")!.classList.contains("hidden")).toBe(true);
 
 				// 4 disjoint task buckets rendered
 				const taskCols = byId.get("task-board")!.childNodes;
@@ -629,7 +668,8 @@ describe("Local Web Inspector (peer-bus ui, FR-18..FR-21)", () => {
 
 				fetchedUrls.length = 0;
 				sseInstance!.onopen?.();
-				expect(byId.get("sse-dot")!.textContent).toBe("live");
+				expect(byId.get("conn-host")!.textContent).toBe("live");
+				expect(byId.get("sse-dot")!.classList.contains("status-live")).toBe(true);
 				for (const fn of sseInstance!.listeners.get("changed") ?? []) fn();
 				await new Promise((r) => setTimeout(r, 30));
 				expect(fetchedUrls.some((u) => u.includes("channel=auth") && u.includes("label=kind%3Dbug") && u.includes("search=xss"))).toBe(true);
@@ -858,6 +898,796 @@ describe("Local Web Inspector (peer-bus ui, FR-18..FR-21)", () => {
 			expect(js.body).toContain("state-waiting_human");
 		} finally {
 			handler.close();
+			await store.close();
+		}
+	});
+
+	test("--supervisor refuses unauthenticated remote bind and enforces Tailscale, token cookie, CSRF, and 64KB limits", async () => {
+		const dir = makeTempDir("peer-bus-ui-sec-");
+		const store = new SqliteBusStore(join(dir, "bus.sqlite"));
+		await store.migrate();
+		try {
+			// Refuses --supervisor on non-loopback host without --token or --trust-tailscale
+			await expect(
+				startUiServer(store, { host: "0.0.0.0", port: 0, allowRemote: true, supervisor: true }),
+			).rejects.toThrow(/without --token or --trust-tailscale/);
+
+			// Tailscale mode: accepts *.ts.net Host, requires loopback socket + Tailscale-User-Login + allowUsers
+			const tsHandler = createUiHandler(store, {
+				host: "127.0.0.1",
+				supervisor: true,
+				trustTailscale: true,
+				allowUsers: ["dan@example.com"],
+			});
+			try {
+				const badHost = await invokeUi(tsHandler, "/api/snapshot", {
+					headers: { Host: "evil.example", "Tailscale-User-Login": "dan@example.com" },
+				});
+				expect(badHost.status).toBe(403);
+
+				const missingUser = await invokeUi(tsHandler, "/api/snapshot", {
+					headers: { Host: "hades.tailnet.ts.net" },
+				});
+				expect(missingUser.status).toBe(401);
+
+				const wrongUser = await invokeUi(tsHandler, "/api/snapshot", {
+					headers: { Host: "hades.tailnet.ts.net", "Tailscale-User-Login": "other@example.com" },
+				});
+				expect(wrongUser.status).toBe(403);
+
+				// Spoofed Tailscale header from non-loopback socket MUST be rejected
+				const spoofed = await invokeUi(tsHandler, "/api/snapshot", {
+					headers: { Host: "hades.tailnet.ts.net", "Tailscale-User-Login": "dan@example.com" },
+					remoteAddress: "192.168.1.50",
+				});
+				expect(spoofed.status).toBe(401);
+
+				// Valid Tailscale Serve loopback request succeeds and exposes actor + tailscale_host
+				const okTs = await invokeUi(tsHandler, "/api/snapshot", {
+					headers: { Host: "hades.tailnet.ts.net", "Tailscale-User-Login": "Dan@Example.com" },
+					remoteAddress: "127.0.0.1",
+				});
+				expect(okTs.status).toBe(200);
+				const tsSnap = JSON.parse(okTs.body) as {
+					supervisor: boolean;
+					actor: { name: string; via: string };
+					tailscale_host: string;
+				};
+				expect(tsSnap.supervisor).toBe(true);
+				expect(tsSnap.actor.name).toBe("Dan@Example.com");
+				expect(tsSnap.actor.via).toBe("tailscale");
+				expect(tsSnap.tailscale_host).toBe("hades.tailnet.ts.net");
+			} finally {
+				tsHandler.close();
+			}
+
+			// Token mode: static shell allowed, /api/* requires Bearer or HttpOnly cookie, CSRF + body cap enforced
+			const tokenHandler = createUiHandler(store, {
+				host: "127.0.0.1",
+				supervisor: true,
+				token: "s3cr3t-test-token",
+			});
+			try {
+				expect((await invokeUi(tokenHandler, "/")).status).toBe(200);
+				expect((await invokeUi(tokenHandler, "/api/snapshot")).status).toBe(401);
+
+				// Bearer auth works
+				const bearerOk = await invokeUi(tokenHandler, "/api/snapshot", {
+					headers: { Authorization: "Bearer s3cr3t-test-token" },
+				});
+				expect(bearerOk.status).toBe(200);
+
+				// Bad token -> 401
+				const badAuth = await invokeUi(tokenHandler, "/api/auth", {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({ token: "wrong" }),
+				});
+				expect(badAuth.status).toBe(401);
+
+				// Good token -> sets HttpOnly; SameSite=Strict; Secure (with X-Forwarded-Proto: https)
+				const login = await invokeUi(tokenHandler, "/api/auth", {
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						"X-Forwarded-Proto": "https",
+					},
+					body: JSON.stringify({ token: "s3cr3t-test-token" }),
+				});
+				expect(login.status).toBe(200);
+				const setCookie = login.headers["set-cookie"] ?? "";
+				expect(setCookie).toContain("peer_bus_ui_session=");
+				expect(setCookie).toContain("HttpOnly");
+				expect(setCookie).toContain("SameSite=Strict");
+				expect(setCookie).toContain("Secure");
+				const cookiePair = setCookie.split(";")[0]!;
+
+				// Cookie authenticates GET /api/snapshot
+				const cookieOk = await invokeUi(tokenHandler, "/api/snapshot", {
+					headers: { Cookie: cookiePair },
+				});
+				expect(cookieOk.status).toBe(200);
+
+				// CSRF checks: cross-site Sec-Fetch-Site -> 403
+				const crossSite = await invokeUi(tokenHandler, "/api/send", {
+					method: "POST",
+					headers: {
+						Cookie: cookiePair,
+						"Content-Type": "application/json",
+						"Sec-Fetch-Site": "cross-site",
+					},
+					body: JSON.stringify({ to: "all", text: "nope" }),
+				});
+				expect(crossSite.status).toBe(403);
+
+				// CSRF checks: mismatched Origin -> 403
+				const badOrigin = await invokeUi(tokenHandler, "/api/send", {
+					method: "POST",
+					headers: {
+						Cookie: cookiePair,
+						"Content-Type": "application/json",
+						Origin: "http://evil.example",
+					},
+					body: JSON.stringify({ to: "all", text: "nope" }),
+				});
+				expect(badOrigin.status).toBe(403);
+
+				// Non-JSON Content-Type -> 415
+				const badCt = await invokeUi(tokenHandler, "/api/send", {
+					method: "POST",
+					headers: {
+						Cookie: cookiePair,
+						"Content-Type": "application/x-www-form-urlencoded",
+					},
+					body: "to=all&text=form",
+				});
+				expect(badCt.status).toBe(415);
+
+				// Oversized JSON body (> 64 KB) -> 413
+				const huge = await invokeUi(tokenHandler, "/api/send", {
+					method: "POST",
+					headers: {
+						Cookie: cookiePair,
+						"Content-Type": "application/json",
+					},
+					body: JSON.stringify({ to: "all", text: "x".repeat(70_000) }),
+				});
+				expect(huge.status).toBe(413);
+
+				// Logout clears cookie
+				const logout = await invokeUi(tokenHandler, "/api/logout", {
+					method: "POST",
+					headers: { Cookie: cookiePair, "Content-Type": "application/json" },
+					body: "{}",
+				});
+				expect(logout.status).toBe(200);
+				expect(logout.headers["set-cookie"]).toContain("Max-Age=0");
+			} finally {
+				tokenHandler.close();
+			}
+		} finally {
+			await store.close();
+		}
+	});
+
+	for (const backend of ["sqlite", "md"] as const) {
+		test(`--supervisor POST write routes (send, tasks, approve+wake, reject, release, schedule, react, events/recent) work on ${backend}`, async () => {
+			const dir = makeTempDir(`peer-bus-ui-sup-${backend}-`);
+			const store = backend === "sqlite" ? new SqliteBusStore(join(dir, "bus.sqlite")) : new MarkdownBusStore(dir);
+			await store.migrate();
+			const worker = { id: "worker-1", name: "earwig@h#1111", host: "h", agent: "omp", cwd: "/tmp/earwig" };
+			await store.heartbeat(worker, { status: "working", label: "Unified Earwig mockups" });
+
+			const handler = createUiHandler(store, { host: "127.0.0.1", supervisor: true, pollIntervalMs: 80 });
+			const jsonHeaders = {
+				"Content-Type": "application/json",
+				Origin: "http://127.0.0.1:4173",
+				"Sec-Fetch-Site": "same-origin",
+			};
+			try {
+				// 1. POST /api/send
+				const sendRes = await invokeUi(handler, "/api/send", {
+					method: "POST",
+					headers: jsonHeaders,
+					body: JSON.stringify({ to: worker.id, kind: "steer", text: "Tighten mobile header", channel: "earwig" }),
+				});
+				expect(sendRes.status).toBe(201);
+				const sendJson = JSON.parse(sendRes.body) as { ok: boolean; id: number };
+				expect(sendJson.ok).toBe(true);
+				expect(sendJson.id).toBeGreaterThan(0);
+
+				// 2. POST /api/react (add & remove)
+				const reactAdd = await invokeUi(handler, "/api/react", {
+					method: "POST",
+					headers: jsonHeaders,
+					body: JSON.stringify({ messageId: sendJson.id, reaction: "ack" }),
+				});
+				expect(reactAdd.status).toBe(200);
+				const rxMap1 = await store.listReactions([sendJson.id]);
+				expect(rxMap1[sendJson.id]?.some((r) => r.reaction === "ack")).toBe(true);
+
+				const reactDel = await invokeUi(handler, "/api/react", {
+					method: "POST",
+					headers: jsonHeaders,
+					body: JSON.stringify({ messageId: sendJson.id, reaction: "ack", remove: true }),
+				});
+				expect(reactDel.status).toBe(200);
+				const rxMap2 = await store.listReactions([sendJson.id]);
+				expect(rxMap2[sendJson.id] ?? []).toHaveLength(0);
+
+				// 3. POST /api/tasks
+				const taskRes = await invokeUi(handler, "/api/tasks", {
+					method: "POST",
+					headers: jsonHeaders,
+					body: JSON.stringify({ title: "Build prototype", channel: "earwig", body: "Local only" }),
+				});
+				expect(taskRes.status).toBe(201);
+				const t1 = (JSON.parse(taskRes.body) as { task: { id: number; epoch: number } }).task;
+
+				// Claim & hold as worker, then POST /api/tasks/:id/approve + verify wakeup steer delivered
+				const claimed = await store.claimTask(worker, { id: t1.id });
+				const held = await store.holdTask(t1.id, claimed!.epoch, worker, "Ready to build prototype?");
+				expect(held.status).toBe("waiting_human");
+
+				const appRes = await invokeUi(handler, `/api/tasks/${t1.id}/approve`, {
+					method: "POST",
+					headers: jsonHeaders,
+					body: JSON.stringify({ note: "go ahead" }),
+				});
+				expect(appRes.status).toBe(200);
+				const appJson = JSON.parse(appRes.body) as {
+					task: { status: string; epoch: number };
+					notified_message_id: number | null;
+				};
+				expect(appJson.task.status).toBe("claimed");
+				expect(appJson.task.epoch).toBe(held.epoch + 1);
+				expect(appJson.notified_message_id).toBeGreaterThan(0);
+
+				// 4. POST /api/tasks/:id/release releases claimed task back to open
+				const relRes = await invokeUi(handler, `/api/tasks/${t1.id}/release`, {
+					method: "POST",
+					headers: jsonHeaders,
+					body: JSON.stringify({ epoch: appJson.task.epoch }),
+				});
+				expect(relRes.status).toBe(200);
+				expect((JSON.parse(relRes.body) as { task: { status: string } }).task.status).toBe("open");
+
+				// 5. POST /api/tasks/:id/reject (reopen: true -> open, then reopen: false -> failed)
+				const c2 = await store.claimTask(worker, { id: t1.id });
+				await store.holdTask(t1.id, c2!.epoch, worker, "Second gate?");
+				const rejReopen = await invokeUi(handler, `/api/tasks/${t1.id}/reject`, {
+					method: "POST",
+					headers: jsonHeaders,
+					body: JSON.stringify({ reopen: true, note: "revise first" }),
+				});
+				expect(rejReopen.status).toBe(200);
+				expect((JSON.parse(rejReopen.body) as { task: { status: string } }).task.status).toBe("open");
+
+				const c3 = await store.claimTask(worker, { id: t1.id });
+				await store.holdTask(t1.id, c3!.epoch, worker, "Final gate?");
+				const rejFail = await invokeUi(handler, `/api/tasks/${t1.id}/reject`, {
+					method: "POST",
+					headers: jsonHeaders,
+					body: JSON.stringify({ reopen: false, note: "cancel scope" }),
+				});
+				expect(rejFail.status).toBe(200);
+				expect((JSON.parse(rejFail.body) as { task: { status: string } }).task.status).toBe("failed");
+
+				// 6. POST /api/schedule + POST /api/scheduled/:id/cancel
+				const schedRes = await invokeUi(handler, "/api/schedule", {
+					method: "POST",
+					headers: jsonHeaders,
+					body: JSON.stringify({ to: "#earwig", kind: "note", text: "Check build", deliverInSeconds: 600 }),
+				});
+				expect(schedRes.status).toBe(201);
+				const schedId = (JSON.parse(schedRes.body) as { scheduled: { id: number } }).scheduled.id;
+				const cancelSched = await invokeUi(handler, `/api/scheduled/${schedId}/cancel`, {
+					method: "POST",
+					headers: jsonHeaders,
+					body: "{}",
+				});
+				expect(cancelSched.status).toBe(200);
+				expect((JSON.parse(cancelSched.body) as { scheduled: { status: string } }).scheduled.status).toBe("cancelled");
+
+				// 7. GET /api/events/recent returns recorded bus.events
+				const evRes = await invokeUi(handler, "/api/events/recent?since=0&limit=50");
+				expect(evRes.status).toBe(200);
+				const evJson = JSON.parse(evRes.body) as { latest_seq: number; events: { type: string }[] };
+				expect(evJson.latest_seq).toBeGreaterThan(0);
+				expect(evJson.events.some((e) => e.type === "task.approved")).toBe(true);
+				expect(evJson.events.some((e) => e.type === "task.released")).toBe(true);
+			} finally {
+				handler.close();
+				await store.close();
+			}
+		});
+	}
+
+	test("Waiting on you excludes agent-to-agent & dead asks, shows human asks with from→to, and renders short model + activity", async () => {
+		const dir = makeTempDir();
+		const store = new SqliteBusStore(join(dir, "bus.sqlite"));
+		await store.migrate();
+
+		const liveA = {
+			id: "live-a",
+			name: "earwig@Hades#khgt",
+			host: "Hades",
+			agent: "omp",
+			cwd: "/Users/dan/code/earwig",
+			model: "sparks/DeepSeek-V4.1-Flash-1017-TP3",
+		};
+		const liveB = {
+			id: "live-b",
+			name: "earwig@Hades#bhj6",
+			host: "Hades",
+			agent: "omp",
+			cwd: "/Users/dan/code/earwig",
+			model: "openai-codex/gpt-6-astra",
+		};
+		await store.heartbeat(liveA, {
+			status: "working",
+			label: "Unified Earwig app: local PM plan",
+			activity: "Verifying navigation shell",
+		});
+		await store.heartbeat(liveB, { status: "idle", label: "Unified Earwig app: local PM plan" });
+
+		// 1. Direct agent-to-agent ask (MUST NOT appear in Waiting on you)
+		await store.send(liveA, liveB.id, "ask", "Status now: have you begun file edits?", { channel: "unified-j05-p2" });
+		// 2. Broadcast ask from an exited/dead session (MUST NOT appear in Waiting on you)
+		await store.send({ id: "exited-worker", name: "earwig@Hades#dead" }, "all", "ask", "Old dead broadcast ask");
+		// 3. Human-labeled ask (MUST appear in Waiting on you)
+		await store.send(liveA, liveB.id, "ask", "Need human sign-off on v2 webhook cutover", {
+			labels: { needs_human: "true" },
+		});
+		// 4. Unchanneled broadcast ask from a live session (MUST appear in Waiting on you)
+		await store.send(liveB, "all", "ask", "Which API base URL should staging use?");
+
+		const handler = createUiHandler(store, {
+			host: "127.0.0.1",
+			port: 4173,
+			supervisor: true,
+		});
+		try {
+			const htmlRes = await invokeUi(handler, "/");
+			const jsRes = await invokeUi(handler, "/app.js");
+			const byId = new Map<string, FakeElement>();
+			const root = new FakeElement("body");
+			for (const m of htmlRes.body.matchAll(/id="([a-z0-9-]+)"/gi)) {
+				const id = m[1]!;
+				if (!byId.has(id)) {
+					const el = new FakeElement("div", id);
+					byId.set(id, el);
+					root.appendChild(el);
+				}
+			}
+			const consoleErrors: unknown[] = [];
+			const docEl = new FakeElement("html");
+			const sandbox: Record<string, unknown> = {
+				URLSearchParams,
+				Date,
+				Math,
+				Map,
+				Set,
+				Array,
+				Object,
+				String,
+				Number,
+				RegExp,
+				JSON,
+				encodeURIComponent,
+				console: { error: (...a: unknown[]) => consoleErrors.push(a), warn: () => {}, log: () => {} },
+				localStorage: { getItem: () => null, setItem: () => {} },
+				setInterval: () => 1,
+				setTimeout,
+				clearTimeout,
+				document: {
+					documentElement: docEl,
+					getElementById: (id: string) => byId.get(id) ?? null,
+					createElement: (tag: string) => new FakeElement(tag),
+					createElementNS: (_ns: string, tag: string) => new FakeElement(tag),
+					querySelector: (sel: string) => root.querySelector(sel),
+					querySelectorAll: (sel: string) => root.querySelectorAll(sel),
+				},
+				fetch: async (url: string) => {
+					const res = await invokeUi(handler, url);
+					return { ok: res.status >= 200 && res.status < 300, status: res.status, json: async () => JSON.parse(res.body) };
+				},
+				EventSource: class {
+					addEventListener() {}
+				},
+			};
+			sandbox.window = sandbox;
+			vm.runInNewContext(jsRes.body, sandbox);
+			await new Promise((r) => setTimeout(r, 30));
+
+			expect(consoleErrors).toEqual([]);
+			// Only the 2 human/live-broadcast asks appear in Waiting on you — NOT the agent-to-agent or dead-session asks
+			const asksText = byId.get("inbox-asks")!.textContent;
+			expect(byId.get("nav-inbox-count")!.textContent).toBe("2");
+			expect(asksText).toContain("Need human sign-off on v2 webhook cutover");
+			expect(asksText).toContain("Which API base URL should staging use?");
+			expect(asksText).toContain("→ all");
+			expect(asksText).not.toContain("Status now: have you begun file edits?");
+			expect(asksText).not.toContain("Old dead broadcast ask");
+
+			// Roster renders short model names and distinct activity subtitle alongside shared label
+			const rosterText = byId.get("roster-list")!.textContent;
+			expect(rosterText).toContain("DeepSeek-V4.1-Flash");
+			expect(rosterText).toContain("gpt-6-astra");
+			expect(rosterText).toContain("Verifying navigation shell");
+		} finally {
+			handler.close();
+			await store.close();
+		}
+	});
+
+	test("FakeDOM nests same-PID subagents, keeps pid:null and cross-host independent, and quarantines >5m ghosts into Stale", async () => {
+		const dir = makeTempDir();
+		const store = new SqliteBusStore(join(dir, "bus.sqlite"));
+		await store.migrate();
+
+		const baseNow = Date.now();
+		const mockSessions = [
+			{
+				id: "ghost-old",
+				name: "earwig@Hades#bhj6",
+				host: "Hades",
+				agent: "omp",
+				cwd: "/Users/dan/code/earwig",
+				model: "sparks/DeepSeek-V4.1-Flash-1017-TP3",
+				label: "Yesterday ghost",
+				activity: null,
+				status: "working",
+				pid: 15095,
+				version: "1.5.1",
+				started_at: new Date(baseNow - 96_000_000).toISOString(),
+				last_seen: new Date(baseNow - 96_000_000).toISOString(),
+				age_seconds: 96_000,
+			},
+			{
+				id: "live-parent",
+				name: "earwig@Hades#khgt",
+				host: "Hades",
+				agent: "omp",
+				cwd: "/Users/dan/code/earwig",
+				model: "openai-codex/gpt-6-astra",
+				label: "Earwig parent",
+				activity: "hows it going",
+				status: "idle",
+				pid: 15095,
+				version: "1.5.1",
+				started_at: new Date(baseNow - 7_200_000).toISOString(),
+				last_seen: new Date(baseNow - 10_000).toISOString(),
+				age_seconds: 10,
+			},
+			{
+				id: "live-sub",
+				name: "earwig@Hades#fua4",
+				host: "Hades",
+				agent: "omp",
+				cwd: "/Users/dan/code/earwig",
+				model: "openai-codex/gpt-5.6-luna",
+				label: "Earwig child worker",
+				activity: null,
+				status: "working",
+				pid: 15095,
+				version: "1.5.1",
+				started_at: new Date(baseNow - 600_000).toISOString(),
+				last_seen: new Date(baseNow - 10_000).toISOString(),
+				age_seconds: 10,
+			},
+			{
+				id: "remote-same-pid",
+				name: "earwig@spark1#rem1",
+				host: "spark1",
+				agent: "omp",
+				cwd: "/Users/dan/code/earwig",
+				model: "gpt-5.4",
+				label: "Spark1 independent",
+				activity: null,
+				status: "idle",
+				pid: 15095,
+				version: "1.5.1",
+				started_at: new Date(baseNow - 300_000).toISOString(),
+				last_seen: new Date(baseNow - 10_000).toISOString(),
+				age_seconds: 10,
+			},
+			{
+				id: "null-a",
+				name: "code@Hades#n1",
+				host: "Hades",
+				agent: "agy",
+				cwd: "/Users/dan/code",
+				model: "gemini-4-neon-high",
+				label: "Null pid A",
+				activity: null,
+				status: "idle",
+				pid: null,
+				version: "1.5.1",
+				started_at: new Date(baseNow - 200_000).toISOString(),
+				last_seen: new Date(baseNow - 5_000).toISOString(),
+				age_seconds: 5,
+			},
+			{
+				id: "null-b",
+				name: "code@Hades#n2",
+				host: "Hades",
+				agent: "agy",
+				cwd: "/Users/dan/code",
+				model: "gemini-4-neon-high",
+				label: "Null pid B",
+				activity: null,
+				status: "idle",
+				pid: null,
+				version: "1.5.1",
+				started_at: new Date(baseNow - 100_000).toISOString(),
+				last_seen: new Date(baseNow - 5_000).toISOString(),
+				age_seconds: 5,
+			},
+		];
+
+		const handler = createUiHandler(store, { host: "127.0.0.1", port: 4173, supervisor: true });
+		try {
+			const htmlRes = await invokeUi(handler, "/");
+			const jsRes = await invokeUi(handler, "/app.js");
+			const byId = new Map<string, FakeElement>();
+			const root = new FakeElement("body");
+			for (const m of htmlRes.body.matchAll(/id="([a-z0-9-]+)"/gi)) {
+				const id = m[1]!;
+				if (!byId.has(id)) {
+					const el = new FakeElement("div", id);
+					byId.set(id, el);
+					root.appendChild(el);
+				}
+			}
+			const consoleErrors: unknown[] = [];
+			const sandbox: Record<string, unknown> = {
+				URLSearchParams,
+				Date,
+				Math,
+				Map,
+				Set,
+				Array,
+				Object,
+				String,
+				Number,
+				RegExp,
+				JSON,
+				encodeURIComponent,
+				console: { error: (...a: unknown[]) => consoleErrors.push(a), warn: () => {}, log: () => {} },
+				localStorage: { getItem: () => null, setItem: () => {} },
+				setInterval: () => 1,
+				setTimeout,
+				clearTimeout,
+				document: {
+					documentElement: new FakeElement("html"),
+					getElementById: (id: string) => byId.get(id) ?? null,
+					createElement: (tag: string) => new FakeElement(tag),
+					createElementNS: (_ns: string, tag: string) => new FakeElement(tag),
+					querySelector: (sel: string) => root.querySelector(sel),
+					querySelectorAll: (sel: string) => root.querySelectorAll(sel),
+				},
+				fetch: async () => ({
+					ok: true,
+					status: 200,
+					json: async () => ({
+						backend: "sqlite",
+						supervisor: true,
+						actor: { id: "supervisor:Hades", name: "supervisor@Hades" },
+						sessions: mockSessions,
+						channels: [],
+						messages: [],
+						reactions: {},
+						tasks: [],
+						scheduled: [],
+						events: [],
+						latest_event_seq: 1,
+					}),
+				}),
+				EventSource: class {
+					addEventListener() {}
+				},
+			};
+			sandbox.window = sandbox;
+			vm.runInNewContext(jsRes.body, sandbox);
+			await new Promise((r) => setTimeout(r, 30));
+
+			expect(consoleErrors).toEqual([]);
+			// Live count excludes the 96,000s ghost (5 live, 1 stale)
+			expect(byId.get("roster-count")!.textContent).toBe("5");
+			expect(byId.get("inbox-apps-meta")!.textContent).toBe("5 live · 1 stale");
+
+			const roster = byId.get("roster-list")!;
+			const groups = roster.childNodes;
+			// Working, Idle, Stale (>5m)
+			expect(groups.map((g) => g.dataset.statusGroup)).toEqual(["working", "idle", "stale"]);
+			expect(groups[0]!.textContent).toContain("Earwig parent");
+			expect(groups[0]!.textContent).toContain("1 subagent");
+			expect(groups[0]!.textContent).toContain("Earwig child worker");
+			expect(groups[0]!.textContent).not.toContain("Yesterday ghost");
+			expect(groups[1]!.textContent).toContain("Spark1 independent");
+			expect(groups[1]!.textContent).toContain("Null pid A");
+			expect(groups[1]!.textContent).toContain("Null pid B");
+			expect(groups[2]!.textContent).toContain("Yesterday ghost");
+			expect(roster.querySelectorAll(".subagent-tree")).toHaveLength(1);
+		} finally {
+			handler.close();
+			await store.close();
+		}
+	});
+
+	test("GET /api/sessions/:id/transcript reads local omp/agy/claude JSONL tails safely and blocks traversal/remote/unauth", async () => {
+		const dir = makeTempDir();
+		const fakeHome = join(dir, "home");
+		const store = new SqliteBusStore(join(dir, "bus.sqlite"));
+		await store.migrate();
+
+		const host = localHost();
+		// Seed omp transcript
+		const ompDir = join(fakeHome, ".omp", "agent", "sessions", "-Users-dan-code");
+		mkdirSync(ompDir, { recursive: true });
+		writeFileSync(
+			join(ompDir, "2026-12-12T00-03-21-545Z_omp-sess-1234.jsonl"),
+			[
+				JSON.stringify({
+					type: "message",
+					timestamp: "2026-12-12T00:05:00.000Z",
+					message: { role: "user", content: "Wire hosted Route 1 into omp" },
+				}),
+				JSON.stringify({
+					type: "message",
+					timestamp: "2026-12-12T00:06:00.000Z",
+					message: {
+						role: "assistant",
+						content: [
+							{ type: "thinking", thinking: "SECRET_INTERNAL_THINKING_SHOULD_NEVER_LEAK" },
+							{ type: "toolCall", name: "edit_file" },
+							{ type: "text", text: "Wired Route 1 into omp config and verified all 12 tests pass." },
+						],
+					},
+				}),
+				JSON.stringify({
+					type: "message",
+					timestamp: "2026-12-12T00:06:05.000Z",
+					message: { role: "toolResult", content: [{ type: "text", text: "RAW_TOOL_STDOUT_SHOULD_SKIP" }] },
+				}),
+			].join("\n") + "\n",
+			"utf8",
+		);
+
+		// Seed agy transcript
+		const agyConv = "3f28f969-9358-4790-89c9-63722bcb1095";
+		const agyDir = join(fakeHome, ".gemini", "antigravity-cli", "brain", agyConv, ".system_generated", "logs");
+		mkdirSync(agyDir, { recursive: true });
+		writeFileSync(
+			join(agyDir, "transcript.jsonl"),
+			[
+				JSON.stringify({ type: "USER_INPUT", created_at: "2026-12-12T10:00:00Z", content: "Check transcript support" }),
+				JSON.stringify({
+					type: "PLANNER_RESPONSE",
+					created_at: "2026-12-12T10:00:05Z",
+					thinking: "AGY_PRIVATE_THOUGHTS",
+					content: "Implemented local transcript reader cleanly.",
+				}),
+			].join("\n") + "\n",
+			"utf8",
+		);
+
+		// Seed claude transcript
+		const claudeDir = join(fakeHome, ".claude", "projects", "-Users-dan-code");
+		mkdirSync(claudeDir, { recursive: true });
+		writeFileSync(
+			join(claudeDir, "claude-sess-9999.jsonl"),
+			[
+				JSON.stringify({
+					type: "user",
+					timestamp: "2026-12-12T09:00:00Z",
+					message: { role: "user", content: "Run migration dry-run" },
+				}),
+				JSON.stringify({
+					type: "assistant",
+					timestamp: "2026-12-12T09:01:00Z",
+					message: {
+						role: "assistant",
+						content: [
+							{ type: "thinking", thinking: "CLAUDE_HIDDEN_THOUGHT" },
+							{ type: "text", text: "Dry-run completed with 0 lock waits." },
+						],
+					},
+				}),
+			].join("\n") + "\n",
+			"utf8",
+		);
+
+		await store.heartbeat(
+			{ id: "omp-sess-1234", name: `code@${host}#yp4b`, host, agent: "omp", cwd: "/Users/dan/code", pid: process.pid },
+			{ status: "idle", label: "Route 1 — hosted, wired into omp" },
+		);
+		await store.heartbeat(
+			{ id: `agy:${agyConv}`, name: `code@${host}#3f28`, host, agent: "agy", cwd: "/Users/dan/code", pid: null },
+			{ status: "working", label: "Supervisor UI" },
+		);
+		await store.heartbeat(
+			{ id: "claude-sess-9999", name: `code@${host}#cl99`, host, agent: "claude", cwd: "/Users/dan/code", pid: null },
+			{ status: "idle" },
+		);
+		await store.heartbeat(
+			{ id: "remote-sess-7777", name: "earwig@spark1#rem7", host: "spark1", agent: "omp", cwd: "/Users/dan/code/earwig", pid: null },
+			{ status: "idle" },
+		);
+
+		// Path traversal guard in readLocalSessionTranscript
+		expect(
+			readLocalSessionTranscript({ id: "../../etc/passwd", host, agent: "omp" }, { localHost: host, homeDir: fakeHome }),
+		).toMatchObject({ available: false, reason: "invalid_id" });
+
+		const handler = createUiHandler(store, {
+			host: "127.0.0.1",
+			port: 4173,
+			supervisor: true,
+			transcriptHomeDir: fakeHome,
+		});
+		try {
+			// omp
+			const ompRes = await invokeUi(handler, "/api/sessions/omp-sess-1234/transcript");
+			expect(ompRes.status).toBe(200);
+			const ompJson = JSON.parse(ompRes.body) as { available: boolean; harness: string; turns: { role: string; text: string }[] };
+			expect(ompJson.available).toBe(true);
+			expect(ompJson.harness).toBe("omp");
+			expect(ompJson.turns).toHaveLength(2);
+			expect(ompJson.turns[0]!.role).toBe("assistant");
+			expect(ompJson.turns[0]!.text).toContain("Wired Route 1 into omp config");
+			expect(ompRes.body).not.toContain("SECRET_INTERNAL_THINKING");
+			expect(ompRes.body).not.toContain("RAW_TOOL_STDOUT_SHOULD_SKIP");
+
+			// agy
+			const agyRes = await invokeUi(handler, `/api/sessions/${encodeURIComponent(`agy:${agyConv}`)}/transcript`);
+			expect(agyRes.status).toBe(200);
+			const agyJson = JSON.parse(agyRes.body) as { available: boolean; harness: string; turns: { role: string; text: string }[] };
+			expect(agyJson.available).toBe(true);
+			expect(agyJson.harness).toBe("agy");
+			expect(agyJson.turns[0]!.text).toContain("Implemented local transcript reader cleanly.");
+			expect(agyRes.body).not.toContain("AGY_PRIVATE_THOUGHTS");
+
+			// claude
+			const clRes = await invokeUi(handler, "/api/sessions/claude-sess-9999/transcript");
+			expect(clRes.status).toBe(200);
+			const clJson = JSON.parse(clRes.body) as { available: boolean; harness: string; turns: { role: string; text: string }[] };
+			expect(clJson.available).toBe(true);
+			expect(clJson.harness).toBe("claude");
+			expect(clJson.turns[0]!.text).toContain("Dry-run completed with 0 lock waits.");
+			expect(clRes.body).not.toContain("CLAUDE_HIDDEN_THOUGHT");
+
+			// remote host
+			const remRes = await invokeUi(handler, "/api/sessions/remote-sess-7777/transcript");
+			expect(remRes.status).toBe(200);
+			expect(JSON.parse(remRes.body)).toMatchObject({ available: false, reason: "remote_host", host: "spark1" });
+
+			// unknown session -> 404
+			expect((await invokeUi(handler, "/api/sessions/does-not-exist/transcript")).status).toBe(404);
+		} finally {
+			handler.close();
+		}
+
+		// Token auth gates transcript endpoint too (401 when unauthenticated)
+		const gated = createUiHandler(store, {
+			host: "127.0.0.1",
+			port: 4173,
+			supervisor: true,
+			token: "tr-secret",
+			transcriptHomeDir: fakeHome,
+		});
+		try {
+			expect((await invokeUi(gated, "/api/sessions/omp-sess-1234/transcript")).status).toBe(401);
+			expect(
+				(
+					await invokeUi(gated, "/api/sessions/omp-sess-1234/transcript", {
+						headers: { authorization: "Bearer tr-secret" },
+					})
+				).status,
+			).toBe(200);
+		} finally {
+			gated.close();
 			await store.close();
 		}
 	});

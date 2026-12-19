@@ -12,10 +12,29 @@ import {
 	validateAttachmentMetaList,
 } from "../attachments.ts";
 import {
+	extractTaskReservation,
+	findReservationConflicts,
+	formatReservationConflictError,
+	normalizeRepoKey,
+	normalizeReservationPaths,
+	type TaskReservationMeta,
+} from "../reservations.ts";
+import {
+	computeBriefHash,
+	enforceTaskApprovalGuards,
+	evaluateBriefEdit,
+	extractPendingBriefEdit,
+	extractTaskBrief,
+	inferTrustZone,
+	type PendingBriefEdit,
+	type TaskBriefMeta,
+} from "../security.ts";
+import {
 	BusError,
 	KINDS,
 	alive,
 	applyLabelMutation,
+	applySessionProfilePatch,
 	canonicalIso,
 	channelMatchesPrefix,
 	channelMatchesSubscription,
@@ -23,18 +42,24 @@ import {
 	eventMatchesTypes,
 	eventVisibleTo,
 	extractSessionChannels,
+	extractSessionProfile,
 	extractTaskApproval,
 	isLeaseActive,
 	labelsMatch,
+	localHost,
 	messageMatchesFilter,
 	normalizeChannel,
 	normalizeChannelList,
 	normalizeLabels,
 	normalizeReaction,
+	normalizeSeat,
 	parseChannelRef,
 	resolveDeliverAtIso,
 	sanitizeMetaForEvent,
+	sessionMatchesRole,
+	sessionMatchesSeat,
 	sleep,
+	sortSessionsForAnycast,
 	taskEffectiveState,
 	taskMatchesFilter,
 	validateApprovalReason,
@@ -63,16 +88,19 @@ import {
 	type PruneReport,
 	type ReactionRow,
 	type RejectTaskOptions,
+	type ReserveTaskOptions,
 	type ScheduleMessageOptions,
 	type ScheduledMessageRow,
 	type ScheduledStatus,
 	type SendOptions,
 	type SendResult,
+	type SessionProfilePatch,
 	type SessionRow,
 	type TaskApprovalMeta,
 	type TaskRow,
 	type TaskStatus,
 	type UpdateMessageLabelsOptions,
+	type UpdateTaskOptions,
 } from "./types.ts";
 
 interface SqliteStatement<T = Record<string, unknown>> {
@@ -393,10 +421,27 @@ function toTaskRow(raw: RawTaskRow): TaskRow {
 	};
 }
 
+function normalizeSqliteTimestamp(raw: unknown): string {
+	if (typeof raw === "number" && Number.isFinite(raw)) {
+		return new Date(raw).toISOString();
+	}
+	if (typeof raw === "string") {
+		if (/^\d{10,16}(?:\.\d+)?$/.test(raw.trim())) {
+			const n = Number(raw.trim());
+			if (Number.isFinite(n)) return new Date(n).toISOString();
+		}
+		return raw;
+	}
+	return new Date().toISOString();
+}
+
 function toSessionRow(raw: RawSessionRow, nowMs = Date.now()): SessionRow {
-	const seenMs = Date.parse(raw.last_seen);
+	const startedAt = normalizeSqliteTimestamp(raw.started_at);
+	const lastSeen = normalizeSqliteTimestamp(raw.last_seen);
+	const seenMs = Date.parse(lastSeen);
 	const age_seconds = Number.isFinite(seenMs) ? Math.max(0, Math.floor((nowMs - seenMs) / 1000)) : 0;
 	const metaObj = parseJsonObject(raw.meta);
+	const profile = extractSessionProfile(metaObj);
 	return {
 		id: raw.id,
 		name: raw.name,
@@ -409,17 +454,24 @@ function toSessionRow(raw: RawSessionRow, nowMs = Date.now()): SessionRow {
 		status: raw.status,
 		pid: raw.pid ?? null,
 		version: raw.version ?? null,
-		started_at: raw.started_at,
-		last_seen: raw.last_seen,
+		started_at: startedAt,
+		last_seen: lastSeen,
 		age_seconds,
 		channels: extractSessionChannels(metaObj),
+		role: profile.role,
+		capabilities: profile.capabilities,
+		seat: profile.seat,
+		repo: profile.repo,
+		branch: profile.branch,
+		rex_block: profile.rex_block,
+		meta: metaObj,
 	};
 }
 
 function toMessageRow(raw: RawMessageRow): MessageRow {
 	return {
 		id: Number(raw.id),
-		ts: raw.ts,
+		ts: normalizeSqliteTimestamp(raw.ts),
 		from_id: raw.from_id,
 		from_name: raw.from_name,
 		to_id: raw.to_id,
@@ -527,78 +579,130 @@ export class SqliteBusStore implements BusStore {
 	}
 
 	async heartbeat(me: Identity, options: HeartbeatOptions = {}): Promise<void> {
-		const now = new Date().toISOString();
-		const prev = this.db.prepare<{ status: string }>("SELECT status FROM sessions WHERE id = ?1").get(me.id);
-		const nextStatus = options.status ?? prev?.status ?? "idle";
-		this.db
-			.prepare(
-				`INSERT INTO sessions (id, name, host, agent, cwd, model, pid, label, activity, status, version, started_at, last_seen)
-				 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, COALESCE(?10, 'idle'), ?11, ?12, ?12)
-				 ON CONFLICT (id) DO UPDATE SET
-				   name      = excluded.name,
-				   host      = excluded.host,
-				   agent     = COALESCE(?4, sessions.agent),
-				   cwd       = excluded.cwd,
-				   model     = excluded.model,
-				   pid       = excluded.pid,
-				   label     = COALESCE(?8, sessions.label),
-				   activity  = COALESCE(?9, sessions.activity),
-				   status    = COALESCE(?10, sessions.status),
-				   version   = COALESCE(?11, sessions.version),
-				   last_seen = ?12`,
-			)
-			.run(
-				me.id,
-				me.name,
-				me.host,
-				me.agent ?? null,
-				me.cwd ?? null,
-				me.model ?? null,
-				me.pid ?? null,
-				options.label ?? null,
-				options.activity ?? null,
-				options.status ?? null,
-				options.version ?? null,
-				now,
-			);
-		if (!prev || prev.status !== nextStatus) {
-			this.emitEventSync({
-				ts: now,
-				type: "session.status_changed",
-				entityId: me.id,
-				actor: { id: me.id, name: me.name },
-				payload: { previous_status: prev?.status ?? null, status: nextStatus, agent: me.agent ?? null },
-			});
-		}
+		this.runImmediateSync(() => {
+			const now = new Date().toISOString();
+			const prev = this.db
+				.prepare<{ status: string; meta: string }>("SELECT status, meta FROM sessions WHERE id = ?1")
+				.get(me.id);
+			const nextStatus = options.status ?? prev?.status ?? "idle";
+			const mergedMeta =
+				options.meta && Object.keys(options.meta).length > 0
+					? JSON.stringify({ ...parseJsonObject(prev?.meta), ...options.meta })
+					: (prev?.meta ?? "{}");
+			this.db
+				.prepare(
+					`INSERT INTO sessions (id, name, host, agent, cwd, model, pid, label, activity, status, version, started_at, last_seen, meta)
+					 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, COALESCE(?10, 'idle'), ?11, ?12, ?12, ?13)
+					 ON CONFLICT (id) DO UPDATE SET
+					   name      = excluded.name,
+					   host      = excluded.host,
+					   agent     = COALESCE(?4, sessions.agent),
+					   cwd       = excluded.cwd,
+					   model     = excluded.model,
+					   pid       = excluded.pid,
+					   label     = COALESCE(?8, sessions.label),
+					   activity  = COALESCE(?9, sessions.activity),
+					   status    = COALESCE(?10, sessions.status),
+					   version   = COALESCE(?11, sessions.version),
+					   last_seen = ?12,
+					   meta      = ?13`,
+				)
+				.run(
+					me.id,
+					me.name,
+					me.host,
+					me.agent ?? null,
+					me.cwd ?? null,
+					me.model ?? null,
+					me.pid ?? null,
+					options.label ?? null,
+					options.activity ?? null,
+					options.status ?? null,
+					options.version ?? null,
+					now,
+					mergedMeta,
+				);
+			if (!prev || prev.status !== nextStatus) {
+				this.emitEventSync({
+					ts: now,
+					type: "session.status_changed",
+					entityId: me.id,
+					actor: { id: me.id, name: me.name },
+					payload: { previous_status: prev?.status ?? null, status: nextStatus, agent: me.agent ?? null },
+				});
+			}
+		});
 	}
 
 	async setStatus(id: string, status: string): Promise<void> {
-		const now = new Date().toISOString();
-		const prev = this.db.prepare<{ status: string; name: string }>("SELECT status, name FROM sessions WHERE id = ?1").get(id);
-		this.db
-			.prepare("UPDATE sessions SET status = ?2, last_seen = ?3 WHERE id = ?1")
-			.run(id, status, now);
-		if (prev && prev.status !== status) {
-			this.emitEventSync({
-				ts: now,
-				type: "session.status_changed",
-				entityId: id,
-				actor: { id, name: prev.name },
-				payload: { previous_status: prev.status, status },
-			});
-		}
+		this.runImmediateSync(() => {
+			const now = new Date().toISOString();
+			const prev = this.db.prepare<{ status: string; name: string }>("SELECT status, name FROM sessions WHERE id = ?1").get(id);
+			this.db
+				.prepare("UPDATE sessions SET status = ?2, last_seen = ?3 WHERE id = ?1")
+				.run(id, status, now);
+			if (prev && prev.status !== status) {
+				this.emitEventSync({
+					ts: now,
+					type: "session.status_changed",
+					entityId: id,
+					actor: { id, name: prev.name },
+					payload: { previous_status: prev.status, status },
+				});
+			}
+		});
 	}
 
 	async setSessionChannels(sessionId: string, channels: string[] | null): Promise<void> {
 		const norm = normalizeChannelList(channels);
-		const existing = this.db.prepare<{ meta: string }>("SELECT meta FROM sessions WHERE id = ?1").get(sessionId);
-		if (!existing) return;
-		const meta = parseJsonObject(existing.meta);
-		if (norm === null) delete meta.channels;
-		else meta.channels = norm;
-		this.db
-			.prepare("UPDATE sessions SET meta = ?2, last_seen = ?3 WHERE id = ?1")
-			.run(sessionId, JSON.stringify(meta), canonicalIso());
+		this.runImmediateSync(() => {
+			const existing = this.db.prepare<{ meta: string }>("SELECT meta FROM sessions WHERE id = ?1").get(sessionId);
+			if (!existing) return;
+			const meta = parseJsonObject(existing.meta);
+			if (norm === null) delete meta.channels;
+			else meta.channels = norm;
+			this.db
+				.prepare("UPDATE sessions SET meta = ?2, last_seen = ?3 WHERE id = ?1")
+				.run(sessionId, JSON.stringify(meta), canonicalIso());
+		});
+	}
+
+	async setSessionProfile(sessionId: string, patch: SessionProfilePatch): Promise<SessionRow | null> {
+		const seatToClaim = patch.seat !== undefined ? normalizeSeat(patch.seat) : undefined;
+		return this.runImmediateSync(() => {
+			const existing = this.db
+				.prepare<RawSessionRow>(
+					`SELECT id, name, host, agent, cwd, model, label, activity, status, pid, version, started_at, last_seen, meta
+					   FROM sessions WHERE id = ?1`,
+				)
+				.get(sessionId);
+			if (!existing) return null;
+			const meta = applySessionProfilePatch(parseJsonObject(existing.meta), patch);
+
+			if (seatToClaim) {
+				const allRows = this.db
+					.prepare<{ id: string; meta: string }>("SELECT id, meta FROM sessions WHERE id <> ?1")
+					.all(sessionId);
+				for (const other of allRows) {
+					const otherMeta = parseJsonObject(other.meta);
+					if (typeof otherMeta.seat === "string" && otherMeta.seat.toLowerCase() === seatToClaim) {
+						if (meta.channels === undefined && Array.isArray(otherMeta.channels) && otherMeta.channels.length > 0) {
+							meta.channels = otherMeta.channels;
+						}
+						delete otherMeta.seat;
+						this.db
+							.prepare("UPDATE sessions SET meta = ?2 WHERE id = ?1")
+							.run(other.id, JSON.stringify(otherMeta));
+					}
+				}
+			}
+
+			const now = canonicalIso();
+			this.db
+				.prepare("UPDATE sessions SET meta = ?2, last_seen = ?3 WHERE id = ?1")
+				.run(sessionId, JSON.stringify(meta), now);
+			return toSessionRow({ ...existing, meta: JSON.stringify(meta), last_seen: now });
+		});
 	}
 
 	private getSessionChannelsSync(sessionId: string): string[] | null {
@@ -622,7 +726,27 @@ export class SqliteBusStore implements BusStore {
 	async findSessions(reference: string): Promise<SessionRow[]> {
 		const ref = reference.trim();
 		if (!ref) return [];
+		const now = Date.now();
 		const hostRef = /^host:(.+)$/i.exec(ref);
+		const roleRef = /^role:(.+)$/i.exec(ref);
+		const seatRef = /^seat:(.+)$/i.exec(ref);
+		if (roleRef || seatRef) {
+			const all = this.db
+				.prepare<RawSessionRow>(
+					`SELECT id, name, host, agent, cwd, model, label, activity, status, pid, version, started_at, last_seen, meta
+					   FROM sessions ORDER BY last_seen DESC`,
+				)
+				.all()
+				.map((row) => toSessionRow(row, now))
+				.filter(alive);
+			if (roleRef) {
+				return sortSessionsForAnycast(
+					all.filter((row) => sessionMatchesRole(row, roleRef[1]!)),
+					roleRef[1]!,
+				);
+			}
+			return all.filter((row) => sessionMatchesSeat(row, seatRef![1]!));
+		}
 		const rows = hostRef
 			? this.db
 					.prepare<RawSessionRow>(
@@ -639,7 +763,6 @@ export class SqliteBusStore implements BusStore {
 						  LIMIT 5`,
 					)
 					.all(ref);
-		const now = Date.now();
 		return rows.map((row) => toSessionRow(row, now)).filter(alive);
 	}
 
@@ -726,6 +849,30 @@ export class SqliteBusStore implements BusStore {
 			if (!other) throw new Error("peer-bus: no previous counterpart to reply to");
 			target = other.id;
 			recipients = [{ id: other.id, name: other.name, host: "" }];
+		} else if (/^role:(.+)$/i.test(ref)) {
+			const roleQuery = ref.slice("role:".length).trim();
+			const candidates = (await this.findSessions(ref)).filter((s) => s.id !== me.id);
+			const chosen = candidates[0];
+			if (!chosen) {
+				const roster = await this.listSessions(10);
+				throw new Error(
+					`peer-bus: no live peer matches role '${roleQuery}'. Roster: ${roster.map((s) => s.name).join(", ") || "(empty)"}`,
+				);
+			}
+			target = chosen.id;
+			recipients = [{ id: chosen.id, name: chosen.name, host: chosen.host }];
+		} else if (/^seat:(.+)$/i.test(ref)) {
+			const seatQuery = ref.slice("seat:".length).trim();
+			const candidates = await this.findSessions(ref);
+			const chosen = candidates[0];
+			if (!chosen) {
+				const roster = await this.listSessions(10);
+				throw new Error(
+					`peer-bus: no live peer holds seat '${seatQuery}'. Roster: ${roster.map((s) => s.name).join(", ") || "(empty)"}`,
+				);
+			}
+			target = chosen.id;
+			recipients = [{ id: chosen.id, name: chosen.name, host: chosen.host }];
 		} else {
 			const matches = await this.findSessions(ref);
 			const exact = matches.filter((s) => s.id === ref || s.name.toLowerCase() === ref.toLowerCase());
@@ -898,29 +1045,36 @@ export class SqliteBusStore implements BusStore {
 		if (options.materialize !== false) {
 			await this.materializeDue(options.nowMs);
 		}
-		const cursor = this.db
-			.prepare<{ last_id: number }>("SELECT last_id FROM cursors WHERE reader = ?1 AND session_id = ?2")
-			.get(reader, sessionId);
-		const last = Number(cursor?.last_id ?? 0);
-		const rows = this.db
-			.prepare<RawMessageRow>(
-				`SELECT id, ts, from_id, from_name, to_id, kind, text, reply_to, channel, thread_id, labels, meta
-				   FROM messages WHERE id > ?1 ORDER BY id ASC LIMIT ?2`,
-			)
-			.all(last, limit)
-			.map(toMessageRow);
-		const newest = rows.length ? rows[rows.length - 1]!.id : last;
-		if (newest > last) {
-			this.db
-				.prepare(
-					`INSERT INTO cursors (reader, session_id, last_id, updated_at)
-					 VALUES (?1, ?2, ?3, ?4)
-					 ON CONFLICT (reader, session_id) DO UPDATE SET last_id = ?3, updated_at = ?4`,
+		const { rows, subs } = this.runImmediateSync(() => {
+			const cursor = this.db
+				.prepare<{ last_id: number }>("SELECT last_id FROM cursors WHERE reader = ?1 AND session_id = ?2")
+				.get(reader, sessionId);
+			const last = Number(cursor?.last_id ?? 0);
+			const fetched = this.db
+				.prepare<RawMessageRow>(
+					`SELECT id, ts, from_id, from_name, to_id, kind, text, reply_to, channel, thread_id, labels, meta
+					   FROM messages WHERE id > ?1 ORDER BY id ASC LIMIT ?2`,
 				)
-				.run(reader, sessionId, newest, canonicalIso());
-		}
+				.all(last, limit)
+				.map(toMessageRow);
+			const newest = fetched.length ? fetched[fetched.length - 1]!.id : last;
+			if (newest > last) {
+				this.db
+					.prepare(
+						`INSERT INTO cursors (reader, session_id, last_id, updated_at)
+						 VALUES (?1, ?2, ?3, ?4)
+						 ON CONFLICT (reader, session_id) DO UPDATE
+						   SET last_id = MAX(cursors.last_id, excluded.last_id),
+						       updated_at = excluded.updated_at`,
+					)
+					.run(reader, sessionId, newest, canonicalIso());
+			}
+			return {
+				rows: fetched,
+				subs: options.all ? null : this.getSessionChannelsSync(sessionId),
+			};
+		});
 		if (options.all) return rows;
-		const subs = this.getSessionChannelsSync(sessionId);
 		return rows.filter(
 			(row) =>
 				row.from_id !== sessionId &&
@@ -946,6 +1100,7 @@ export class SqliteBusStore implements BusStore {
 			filter &&
 				(filter.channel ||
 					filter.threadId !== undefined ||
+					filter.pinnedOnly ||
 					(filter.labels && Object.keys(filter.labels).length > 0) ||
 					filter.search?.trim()),
 		);
@@ -968,6 +1123,7 @@ export class SqliteBusStore implements BusStore {
 			filter &&
 				(filter.channel ||
 					filter.threadId !== undefined ||
+					filter.pinnedOnly ||
 					(filter.labels && Object.keys(filter.labels).length > 0) ||
 					filter.search?.trim()),
 		);
@@ -1205,7 +1361,20 @@ export class SqliteBusStore implements BusStore {
 		const channel = normalizeChannel(options.channel);
 		const labels = normalizeLabels(options.labels);
 		const needs = validateNeedsInput(options.needs);
-		const meta = options.meta && typeof options.meta === "object" && !Array.isArray(options.meta) ? options.meta : {};
+		const meta: Record<string, unknown> =
+			options.meta && typeof options.meta === "object" && !Array.isArray(options.meta) ? { ...options.meta } : {};
+		meta.brief = {
+			sha256: computeBriefHash(title, body),
+			rev: 1,
+			original_author_id: me.id,
+		} satisfies TaskBriefMeta;
+		if (options.paths && options.paths.length > 0) {
+			meta.reservation = {
+				repo: normalizeRepoKey(options.repo),
+				paths: normalizeReservationPaths(options.paths),
+				exclusive: options.exclusive !== false,
+			} satisfies TaskReservationMeta;
+		}
 		const now = canonicalIso();
 
 		return this.runImmediateSync(() => {
@@ -1244,6 +1413,142 @@ export class SqliteBusStore implements BusStore {
 				channel: created.channel,
 				actor: me,
 				payload: { id, title: created.title, status: created.status, epoch: created.epoch, needs: created.needs },
+			});
+			return created;
+		});
+	}
+
+	async updateTask(
+		id: number,
+		me: { id: string; name: string; host?: string | null; agent?: string | null },
+		options: UpdateTaskOptions,
+	): Promise<TaskRow> {
+		const nowMs = options.nowMs ?? Date.now();
+		const nowIso = canonicalIso(nowMs);
+		const trust = inferTrustZone(me, localHost(), options.trust);
+		return this.runImmediateSync(() => {
+			const task = this.getTaskSync(id);
+			if (!task) throw new BusError("task_not_found", `task #${id} not found`);
+			if (task.status === "completed" || task.status === "failed" || task.status === "cancelled" || task.status === "waiting_human") {
+				throw new BusError("invalid_state", `task #${id} cannot be edited while ${task.status}`);
+			}
+			const nextTitle =
+				options.title !== undefined && options.title !== null ? validateTaskTitle(options.title) : task.title;
+			const nextBody = options.body !== undefined && options.body !== null ? options.body.trim() : task.body;
+			const evaluation = evaluateBriefEdit(task, me, nextTitle, nextBody, trust);
+
+			if (evaluation.mustHold) {
+				const pending: PendingBriefEdit = {
+					title: nextTitle,
+					body: nextBody,
+					sha256: computeBriefHash(nextTitle, nextBody),
+					editor_id: me.id,
+					editor_name: me.name,
+					editor_trust: trust,
+					edited_at: nowIso,
+					prev_status: task.status === "claimed" ? "claimed" : "open",
+					reasons: evaluation.reasons,
+					...(evaluation.injectionFindings.length > 0 ? { injection_findings: evaluation.injectionFindings } : {}),
+				};
+				const prompt = `Brief edit by ${me.name} auto-blocked (${evaluation.reasons.join("; ")}) — approve to apply or reject to keep original brief`;
+				const approval: TaskApprovalMeta = {
+					prompt,
+					requested_at: nowIso,
+					requested_by_id: me.id,
+					requested_by_name: me.name,
+					required_policy: "human_only",
+				};
+				const nextMeta = { ...task.meta, pending_brief_edit: pending, approval };
+				this.db
+					.prepare(
+						`UPDATE tasks
+						    SET status = 'waiting_human', lease_expires_at = NULL,
+						        epoch = epoch + 1, meta = ?2, updated_at = ?3
+						  WHERE id = ?1`,
+					)
+					.run(id, JSON.stringify(nextMeta), nowIso);
+				const held = this.getTaskSync(id)!;
+				this.emitEventSync({
+					ts: nowIso,
+					type: "task.held",
+					entityId: id,
+					channel: held.channel,
+					actor: me,
+					payload: { id, title: held.title, status: "waiting_human", epoch: held.epoch, prompt, reasons: evaluation.reasons },
+				});
+				return held;
+			}
+
+			const prevBrief = extractTaskBrief(task.meta);
+			const nextBrief: TaskBriefMeta = {
+				sha256: computeBriefHash(nextTitle, nextBody),
+				rev: (prevBrief?.rev ?? 1) + 1,
+				original_author_id: prevBrief?.original_author_id || task.created_by_id,
+			};
+			const nextMeta = { ...task.meta, brief: nextBrief };
+			this.db
+				.prepare(
+					`UPDATE tasks
+					    SET title = ?2, body = ?3, meta = ?4, updated_at = ?5
+					  WHERE id = ?1`,
+				)
+				.run(id, nextTitle, nextBody, JSON.stringify(nextMeta), nowIso);
+			const updated = this.getTaskSync(id)!;
+			this.emitEventSync({
+				ts: nowIso,
+				type: "task.updated",
+				entityId: id,
+				channel: updated.channel,
+				actor: me,
+				payload: { id, title: updated.title, status: updated.status, rev: nextBrief.rev },
+			});
+			return updated;
+		});
+	}
+
+	async reserveTask(me: { id: string; name: string }, options: ReserveTaskOptions): Promise<TaskRow> {
+		const paths = normalizeReservationPaths(options.paths);
+		if (paths.length === 0) {
+			throw new BusError("validation_error", "reserve requires at least one repo-relative path");
+		}
+		const reservation: TaskReservationMeta = {
+			repo: normalizeRepoKey(options.repo),
+			paths,
+			exclusive: options.exclusive !== false,
+		};
+		const title = validateTaskTitle(options.title?.trim() || `Reserve ${paths.slice(0, 3).join(", ")}${paths.length > 3 ? ` (+${paths.length - 3})` : ""}`);
+		const body = (options.body ?? "").trim();
+		const channel = normalizeChannel(options.channel);
+		const labels = normalizeLabels(options.labels);
+		const leaseSec = clampLeaseSeconds(options.leaseSeconds);
+		const nowMs = options.nowMs ?? Date.now();
+		const nowIso = canonicalIso(nowMs);
+		const expiresIso = canonicalIso(nowMs + leaseSec * 1000);
+		const meta: Record<string, unknown> = { reservation };
+
+		return this.runImmediateSync(() => {
+			const all = this.loadAllTasksSync();
+			const conflicts = findReservationConflicts(all, reservation, me.id, nowMs);
+			if (conflicts.length > 0) {
+				throw new BusError("conflict", formatReservationConflictError(conflicts));
+			}
+			const res = this.db
+				.prepare(
+					`INSERT INTO tasks (ts, updated_at, title, body, channel, labels, status,
+					                    created_by_id, created_by_name, claimed_by_id, claimed_by_name,
+					                    lease_expires_at, epoch, needs, result, meta)
+					 VALUES (?1, ?1, ?2, ?3, ?4, ?5, 'claimed', ?6, ?7, ?6, ?7, ?8, 1, '[]', NULL, ?9)`,
+				)
+				.run(nowIso, title, body, channel, JSON.stringify(labels), me.id, me.name, expiresIso, JSON.stringify(meta));
+			const id = Number(res.lastInsertRowid);
+			const created = this.getTaskSync(id)!;
+			this.emitEventSync({
+				ts: nowIso,
+				type: "task.claimed",
+				entityId: id,
+				channel: created.channel,
+				actor: me,
+				payload: { id, title: created.title, status: created.status, epoch: created.epoch, reservation },
 			});
 			return created;
 		});
@@ -1309,6 +1614,25 @@ export class SqliteBusStore implements BusStore {
 				if (!candidate) return null;
 			}
 
+			const explicitReservation: TaskReservationMeta | null =
+				options.paths && options.paths.length > 0
+					? {
+							repo: normalizeRepoKey(options.repo),
+							paths: normalizeReservationPaths(options.paths),
+							exclusive: options.exclusive !== false,
+						}
+					: null;
+			const effectiveReservation = explicitReservation ?? extractTaskReservation(candidate.meta);
+			if (effectiveReservation) {
+				const conflicts = findReservationConflicts(all, effectiveReservation, me.id, nowMs, candidate.id);
+				if (conflicts.length > 0) {
+					throw new BusError("conflict", formatReservationConflictError(conflicts));
+				}
+			}
+			const nextMetaJson = explicitReservation
+				? JSON.stringify({ ...candidate.meta, reservation: explicitReservation })
+				: JSON.stringify(candidate.meta);
+
 			const res = this.db
 				.prepare(
 					`UPDATE tasks
@@ -1317,11 +1641,12 @@ export class SqliteBusStore implements BusStore {
 					        claimed_by_name = ?3,
 					        lease_expires_at = ?4,
 					        epoch = epoch + 1,
-					        updated_at = ?5
+					        updated_at = ?5,
+					        meta = ?6
 					  WHERE id = ?1
 					    AND (status = 'open' OR (status = 'claimed' AND (lease_expires_at IS NULL OR lease_expires_at <= ?5)))`,
 				)
-				.run(candidate.id, me.id, me.name, expiresIso, nowIso);
+				.run(candidate.id, me.id, me.name, expiresIso, nowIso, nextMetaJson);
 			if (Number(res.changes ?? 0) !== 1) {
 				if (options.id !== undefined && options.id !== null) {
 					throw new BusError("task_already_claimed", `task #${candidate.id} was claimed concurrently`);
@@ -1511,16 +1836,37 @@ export class SqliteBusStore implements BusStore {
 				throw new BusError("invalid_state", `task #${id} is ${task.status}, not waiting_human`);
 			}
 			const prev = extractTaskApproval(task.meta);
+			const pendingEdit = extractPendingBriefEdit(task.meta);
 			const ownerId = task.claimed_by_id ?? prev?.requested_by_id ?? null;
 			const ownerName = task.claimed_by_name ?? prev?.requested_by_name ?? null;
 			if (ownerId && me.id === ownerId && !options.force) {
 				throw new BusError("permission_denied", `task #${id} cannot be self-approved by ${me.name}`);
 			}
+			const allTasks = this.db
+				.prepare<RawTaskRow>(
+					`SELECT id, ts, updated_at, title, body, channel, labels, status,
+					        created_by_id, created_by_name, claimed_by_id, claimed_by_name,
+					        lease_expires_at, epoch, needs, result, meta
+					   FROM tasks`,
+				)
+				.all()
+				.map(toTaskRow);
+			enforceTaskApprovalGuards({
+				task,
+				prevApproval: prev,
+				actor: me,
+				ownerId,
+				allTasks,
+				force: options.force,
+				nowMs,
+				action: "approve",
+			});
 			const approval: TaskApprovalMeta = {
 				prompt: prev?.prompt ?? "",
 				requested_at: prev?.requested_at ?? task.updated_at,
 				requested_by_id: prev?.requested_by_id ?? ownerId ?? "",
 				requested_by_name: prev?.requested_by_name ?? ownerName ?? "",
+				...(prev?.required_policy ? { required_policy: prev.required_policy } : {}),
 				decision: "approved",
 				decided_at: nowIso,
 				decided_by_id: me.id,
@@ -1528,15 +1874,38 @@ export class SqliteBusStore implements BusStore {
 				decided_by_agent: me.agent ?? null,
 				note,
 			};
-			const nextMeta = { ...task.meta, approval };
+			const nextMeta: Record<string, unknown> = { ...task.meta, approval };
+			let nextTitle = task.title;
+			let nextBody = task.body;
+			let nextStatus: TaskStatus = "claimed";
+			let nextOwnerId = ownerId;
+			let nextOwnerName = ownerName;
+			let nextLease: string | null = expiresIso;
+			if (pendingEdit) {
+				const prevBrief = extractTaskBrief(task.meta);
+				nextTitle = pendingEdit.title;
+				nextBody = pendingEdit.body;
+				nextMeta.brief = {
+					sha256: pendingEdit.sha256,
+					rev: (prevBrief?.rev ?? 1) + 1,
+					original_author_id: prevBrief?.original_author_id || task.created_by_id,
+				} satisfies TaskBriefMeta;
+				delete nextMeta.pending_brief_edit;
+				if (pendingEdit.prev_status === "open" && !task.claimed_by_id) {
+					nextStatus = "open";
+					nextOwnerId = null;
+					nextOwnerName = null;
+					nextLease = null;
+				}
+			}
 			this.db
 				.prepare(
 					`UPDATE tasks
-					    SET status = 'claimed', claimed_by_id = ?2, claimed_by_name = ?3,
-					        lease_expires_at = ?4, epoch = epoch + 1, meta = ?5, updated_at = ?6
+					    SET title = ?2, body = ?3, status = ?4, claimed_by_id = ?5, claimed_by_name = ?6,
+					        lease_expires_at = ?7, epoch = epoch + 1, meta = ?8, updated_at = ?9
 					  WHERE id = ?1 AND status = 'waiting_human'`,
 				)
-				.run(id, ownerId, ownerName, expiresIso, JSON.stringify(nextMeta), nowIso);
+				.run(id, nextTitle, nextBody, nextStatus, nextOwnerId, nextOwnerName, nextLease, JSON.stringify(nextMeta), nowIso);
 			const updated = this.getTaskSync(id)!;
 			this.emitEventSync({
 				ts: nowIso,
@@ -1566,16 +1935,28 @@ export class SqliteBusStore implements BusStore {
 				throw new BusError("invalid_state", `task #${id} is ${task.status}, not waiting_human`);
 			}
 			const prev = extractTaskApproval(task.meta);
+			const pendingEdit = extractPendingBriefEdit(task.meta);
 			const ownerId = task.claimed_by_id ?? prev?.requested_by_id ?? null;
 			const ownerName = task.claimed_by_name ?? prev?.requested_by_name ?? null;
 			if (ownerId && me.id === ownerId && !options.force) {
 				throw new BusError("permission_denied", `task #${id} cannot be self-rejected by ${me.name}`);
 			}
+			enforceTaskApprovalGuards({
+				task,
+				prevApproval: prev,
+				actor: me,
+				ownerId,
+				allTasks: [],
+				force: options.force,
+				nowMs,
+				action: "reject",
+			});
 			const approval: TaskApprovalMeta = {
 				prompt: prev?.prompt ?? "",
 				requested_at: prev?.requested_at ?? task.updated_at,
 				requested_by_id: prev?.requested_by_id ?? ownerId ?? "",
 				requested_by_name: prev?.requested_by_name ?? ownerName ?? "",
+				...(prev?.required_policy ? { required_policy: prev.required_policy } : {}),
 				decision: "rejected",
 				decided_at: nowIso,
 				decided_by_id: me.id,
@@ -1583,8 +1964,10 @@ export class SqliteBusStore implements BusStore {
 				decided_by_agent: me.agent ?? null,
 				note,
 			};
-			const nextMeta = { ...task.meta, approval };
-			if (reopen) {
+			const nextMeta: Record<string, unknown> = { ...task.meta, approval };
+			delete nextMeta.pending_brief_edit;
+			const restoreOpen = reopen || Boolean(pendingEdit && pendingEdit.prev_status === "open" && !task.claimed_by_id);
+			if (restoreOpen) {
 				this.db
 					.prepare(
 						`UPDATE tasks
@@ -1928,7 +2311,17 @@ export class SqliteBusStore implements BusStore {
 		const cutoff = canonicalIso(Date.now() - days * 86400 * 1000);
 		return this.runImmediateSync(() => {
 			const rxBefore = Number(this.db.prepare<{ c: number }>("SELECT COUNT(*) AS c FROM reactions").get()?.c ?? 0);
-			const msgRes = this.db.prepare("DELETE FROM messages WHERE ts < ?1").run(cutoff);
+			// Protect pinned blackboard messages (`labels.pin` set) from routine age-based pruning
+			const oldMsgs = this.db
+				.prepare<{ id: number; labels: string }>("SELECT id, labels FROM messages WHERE ts < ?1")
+				.all(cutoff);
+			const delMsg = this.db.prepare("DELETE FROM messages WHERE id = ?1");
+			let removedMessages = 0;
+			for (const m of oldMsgs) {
+				const lbls = parseJsonLabels(m.labels);
+				if (lbls.pin && lbls.pin.toLowerCase() !== "false") continue;
+				removedMessages += Number(delMsg.run(m.id).changes ?? 0);
+			}
 			const rxAfter = Number(this.db.prepare<{ c: number }>("SELECT COUNT(*) AS c FROM reactions").get()?.c ?? 0);
 			const allTasks = this.loadAllTasksSync();
 			const referenced = new Set<number>();
@@ -1954,7 +2347,7 @@ export class SqliteBusStore implements BusStore {
 				.run(cutoff);
 			const evRes = this.db.prepare("DELETE FROM events WHERE ts < ?1").run(cutoff);
 			return {
-				messages: Number(msgRes.changes ?? 0),
+				messages: removedMessages,
 				tasks: removedTasks,
 				scheduled: Number(schedRes.changes ?? 0),
 				reactions: Math.max(0, rxBefore - rxAfter),
@@ -1970,28 +2363,23 @@ export class SqliteBusStore implements BusStore {
 	}
 
 	async sweepSessions(): Promise<number> {
-		const rows = this.db
-			.prepare<RawSessionRow>(
-				`SELECT id, name, host, agent, cwd, model, label, activity, status, pid, version, started_at, last_seen
-				   FROM sessions`,
-			)
-			.all();
-		const now = Date.now();
-		const gone = rows.map((row) => toSessionRow(row, now)).filter((row) => !alive(row));
-		if (gone.length === 0) return 0;
-		const del = this.db.prepare("DELETE FROM sessions WHERE id = ?1");
-		this.db.exec("BEGIN");
-		try {
+		return this.runImmediateSync(() => {
+			const rows = this.db
+				.prepare<RawSessionRow>(
+					`SELECT id, name, host, agent, cwd, model, label, activity, status, pid, version, started_at, last_seen, meta
+					   FROM sessions`,
+				)
+				.all();
+			const now = Date.now();
+			const gone = rows.map((row) => toSessionRow(row, now)).filter((row) => !alive(row));
+			if (gone.length === 0) return 0;
+			const del = this.db.prepare("DELETE FROM sessions WHERE id = ?1");
 			let removed = 0;
 			for (const row of gone) {
 				removed += Number(del.run(row.id).changes ?? 0);
 			}
-			this.db.exec("COMMIT");
 			return removed;
-		} catch (error) {
-			this.db.exec("ROLLBACK");
-			throw error;
-		}
+		});
 	}
 
 	async stats(): Promise<BusStats> {

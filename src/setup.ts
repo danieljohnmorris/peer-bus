@@ -1795,6 +1795,157 @@ function inspectClaudeHooksInstalled(homeDir: string): boolean {
 	return CLAUDE_HOOK_EVENTS.every((ev) => stripPeerBusHandlersFromEventArray(obj[ev]).hadPeerBus);
 }
 
+// ── Codex CLI (`~/.codex/hooks.json`) native hook helpers ────────────────────
+
+export const CODEX_HOOK_EVENTS = [
+	"SessionStart",
+	"UserPromptSubmit",
+	"PreToolUse",
+	"PostToolUse",
+	"Stop",
+	"Interrupt",
+	"SessionEnd",
+] as const;
+
+export function codexHooksPath(homeDir: string): string {
+	return join(homeDir, ".codex", "hooks.json");
+}
+
+function isPeerBusCodexHookCommand(command: unknown): boolean {
+	if (typeof command !== "string") return false;
+	return /\bhook\s+codex\b/.test(command) && /(peer-bus|bus\.js|bus\.ts)/i.test(command);
+}
+
+function stripPeerBusCodexHandlers(rawEntries: unknown): { kept: unknown[]; hadPeerBus: boolean } {
+	if (!Array.isArray(rawEntries)) return { kept: [], hadPeerBus: false };
+	const kept: unknown[] = [];
+	let hadPeerBus = false;
+	for (const entry of rawEntries) {
+		if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+			kept.push(entry);
+			continue;
+		}
+		const obj = entry as Record<string, unknown>;
+		if (Array.isArray(obj.hooks)) {
+			const remaining = obj.hooks.filter((h) => {
+				if (h && typeof h === "object" && !Array.isArray(h) && isPeerBusCodexHookCommand((h as Record<string, unknown>).command)) {
+					hadPeerBus = true;
+					return false;
+				}
+				return true;
+			});
+			if (remaining.length > 0) {
+				kept.push(remaining.length === obj.hooks.length ? entry : { ...obj, hooks: remaining });
+			}
+			continue;
+		}
+		if (isPeerBusCodexHookCommand(obj.command)) {
+			hadPeerBus = true;
+			continue;
+		}
+		kept.push(entry);
+	}
+	return { kept, hadPeerBus };
+}
+
+/**
+ * Install/update peer-bus entries in `~/.codex/hooks.json`.
+ * Strictly obeys Codex CLI's top-level `#[serde(deny_unknown_fields)]` schema
+ * (ONLY `"description"` and `"hooks"` keys permitted) while preserving all existing hooks.
+ */
+export function setupCodexHooks(
+	homeDir: string,
+	command: string,
+	cliBaseArgs: string[],
+	storeArgs: string[],
+	dryRun: boolean,
+): { ok: boolean; changed: boolean; error?: string } {
+	const hooksPath = codexHooksPath(homeDir);
+	const loaded = readJsonObject(hooksPath);
+	if (!loaded.ok) return { ok: false, changed: false, error: loaded.error };
+
+	const hookCmd = [command, ...cliBaseArgs, "hook", "codex", ...storeArgs].map(shellQuote).join(" ");
+	const fastHookCmd = [command, ...cliBaseArgs, "hook", "codex"].map(shellQuote).join(" ");
+	const desiredByEvent: Record<(typeof CODEX_HOOK_EVENTS)[number], Record<string, unknown>> = {
+		SessionStart: { hooks: [{ type: "command", command: hookCmd, timeout: 10 }] },
+		UserPromptSubmit: { hooks: [{ type: "command", command: hookCmd, timeout: 10 }] },
+		PreToolUse: { matcher: ".*", hooks: [{ type: "command", command: fastHookCmd, timeout: 5 }] },
+		PostToolUse: { matcher: ".*", hooks: [{ type: "command", command: fastHookCmd, timeout: 5 }] },
+		Stop: { hooks: [{ type: "command", command: hookCmd, timeout: 10 }] },
+		Interrupt: { hooks: [{ type: "command", command: hookCmd, timeout: 5 }] },
+		SessionEnd: { hooks: [{ type: "command", command: hookCmd, timeout: 5 }] },
+	};
+
+	const existingHooks =
+		loaded.data.hooks && typeof loaded.data.hooks === "object" && !Array.isArray(loaded.data.hooks)
+			? (loaded.data.hooks as Record<string, unknown>)
+			: {};
+
+	const nextHooks: Record<string, unknown> = { ...existingHooks };
+	let changed = false;
+
+	for (const eventName of CODEX_HOOK_EVENTS) {
+		const { kept } = stripPeerBusCodexHandlers(existingHooks[eventName]);
+		const nextEventArr = [...kept, desiredByEvent[eventName]];
+		if (!deepEqual(existingHooks[eventName], nextEventArr)) {
+			changed = true;
+		}
+		nextHooks[eventName] = nextEventArr;
+	}
+
+	if (changed && !dryRun) {
+		const nextDoc: Record<string, unknown> = {};
+		if (typeof loaded.data.description === "string") nextDoc.description = loaded.data.description;
+		nextDoc.hooks = nextHooks;
+		writeAtomic(hooksPath, `${JSON.stringify(nextDoc, null, 2)}\n`);
+	}
+
+	return { ok: true, changed };
+}
+
+export function removeCodexHooks(homeDir: string, dryRun: boolean): { ok: boolean; removedAny: boolean; error?: string } {
+	const hooksPath = codexHooksPath(homeDir);
+	if (!existsSync(hooksPath)) return { ok: true, removedAny: false };
+	const loaded = readJsonObject(hooksPath);
+	if (!loaded.ok) return { ok: false, removedAny: false, error: loaded.error };
+
+	const existingHooks = loaded.data.hooks;
+	if (!existingHooks || typeof existingHooks !== "object" || Array.isArray(existingHooks)) {
+		return { ok: true, removedAny: false };
+	}
+
+	const nextHooks: Record<string, unknown> = { ...(existingHooks as Record<string, unknown>) };
+	let removedAny = false;
+	for (const [eventName, rawArr] of Object.entries(nextHooks)) {
+		const { kept, hadPeerBus } = stripPeerBusCodexHandlers(rawArr);
+		if (hadPeerBus) {
+			removedAny = true;
+			if (kept.length === 0) delete nextHooks[eventName];
+			else nextHooks[eventName] = kept;
+		}
+	}
+
+	if (removedAny && !dryRun) {
+		const nextDoc: Record<string, unknown> = {};
+		if (typeof loaded.data.description === "string") nextDoc.description = loaded.data.description;
+		nextDoc.hooks = nextHooks;
+		writeAtomic(hooksPath, `${JSON.stringify(nextDoc, null, 2)}\n`);
+	}
+
+	return { ok: true, removedAny };
+}
+
+export function inspectCodexHooksInstalled(homeDir: string): boolean {
+	const hooksPath = codexHooksPath(homeDir);
+	if (!existsSync(hooksPath)) return false;
+	const loaded = readJsonObject(hooksPath);
+	if (!loaded.ok) return false;
+	const hooks = loaded.data.hooks;
+	if (!hooks || typeof hooks !== "object" || Array.isArray(hooks)) return false;
+	const obj = hooks as Record<string, unknown>;
+	return CODEX_HOOK_EVENTS.every((ev) => stripPeerBusCodexHandlers(obj[ev]).hadPeerBus);
+}
+
 // ── omp symlink helpers ──────────────────────────────────────────────────────
 
 function inspectPath(filePath: string): { exists: boolean; isSymlink: boolean; target?: string } {
@@ -2072,15 +2223,33 @@ export function runSetup(options: SetupOptions = {}, envInput?: SetupEnv): Setup
 					storeSel.hasExplicit,
 				);
 				break;
-			case "codex":
-				res = upsertCodex(
-					configPath,
-					commandForEntry(undefined, preservedScopedPg),
-					mcpArgs,
-					dryRun,
-					storeSel.hasExplicit,
-				);
+			case "codex": {
+				const resolvedCmd = commandForEntry(undefined, preservedScopedPg);
+				res = upsertCodex(configPath, resolvedCmd, mcpArgs, dryRun, storeSel.hasExplicit);
+				if (res.status !== "error") {
+					const hooksRes = setupCodexHooks(
+						env.homeDir,
+						resolvedCmd,
+						spec.cliBaseArgs,
+						[...storeSel.mcpArgs, ...envArgs],
+						dryRun,
+					);
+					if (!hooksRes.ok) {
+						res = { harness, configPath: codexHooksPath(env.homeDir), status: "error", detail: hooksRes.error! };
+					} else if (res.status === "unchanged" && hooksRes.changed) {
+						res = {
+							...res,
+							status: "updated",
+							detail: dryRun
+								? "would update codex hooks.json"
+								: "updated codex hooks.json (approve via /hooks in Codex TUI)",
+						};
+					} else if (res.status === "configured" || res.status === "updated") {
+						res = { ...res, detail: `${res.detail} + hooks (approve via /hooks in Codex TUI)` };
+					}
+				}
 				break;
+			}
 			case "hermes":
 				res = upsertHermes(
 					configPath,
@@ -2190,9 +2359,25 @@ export function runUninstall(
 			case "vscode":
 				res = removeJsonMcp(harness, configPath, "servers", dryRun);
 				break;
-			case "codex":
+			case "codex": {
 				res = removeCodex(configPath, dryRun);
+				if (res.status !== "error") {
+					const hooksRes = removeCodexHooks(env.homeDir, dryRun);
+					if (!hooksRes.ok) {
+						res = { harness, configPath: codexHooksPath(env.homeDir), status: "error", detail: hooksRes.error! };
+					} else if (hooksRes.removedAny && res.status === "skipped") {
+						res = {
+							harness,
+							configPath: codexHooksPath(env.homeDir),
+							status: "removed",
+							detail: dryRun ? "would remove codex hooks" : "removed codex hooks",
+						};
+					} else if (hooksRes.removedAny && res.status === "removed") {
+						res = { ...res, detail: `${res.detail} + hooks` };
+					}
+				}
 				break;
+			}
 			case "hermes":
 				res = removeHermes(configPath, dryRun);
 				break;
@@ -2289,6 +2474,13 @@ function inspectHarnessHealth(
 			return { harness, configPath, detected: true, configured: false, healthy: true, detail: "not configured" };
 		}
 		const check = checkCommandHealth(parsed.command, parsed.args, which);
+		if (check.healthy) {
+			const hasHooks = inspectCodexHooksInstalled(homeDir);
+			const suffix = hasHooks
+				? " (+ hooks.json; approve via /hooks in Codex TUI)"
+				: " (no hooks.json — re-run peer-bus setup)";
+			return { harness, configPath, detected: true, configured: true, healthy: true, detail: `${check.detail}${suffix}` };
+		}
 		return { harness, configPath, detected: true, configured: true, ...check };
 	}
 

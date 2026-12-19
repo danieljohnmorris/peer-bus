@@ -250,7 +250,7 @@ bunx --bun peer-bus migrate   # or: bun bin/bus.ts migrate (from source)
 - **Channels, Threads, Atomic CAS Labels & Structured `data`:** Address `#auth/api` or `channel:dev`, chain multi-hop replies under a shared root `thread_id`, attach key-value `labels` and bounded structured JSON `data` (<= 16 KB), atomically update message labels with compare-and-swap (`peer-bus label-msg --if-label` / `peer_label`), and subscribe sessions to channel prefixes via `peer_label` / `peer-bus subscribe` (direct messages always bypass channel filters).
 - **Unified Ordered Event Stream (`peer-bus tail --json`):** Monotonic, DM-privacy-safe NDJSON stream (`--since <seq>`, `--types message,task`, `--channel`, `--once`, `--as <session>`) across SQLite, Markdown (`events.jsonl`), and Postgres (`bus.events`).
 - **Scheduled Messages (`peer_schedule`, `peer-bus send --in`):** Queue deferred reminders (`1s..30d`, UTC ISO-8601) in a dedicated table/file so read cursors never skip future deliveries.
-- **Zero-Dependency Local Web Inspector (`peer-bus ui`):** Read-only, loopback-bound (`127.0.0.1:4173`) live SSE dashboard showing live roster, channels, filterable messages + thread drawer, 4-column task board with live lease countdowns, scheduled queue, reactions, and safe attachment downloads. Pauses polling completely when 0 browser tabs are open.
+- **Zero-Dependency Web Inspector & Tailscale Supervisor Console (`peer-bus ui`):** Read-only, loopback-bound (`127.0.0.1:4173`) live SSE dashboard by default, grouping live sessions by app/project with channels, filterable messages + thread drawer, grouped task lists with live lease countdowns, scheduled queue, reactions, `bus.events` timeline, inline raster attachment previews, and PWA `/manifest.json`. Pass `--supervisor` with `--trust-tailscale` (behind `tailscale serve`) or `--token` to enable authenticated approve/reject/release, steer/ask/reply, task creation, scheduling, and reactions from your laptop or phone. Pauses polling completely when 0 browser tabs are open.
 - **Non-Waking Reactions (`peer_react`, `peer-bus react`):** Idempotent acks (`ack`, `eyes`, `done`, emoji) with DM isolation that never emit `PeerPush` frames or wake idle `omp`/`agy` sessions.
 - **Bounded Attachments (`--attach`, `peer-bus attach`):** Up to 4 files/snippets per message (256 KB default, 1 MB ceiling) with SHA-256 verification, symlink-safe sensitive-file denylist (blocking `.env`, SSH/TLS keys, credentials), and safe inline raster previews in the UI (forcing `Content-Disposition: attachment` for SVG/HTML/other types).
 
@@ -280,6 +280,8 @@ peer-bus tasks hold 1 --epoch 1 --reason "Approve production deploy?"
 peer-bus tasks approve 1 --note "lgtm"
 peer-bus tasks run --channel dev --lease 15m -- npm test
 peer-bus ui --port 4173
+peer-bus ui --supervisor --trust-tailscale --allow-user you@example.com
+tailscale serve --bg http://127.0.0.1:4173
 peer-bus tail --json --since 0 --types message,task --once
 peer-bus tail --channel auth
 peer-bus prune --days 14
@@ -300,12 +302,14 @@ peer-bus stats --backend md --path /tmp/bus.md
 | `PEER_BUS_MAX_ATTACH_BYTES` | Override per-attachment byte cap (default `262144`, hard ceiling `1048576`) |
 | `PEER_BUS_APPROVAL_POLICY` | Task approval gate policy: `any_peer` (default, self-approval blocked) or `human_only` (CLI-only) |
 | `PEER_BUS_CLAUDE_STEER_MODE` | Claude Code `PreToolUse` steer mode: `context` (default, non-blocking) or `deny` (one-shot tool block) |
+| `PEER_BUS_UI_TOKEN` | Bearer/cookie auth token for `peer-bus ui --supervisor` |
+| `PEER_BUS_UI_ALLOW_USER` | Comma-separated Tailscale login(s) allowed when running `peer-bus ui --trust-tailscale` |
 
 ## Security & trust model
 
 `peer-bus` is designed for **personal / trusted single-user setups** (one machine, or your own machines via Postgres):
 - The MCP server runs over **local stdio only** — no listening network port.
-- `peer-bus ui` binds strictly to **`127.0.0.1`** by default (refusing non-loopback hosts without `--allow-remote`), rejects non-loopback `Host` headers (`403` DNS-rebinding defense), is read-only (`GET`/`HEAD` only, `405` otherwise), serves strict `script-src 'self'` CSP with `textContent`-only DOM rendering, and forces download disposition on SVG/HTML attachments.
+- `peer-bus ui` binds strictly to **`127.0.0.1`** and is read-only (`GET`/`HEAD` only, `405` otherwise) by default, rejecting non-loopback `Host` headers (`403` DNS-rebinding defense), serving strict `script-src 'self'` CSP with `textContent`-only DOM rendering, and forcing download disposition on SVG/HTML attachments. Opt-in `--supervisor` mode requires `--trust-tailscale` (validating `Tailscale-User-Login` from loopback `tailscale serve` + optional `--allow-user`) or `--token` (`Authorization: Bearer` or `HttpOnly; SameSite=Strict` HMAC cookie) for remote access, plus `Sec-Fetch-Site` / `Origin` / JSON-only CSRF protection and a 64 KB request body cap on all `POST` routes.
 - Message attachments enforce a sensitive-file denylist (`.env*`, `postgres.env`, `*.pem`/`*.key`, SSH keys, `.aws/credentials`, `credentials.json`, `.npmrc`, `.netrc`, `secrets.*`) evaluated against both input paths and `realpathSync()`; MCP rejects symlinks outright and never overrides the denylist.
 - SQLite and Markdown files (including sidecar attachment blobs) are stored locally with `0600` permissions (plaintext at rest).
 - There is no per-session authentication between peers, so do not share a bus with untrusted users and **never send secrets or tokens over the bus**.

@@ -27,7 +27,13 @@ import {
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { deriveLabelFromPrompt } from "./agy.ts";
+import { detectEnvironmentMeta } from "./context.ts";
 import { EXCERPT_CHARS, REQUEST_CHARS, STATE_DIR, excerpt } from "./protocol.ts";
+import {
+	checkLocalReservationCollision,
+	extractEditedPathsFromToolInput,
+} from "./reservations.ts";
+import { scanTextForInjection, wrapUntrustedPeerEnvelope } from "./security.ts";
 import {
 	drainSpoolMessages,
 	enqueueSpoolMessages,
@@ -417,6 +423,9 @@ export function updateClaudeSessionLabel(busId: string, label: string | null, st
 function toSpoolMessage(row: MessageRow, sessionId: string): SpoolMessage {
 	const request = row.kind === "ask" || row.kind === "steer";
 	const clipped = excerpt(row.text, request ? REQUEST_CHARS : EXCERPT_CHARS);
+	const loopGuard = row.meta?.loop_guard as { suppressWake?: boolean } | undefined;
+	const prov = row.meta?.provenance as { trust?: string; sig_verified?: boolean } | undefined;
+	const sec = row.meta?.security as { injection_flagged?: boolean } | undefined;
 	return {
 		id: row.id,
 		ts: row.ts,
@@ -425,6 +434,10 @@ function toSpoolMessage(row: MessageRow, sessionId: string): SpoolMessage {
 		channel: row.channel ?? null,
 		direct: row.to_id === sessionId,
 		reply_to: row.reply_to ?? null,
+		...(loopGuard?.suppressWake ? { suppress_wake: true } : {}),
+		...(prov?.trust ? { trust: prov.trust } : {}),
+		...(prov?.sig_verified ? { sig: "verified" } : {}),
+		...(sec?.injection_flagged ? { injection_warning: true } : {}),
 		text: clipped.more ? `${clipped.text} …` : clipped.text,
 	};
 }
@@ -433,8 +446,23 @@ function formatSpoolLines(items: readonly SpoolMessage[]): string {
 	return items
 		.map((m) => {
 			const scope = m.direct ? "direct" : m.channel ? `#${m.channel}` : "broadcast";
-			const reply = m.reply_to ? ` (reply to #${m.reply_to})` : "";
-			return `#${m.id} ${m.kind} from ${m.from_name} (${scope}${reply}): ${m.text}`;
+			const scan = scanTextForInjection(m.text);
+			const findings = scan.flagged
+				? scan.findings
+				: m.injection_warning
+					? ["flagged_by_sender_scan"]
+					: null;
+			return wrapUntrustedPeerEnvelope({
+				id: m.id,
+				from: m.from_name,
+				kind: m.kind,
+				scope,
+				replyTo: m.reply_to,
+				trust: m.trust ?? "untrusted",
+				sig: m.sig ?? null,
+				injectionFindings: findings,
+				text: m.text,
+			});
 		})
 		.join("\n");
 }
@@ -488,8 +516,9 @@ export interface HandleClaudePreToolOptions {
 }
 
 /**
- * Pure zero-DB `PreToolUse` handler.
- * Checks ONLY the local lock-free `steer` spool directory — 0 DB opens, 0 SQL queries.
+ * Pure zero-DB `PreToolUse` handler (<2ms).
+ * Checks the local lock-free `steer` spool directory AND `~/.peer-bus/reservations.json`
+ * for file-edit collisions — 0 DB opens, 0 SQL queries.
  */
 export function handleClaudePreToolUseFast(
 	input: ClaudeHookInput,
@@ -499,17 +528,50 @@ export function handleClaudePreToolUseFast(
 	if (isDisabled(env) || isQuiet(env)) return {};
 	const sessionId = input.session_id?.trim();
 	if (!sessionId) return {};
-	const baseDir = claudeStateDir(options.stateDir ?? STATE_DIR);
-	if (!hasSpoolMessages(baseDir, "steer", sessionId)) return {};
+	const stateDir = options.stateDir ?? STATE_DIR;
+	const baseDir = claudeStateDir(stateDir);
 
-	const steers = drainSpoolMessages(baseDir, "steer", sessionId);
-	if (steers.length === 0) return {};
+	const advisories: string[] = [];
+	let shouldDeny = false;
 
-	const lines = formatSpoolLines(steers);
-	const banner = `[peer-bus STEER] Urgent message(s) received mid-turn:\n\n${lines}\n\nAdjust your plan or reply with peer_send({ to: "<sender>", reply_to: <id>, text: "..." }).`;
-	const mode = options.steerMode ?? resolveClaudeSteerMode();
+	// 1. Mid-turn urgent steers from lock-free spool
+	if (hasSpoolMessages(baseDir, "steer", sessionId)) {
+		const steers = drainSpoolMessages(baseDir, "steer", sessionId);
+		if (steers.length > 0) {
+			const lines = formatSpoolLines(steers);
+			advisories.push(
+				`[peer-bus STEER] Urgent message(s) received mid-turn:\n\n${lines}\n\nAdjust your plan or reply with peer_send({ to: "<sender>", reply_to: <id>, text: "..." }).`,
+			);
+			const mode = options.steerMode ?? resolveClaudeSteerMode();
+			if (mode === "deny" && !isPeerBusToolName(input.tool_name)) {
+				shouldDeny = true;
+			}
+		}
+	}
 
-	if (mode === "deny" && !isPeerBusToolName(input.tool_name)) {
+	// 2. Zero-DB advisory file reservation collision check for Edit/Write/MultiEdit/apply_patch
+	const editedPaths = extractEditedPathsFromToolInput(input.tool_name, input.tool_input);
+	if (editedPaths.length > 0) {
+		const cwd = input.cwd?.trim() || env.CLAUDE_PROJECT_DIR?.trim() || process.cwd();
+		const callerBusId = `claude:${sessionId}`;
+		const enforceLock = /^enforce|deny|strict$/i.test(env.PEER_BUS_RESERVATION_MODE ?? "");
+		for (const filePath of editedPaths) {
+			const hit = checkLocalReservationCollision(filePath, cwd, callerBusId, stateDir);
+			if (hit) {
+				const until = hit.expires_at ? ` (expires ${hit.expires_at})` : " (waiting_human)";
+				advisories.push(
+					`[peer-bus ADVISORY LOCK] '${filePath}' overlaps active exclusive reservation by ${hit.holder_name} (task #${hit.task_id}${until}, paths: ${hit.paths.join(", ")}). Coordinate via peer_send({ to: "${hit.holder_name}", ... }) before editing.`,
+				);
+				if (enforceLock) shouldDeny = true;
+				break;
+			}
+		}
+	}
+
+	if (advisories.length === 0) return {};
+	const banner = advisories.join("\n\n");
+
+	if (shouldDeny) {
 		return {
 			hookSpecificOutput: {
 				hookEventName: "PreToolUse",
@@ -575,8 +637,12 @@ export async function handleClaudeHookEvent(
 
 	const ownsStore = !options.store;
 	const store = options.store ?? createStore(options.storeConfig ?? {});
+	const envMeta = detectEnvironmentMeta(cwd, env);
 	try {
-		await store.migrate();
+		// On Postgres, avoid running schema checks/DDL on hot-path hooks; SessionStart (and local sqlite/md) still ensures readiness.
+		if (store.kind !== "postgres" || eventName === "SessionStart") {
+			await store.migrate();
+		}
 
 		const existingState = readJsonSafe<ClaudeSessionState>(sessionStatePath(sessionId, stateDir));
 		const currentLabel = existingState?.label ?? null;
@@ -605,7 +671,7 @@ export async function handleClaudeHookEvent(
 		};
 
 		if (eventName === "SessionStart") {
-			await store.heartbeat(identity, { status: "idle", label: currentLabel });
+			await store.heartbeat(identity, { status: "idle", label: currentLabel, meta: envMeta });
 			await store.initCursor(CLAUDE_READER, identity.id);
 			saveSessionState(currentLabel);
 			if (options.spawnWatcher) {
@@ -652,17 +718,22 @@ export async function handleClaudeHookEvent(
 				return {};
 			}
 
-			// Drain all steers + urgent ask/steer items from pending (leave passive notes in pending for next prompt)
+			// Drain all steers + urgent ask/steer items from pending (leave passive notes & loop-guarded items in pending for next prompt)
 			const urgent: SpoolMessage[] = [
 				...drainSpoolMessages(baseDir, "steer", sessionId),
-				...drainSpoolMessages(baseDir, "pending", sessionId, (m) => m.kind === "ask" || m.kind === "steer"),
+				...drainSpoolMessages(
+					baseDir,
+					"pending",
+					sessionId,
+					(m) => !m.suppress_wake && (m.kind === "ask" || m.kind === "steer"),
+				),
 			];
 			await store.initCursor(CLAUDE_READER, identity.id);
 			const polled = await store.poll(CLAUDE_READER, identity.id, 25);
 			const notes: SpoolMessage[] = [];
 			for (const row of polled) {
 				const sp = toSpoolMessage(row, identity.id);
-				if (row.kind === "ask" || row.kind === "steer") urgent.push(sp);
+				if (!sp.suppress_wake && (row.kind === "ask" || row.kind === "steer")) urgent.push(sp);
 				else notes.push(sp);
 			}
 			if (notes.length > 0) enqueueSpoolMessages(baseDir, "pending", sessionId, notes);
@@ -753,7 +824,7 @@ export async function claudeWatchTick(
 	const pending: SpoolMessage[] = [];
 	for (const row of rows) {
 		const sp = toSpoolMessage(row, identity.id);
-		if (row.kind === "steer") steers.push(sp);
+		if (row.kind === "steer" && !sp.suppress_wake) steers.push(sp);
 		else pending.push(sp);
 	}
 	if (steers.length > 0) enqueueSpoolMessages(baseDir, "steer", sessionId, steers);

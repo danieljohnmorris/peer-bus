@@ -29,29 +29,55 @@ import {
 	validateAttachmentMetaList,
 } from "../attachments.ts";
 import {
+	extractTaskReservation,
+	findReservationConflicts,
+	formatReservationConflictError,
+	normalizeRepoKey,
+	normalizeReservationPaths,
+	type TaskReservationMeta,
+} from "../reservations.ts";
+import {
+	computeBriefHash,
+	enforceTaskApprovalGuards,
+	evaluateBriefEdit,
+	extractPendingBriefEdit,
+	extractTaskBrief,
+	inferTrustZone,
+	type PendingBriefEdit,
+	type TaskBriefMeta,
+} from "../security.ts";
+import {
 	BusError,
 	KINDS,
 	alive,
 	applyLabelMutation,
+	applySessionProfilePatch,
 	canonicalIso,
 	channelMatchesPrefix,
 	channelMatchesSubscription,
 	clampLeaseSeconds,
 	eventMatchesTypes,
 	eventVisibleTo,
+	extractSessionChannels,
+	extractSessionProfile,
 	extractTaskApproval,
 	isLeaseActive,
 	labelsMatch,
+	localHost,
 	messageMatchesFilter,
 	normalizeChannel,
 	normalizeChannelList,
 	normalizeLabels,
 	normalizeReaction,
+	normalizeSeat,
 	parseChannelRef,
 	pidAlive,
 	resolveDeliverAtIso,
 	sanitizeMetaForEvent,
+	sessionMatchesRole,
+	sessionMatchesSeat,
 	sleep,
+	sortSessionsForAnycast,
 	taskEffectiveState,
 	taskMatchesFilter,
 	validateApprovalReason,
@@ -81,16 +107,19 @@ import {
 	type PruneReport,
 	type ReactionRow,
 	type RejectTaskOptions,
+	type ReserveTaskOptions,
 	type ScheduleMessageOptions,
 	type ScheduledMessageRow,
 	type ScheduledStatus,
 	type SendOptions,
 	type SendResult,
+	type SessionProfilePatch,
 	type SessionRow,
 	type TaskApprovalMeta,
 	type TaskRow,
 	type TaskStatus,
 	type UpdateMessageLabelsOptions,
+	type UpdateTaskOptions,
 } from "./types.ts";
 
 interface StoredSession {
@@ -108,6 +137,7 @@ interface StoredSession {
 	started_at: string;
 	last_seen: string;
 	channels?: string[] | null;
+	meta?: Record<string, unknown>;
 }
 
 interface StoredCursor {
@@ -177,7 +207,22 @@ async function withFileLock<T>(filePath: string, fn: () => Promise<T> | T): Prom
 function toSessionRow(raw: StoredSession, nowMs = Date.now()): SessionRow {
 	const seenMs = Date.parse(raw.last_seen);
 	const age_seconds = Number.isFinite(seenMs) ? Math.max(0, Math.floor((nowMs - seenMs) / 1000)) : 0;
-	return { ...raw, agent: raw.agent ?? null, channels: raw.channels ?? null, age_seconds };
+	const metaObj = raw.meta && typeof raw.meta === "object" && !Array.isArray(raw.meta) ? raw.meta : {};
+	const profile = extractSessionProfile(metaObj);
+	const channels = raw.channels ?? extractSessionChannels(metaObj);
+	return {
+		...raw,
+		agent: raw.agent ?? null,
+		channels,
+		role: profile.role,
+		capabilities: profile.capabilities,
+		seat: profile.seat,
+		repo: profile.repo,
+		branch: profile.branch,
+		rex_block: profile.rex_block,
+		meta: metaObj,
+		age_seconds,
+	};
 }
 
 function serializeSessions(sessions: StoredSession[]): string {
@@ -816,6 +861,7 @@ export class MarkdownBusStore implements BusStore {
 					started_at: prev.started_at,
 					last_seen: now,
 					channels: prev.channels ?? null,
+					meta: options.meta && Object.keys(options.meta).length > 0 ? { ...(prev.meta ?? {}), ...options.meta } : (prev.meta ?? {}),
 				};
 			} else {
 				const nextStatus = options.status ?? "idle";
@@ -835,6 +881,7 @@ export class MarkdownBusStore implements BusStore {
 					started_at: now,
 					last_seen: now,
 					channels: null,
+					meta: options.meta ? { ...options.meta } : {},
 				});
 			}
 			this.writeSessions(sessions);
@@ -889,6 +936,33 @@ export class MarkdownBusStore implements BusStore {
 		});
 	}
 
+	async setSessionProfile(sessionId: string, patch: SessionProfilePatch): Promise<SessionRow | null> {
+		const seatToClaim = patch.seat !== undefined ? normalizeSeat(patch.seat) : undefined;
+		return await withFileLock(this.sessionsFile, () => {
+			const sessions = this.readSessions();
+			const target = sessions.find((s) => s.id === sessionId);
+			if (!target) return null;
+			const nextMeta = applySessionProfilePatch(target.meta ?? {}, patch);
+			if (seatToClaim) {
+				for (const other of sessions) {
+					if (other.id === sessionId) continue;
+					const otherMeta = other.meta ?? {};
+					if (typeof otherMeta.seat === "string" && otherMeta.seat.toLowerCase() === seatToClaim) {
+						if ((!target.channels || target.channels.length === 0) && other.channels && other.channels.length > 0) {
+							target.channels = [...other.channels];
+						}
+						delete otherMeta.seat;
+						other.meta = otherMeta;
+					}
+				}
+			}
+			target.meta = nextMeta;
+			target.last_seen = canonicalIso();
+			this.writeSessions(sessions);
+			return toSessionRow(target);
+		});
+	}
+
 	async listSessions(limit = 40): Promise<SessionRow[]> {
 		const now = Date.now();
 		return this.readSessions()
@@ -904,7 +978,19 @@ export class MarkdownBusStore implements BusStore {
 		const now = Date.now();
 		const lower = ref.toLowerCase();
 		const hostRef = /^host:(.+)$/i.exec(ref);
+		const roleRef = /^role:(.+)$/i.exec(ref);
+		const seatRef = /^seat:(.+)$/i.exec(ref);
 		const sessions = this.readSessions();
+		if (roleRef || seatRef) {
+			const liveRows = sessions.map((row) => toSessionRow(row, now)).filter(alive);
+			if (roleRef) {
+				return sortSessionsForAnycast(
+					liveRows.filter((row) => sessionMatchesRole(row, roleRef[1]!)),
+					roleRef[1]!,
+				);
+			}
+			return liveRows.filter((row) => sessionMatchesSeat(row, seatRef![1]!));
+		}
 		let matched: StoredSession[];
 		if (hostRef) {
 			const h = hostRef[1]!.toLowerCase();
@@ -1006,6 +1092,30 @@ export class MarkdownBusStore implements BusStore {
 			if (!other) throw new Error("peer-bus: no previous counterpart to reply to");
 			target = other.id;
 			recipients = [{ id: other.id, name: other.name, host: "" }];
+		} else if (/^role:(.+)$/i.test(ref)) {
+			const roleQuery = ref.slice("role:".length).trim();
+			const candidates = (await this.findSessions(ref)).filter((s) => s.id !== me.id);
+			const chosen = candidates[0];
+			if (!chosen) {
+				const roster = await this.listSessions(10);
+				throw new Error(
+					`peer-bus: no live peer matches role '${roleQuery}'. Roster: ${roster.map((s) => s.name).join(", ") || "(empty)"}`,
+				);
+			}
+			target = chosen.id;
+			recipients = [{ id: chosen.id, name: chosen.name, host: chosen.host }];
+		} else if (/^seat:(.+)$/i.test(ref)) {
+			const seatQuery = ref.slice("seat:".length).trim();
+			const candidates = await this.findSessions(ref);
+			const chosen = candidates[0];
+			if (!chosen) {
+				const roster = await this.listSessions(10);
+				throw new Error(
+					`peer-bus: no live peer holds seat '${seatQuery}'. Roster: ${roster.map((s) => s.name).join(", ") || "(empty)"}`,
+				);
+			}
+			target = chosen.id;
+			recipients = [{ id: chosen.id, name: chosen.name, host: chosen.host }];
 		} else {
 			const matches = await this.findSessions(ref);
 			const exact = matches.filter((s) => s.id === ref || s.name.toLowerCase() === ref.toLowerCase());
@@ -1036,16 +1146,15 @@ export class MarkdownBusStore implements BusStore {
 		if (cleanData !== undefined) meta.data = cleanData;
 		else delete meta.data;
 		const rawAtts = options.attachments && options.attachments.length > 0 ? options.attachments : meta.attachments;
-		if (rawAtts !== undefined) {
-			const validated = validateAttachmentMetaList(rawAtts);
-			if (validated.length > 0) {
-				meta.attachments = this.persistAttachmentBlobs(validated);
-			} else {
-				delete meta.attachments;
-			}
+		const validatedAtts = rawAtts !== undefined ? validateAttachmentMetaList(rawAtts) : undefined;
+		if (validatedAtts !== undefined && validatedAtts.length === 0) {
+			delete meta.attachments;
 		}
 
 		const created = await withFileLock(this.messagesFile, () => {
+			if (validatedAtts && validatedAtts.length > 0) {
+				meta.attachments = this.persistAttachmentBlobs(validatedAtts);
+			}
 			const messages = this.readMessages();
 			const nextId = messages.reduce((max, m) => Math.max(max, m.id), 0) + 1;
 			const row: MessageRow = {
@@ -1380,7 +1489,20 @@ export class MarkdownBusStore implements BusStore {
 		const channel = normalizeChannel(options.channel);
 		const labels = normalizeLabels(options.labels);
 		const needs = validateNeedsInput(options.needs);
-		const meta = options.meta && typeof options.meta === "object" && !Array.isArray(options.meta) ? options.meta : {};
+		const meta: Record<string, unknown> =
+			options.meta && typeof options.meta === "object" && !Array.isArray(options.meta) ? { ...options.meta } : {};
+		meta.brief = {
+			sha256: computeBriefHash(title, body),
+			rev: 1,
+			original_author_id: me.id,
+		} satisfies TaskBriefMeta;
+		if (options.paths && options.paths.length > 0) {
+			meta.reservation = {
+				repo: normalizeRepoKey(options.repo),
+				paths: normalizeReservationPaths(options.paths),
+				exclusive: options.exclusive !== false,
+			} satisfies TaskReservationMeta;
+		}
 		const now = canonicalIso();
 
 		const created = await withFileLock(this.tasksFile, () => {
@@ -1422,6 +1544,163 @@ export class MarkdownBusStore implements BusStore {
 			channel: created.channel,
 			actor: me,
 			payload: { id: created.id, title: created.title, status: created.status, epoch: created.epoch, needs: created.needs },
+		});
+		return created;
+	}
+
+	async updateTask(
+		id: number,
+		me: { id: string; name: string; host?: string | null; agent?: string | null },
+		options: UpdateTaskOptions,
+	): Promise<TaskRow> {
+		const nowMs = options.nowMs ?? Date.now();
+		const nowIso = canonicalIso(nowMs);
+		const trust = inferTrustZone(me, localHost(), options.trust);
+		let heldReasons: string[] | null = null;
+		let heldPrompt: string | null = null;
+		let nextRev = 1;
+		const updated = await withFileLock(this.tasksFile, () => {
+			const tasks = this.readTasks();
+			const task = tasks.find((t) => t.id === id);
+			if (!task) throw new BusError("task_not_found", `task #${id} not found`);
+			if (task.status === "completed" || task.status === "failed" || task.status === "cancelled" || task.status === "waiting_human") {
+				throw new BusError("invalid_state", `task #${id} cannot be edited while ${task.status}`);
+			}
+			const nextTitle =
+				options.title !== undefined && options.title !== null ? validateTaskTitle(options.title) : task.title;
+			const nextBody = options.body !== undefined && options.body !== null ? options.body.trim() : task.body;
+			const evaluation = evaluateBriefEdit(task, me, nextTitle, nextBody, trust);
+
+			if (evaluation.mustHold) {
+				const pending: PendingBriefEdit = {
+					title: nextTitle,
+					body: nextBody,
+					sha256: computeBriefHash(nextTitle, nextBody),
+					editor_id: me.id,
+					editor_name: me.name,
+					editor_trust: trust,
+					edited_at: nowIso,
+					prev_status: task.status === "claimed" ? "claimed" : "open",
+					reasons: evaluation.reasons,
+					...(evaluation.injectionFindings.length > 0 ? { injection_findings: evaluation.injectionFindings } : {}),
+				};
+				heldReasons = evaluation.reasons;
+				heldPrompt = `Brief edit by ${me.name} auto-blocked (${evaluation.reasons.join("; ")}) — approve to apply or reject to keep original brief`;
+				const approval: TaskApprovalMeta = {
+					prompt: heldPrompt,
+					requested_at: nowIso,
+					requested_by_id: me.id,
+					requested_by_name: me.name,
+					required_policy: "human_only",
+				};
+				task.status = "waiting_human";
+				task.lease_expires_at = null;
+				task.epoch += 1;
+				task.meta = { ...task.meta, pending_brief_edit: pending, approval };
+				task.updated_at = nowIso;
+				this.writeTasks(tasks);
+				return { ...task };
+			}
+
+			const prevBrief = extractTaskBrief(task.meta);
+			nextRev = (prevBrief?.rev ?? 1) + 1;
+			const nextBrief: TaskBriefMeta = {
+				sha256: computeBriefHash(nextTitle, nextBody),
+				rev: nextRev,
+				original_author_id: prevBrief?.original_author_id || task.created_by_id,
+			};
+			task.title = nextTitle;
+			task.body = nextBody;
+			task.meta = { ...task.meta, brief: nextBrief };
+			task.updated_at = nowIso;
+			this.writeTasks(tasks);
+			return { ...task };
+		});
+		if (heldReasons) {
+			await this.appendEvent({
+				ts: nowIso,
+				type: "task.held",
+				entityId: updated.id,
+				channel: updated.channel,
+				actor: me,
+				payload: {
+					id: updated.id,
+					title: updated.title,
+					status: "waiting_human",
+					epoch: updated.epoch,
+					prompt: heldPrompt,
+					reasons: heldReasons,
+				},
+			});
+		} else {
+			await this.appendEvent({
+				ts: nowIso,
+				type: "task.updated",
+				entityId: updated.id,
+				channel: updated.channel,
+				actor: me,
+				payload: { id: updated.id, title: updated.title, status: updated.status, rev: nextRev },
+			});
+		}
+		return updated;
+	}
+
+	async reserveTask(me: { id: string; name: string }, options: ReserveTaskOptions): Promise<TaskRow> {
+		const paths = normalizeReservationPaths(options.paths);
+		if (paths.length === 0) {
+			throw new BusError("validation_error", "reserve requires at least one repo-relative path");
+		}
+		const reservation: TaskReservationMeta = {
+			repo: normalizeRepoKey(options.repo),
+			paths,
+			exclusive: options.exclusive !== false,
+		};
+		const title = validateTaskTitle(options.title?.trim() || `Reserve ${paths.slice(0, 3).join(", ")}${paths.length > 3 ? ` (+${paths.length - 3})` : ""}`);
+		const body = (options.body ?? "").trim();
+		const channel = normalizeChannel(options.channel);
+		const labels = normalizeLabels(options.labels);
+		const leaseSec = clampLeaseSeconds(options.leaseSeconds);
+		const nowMs = options.nowMs ?? Date.now();
+		const nowIso = canonicalIso(nowMs);
+		const expiresIso = canonicalIso(nowMs + leaseSec * 1000);
+
+		const created = await withFileLock(this.tasksFile, () => {
+			const tasks = this.readTasks();
+			const conflicts = findReservationConflicts(tasks, reservation, me.id, nowMs);
+			if (conflicts.length > 0) {
+				throw new BusError("conflict", formatReservationConflictError(conflicts));
+			}
+			const nextId = tasks.reduce((max, t) => Math.max(max, t.id), 0) + 1;
+			const row: TaskRow = {
+				id: nextId,
+				ts: nowIso,
+				updated_at: nowIso,
+				title,
+				body,
+				channel,
+				labels,
+				status: "claimed",
+				created_by_id: me.id,
+				created_by_name: me.name,
+				claimed_by_id: me.id,
+				claimed_by_name: me.name,
+				lease_expires_at: expiresIso,
+				epoch: 1,
+				needs: [],
+				result: null,
+				meta: { reservation },
+			};
+			tasks.push(row);
+			this.writeTasks(tasks);
+			return row;
+		});
+		await this.appendEvent({
+			ts: nowIso,
+			type: "task.claimed",
+			entityId: created.id,
+			channel: created.channel,
+			actor: me,
+			payload: { id: created.id, title: created.title, status: created.status, epoch: created.epoch, reservation },
 		});
 		return created;
 	}
@@ -1486,12 +1765,31 @@ export class MarkdownBusStore implements BusStore {
 				if (!candidate) return null;
 			}
 
+			const explicitReservation: TaskReservationMeta | null =
+				options.paths && options.paths.length > 0
+					? {
+							repo: normalizeRepoKey(options.repo),
+							paths: normalizeReservationPaths(options.paths),
+							exclusive: options.exclusive !== false,
+						}
+					: null;
+			const effectiveReservation = explicitReservation ?? extractTaskReservation(candidate.meta);
+			if (effectiveReservation) {
+				const conflicts = findReservationConflicts(tasks, effectiveReservation, me.id, nowMs, candidate.id);
+				if (conflicts.length > 0) {
+					throw new BusError("conflict", formatReservationConflictError(conflicts));
+				}
+			}
+
 			candidate.status = "claimed";
 			candidate.claimed_by_id = me.id;
 			candidate.claimed_by_name = me.name;
 			candidate.lease_expires_at = expiresIso;
 			candidate.epoch += 1;
 			candidate.updated_at = nowIso;
+			if (explicitReservation) {
+				candidate.meta = { ...candidate.meta, reservation: explicitReservation };
+			}
 			this.writeTasks(tasks);
 			return { ...candidate };
 		});
@@ -1679,16 +1977,28 @@ export class MarkdownBusStore implements BusStore {
 				throw new BusError("invalid_state", `task #${id} is ${task.status}, not waiting_human`);
 			}
 			const prev = extractTaskApproval(task.meta);
+			const pendingEdit = extractPendingBriefEdit(task.meta);
 			const ownerId = task.claimed_by_id ?? prev?.requested_by_id ?? null;
 			const ownerName = task.claimed_by_name ?? prev?.requested_by_name ?? null;
 			if (ownerId && me.id === ownerId && !options.force) {
 				throw new BusError("permission_denied", `task #${id} cannot be self-approved by ${me.name}`);
 			}
+			enforceTaskApprovalGuards({
+				task,
+				prevApproval: prev,
+				actor: me,
+				ownerId,
+				allTasks: tasks,
+				force: options.force,
+				nowMs,
+				action: "approve",
+			});
 			const approval: TaskApprovalMeta = {
 				prompt: prev?.prompt ?? "",
 				requested_at: prev?.requested_at ?? task.updated_at,
 				requested_by_id: prev?.requested_by_id ?? ownerId ?? "",
 				requested_by_name: prev?.requested_by_name ?? ownerName ?? "",
+				...(prev?.required_policy ? { required_policy: prev.required_policy } : {}),
 				decision: "approved",
 				decided_at: nowIso,
 				decided_by_id: me.id,
@@ -1696,12 +2006,36 @@ export class MarkdownBusStore implements BusStore {
 				decided_by_agent: me.agent ?? null,
 				note,
 			};
-			task.status = "claimed";
-			task.claimed_by_id = ownerId;
-			task.claimed_by_name = ownerName;
-			task.lease_expires_at = expiresIso;
+			const nextMeta: Record<string, unknown> = { ...task.meta, approval };
+			if (pendingEdit) {
+				const prevBrief = extractTaskBrief(task.meta);
+				task.title = pendingEdit.title;
+				task.body = pendingEdit.body;
+				nextMeta.brief = {
+					sha256: pendingEdit.sha256,
+					rev: (prevBrief?.rev ?? 1) + 1,
+					original_author_id: prevBrief?.original_author_id || task.created_by_id,
+				} satisfies TaskBriefMeta;
+				delete nextMeta.pending_brief_edit;
+				if (pendingEdit.prev_status === "open" && !task.claimed_by_id) {
+					task.status = "open";
+					task.claimed_by_id = null;
+					task.claimed_by_name = null;
+					task.lease_expires_at = null;
+				} else {
+					task.status = "claimed";
+					task.claimed_by_id = ownerId;
+					task.claimed_by_name = ownerName;
+					task.lease_expires_at = expiresIso;
+				}
+			} else {
+				task.status = "claimed";
+				task.claimed_by_id = ownerId;
+				task.claimed_by_name = ownerName;
+				task.lease_expires_at = expiresIso;
+			}
 			task.epoch += 1;
-			task.meta = { ...task.meta, approval };
+			task.meta = nextMeta;
 			task.updated_at = nowIso;
 			this.writeTasks(tasks);
 			return { ...task };
@@ -1734,16 +2068,28 @@ export class MarkdownBusStore implements BusStore {
 				throw new BusError("invalid_state", `task #${id} is ${task.status}, not waiting_human`);
 			}
 			const prev = extractTaskApproval(task.meta);
+			const pendingEdit = extractPendingBriefEdit(task.meta);
 			const ownerId = task.claimed_by_id ?? prev?.requested_by_id ?? null;
 			const ownerName = task.claimed_by_name ?? prev?.requested_by_name ?? null;
 			if (ownerId && me.id === ownerId && !options.force) {
 				throw new BusError("permission_denied", `task #${id} cannot be self-rejected by ${me.name}`);
 			}
+			enforceTaskApprovalGuards({
+				task,
+				prevApproval: prev,
+				actor: me,
+				ownerId,
+				allTasks: tasks,
+				force: options.force,
+				nowMs,
+				action: "reject",
+			});
 			const approval: TaskApprovalMeta = {
 				prompt: prev?.prompt ?? "",
 				requested_at: prev?.requested_at ?? task.updated_at,
 				requested_by_id: prev?.requested_by_id ?? ownerId ?? "",
 				requested_by_name: prev?.requested_by_name ?? ownerName ?? "",
+				...(prev?.required_policy ? { required_policy: prev.required_policy } : {}),
 				decision: "rejected",
 				decided_at: nowIso,
 				decided_by_id: me.id,
@@ -1751,10 +2097,13 @@ export class MarkdownBusStore implements BusStore {
 				decided_by_agent: me.agent ?? null,
 				note,
 			};
+			const nextMeta: Record<string, unknown> = { ...task.meta, approval };
+			delete nextMeta.pending_brief_edit;
 			task.epoch += 1;
-			task.meta = { ...task.meta, approval };
+			task.meta = nextMeta;
 			task.updated_at = nowIso;
-			if (reopen) {
+			const restoreOpen = reopen || Boolean(pendingEdit && pendingEdit.prev_status === "open" && !task.claimed_by_id);
+			if (restoreOpen) {
 				task.status = "open";
 				task.claimed_by_id = null;
 				task.claimed_by_name = null;
@@ -1886,13 +2235,16 @@ export class MarkdownBusStore implements BusStore {
 		const cleanData = validateMessageData(options.data !== undefined ? options.data : schedMeta.data);
 		if (cleanData !== undefined) schedMeta.data = cleanData;
 		else delete schedMeta.data;
-		if (schedMeta.attachments !== undefined) {
-			const validated = validateAttachmentMetaList(schedMeta.attachments);
-			if (validated.length > 0) schedMeta.attachments = this.persistAttachmentBlobs(validated);
-			else delete schedMeta.attachments;
+		const validatedSchedAtts =
+			schedMeta.attachments !== undefined ? validateAttachmentMetaList(schedMeta.attachments) : undefined;
+		if (validatedSchedAtts !== undefined && validatedSchedAtts.length === 0) {
+			delete schedMeta.attachments;
 		}
 
 		return await withFileLock(this.scheduledFile, () => {
+			if (validatedSchedAtts && validatedSchedAtts.length > 0) {
+				schedMeta.attachments = this.persistAttachmentBlobs(validatedSchedAtts);
+			}
 			const items = this.readScheduled();
 			const nextId = items.reduce((max, s) => Math.max(max, s.id), 0) + 1;
 			const row: ScheduledMessageRow = {
@@ -2072,24 +2424,70 @@ export class MarkdownBusStore implements BusStore {
 
 	async pruneAll(days = 14): Promise<PruneReport> {
 		const cutoffMs = Date.now() - days * 86400 * 1000;
-		const { removedMessages, keptMessageIds, referencedBlobs } = await withFileLock(this.messagesFile, () => {
-			const messages = this.readMessages();
-			const kept = messages.filter((m) => Date.parse(m.ts) >= cutoffMs);
-			const removed = messages.length - kept.length;
-			if (removed > 0) this.writeMessages(kept);
-			const refs = new Set<string>();
-			for (const m of kept) {
-				for (const att of extractAttachmentsFromMeta(m.meta)) {
-					if (att.blob_ref) refs.add(att.blob_ref);
-					if (att.sha256) refs.add(att.sha256);
-				}
-			}
-			return {
-				removedMessages: removed,
-				keptMessageIds: new Set(kept.map((m) => m.id)),
-				referencedBlobs: refs,
-			};
-		});
+		// Follow the strict lock hierarchy (scheduledFile -> messagesFile) so attachment blob GC
+		// cannot race against concurrent send() or scheduleMessage() writes.
+		const { removedMessages, removedScheduled, removedBlobs, keptMessageIds } = await withFileLock(
+			this.scheduledFile,
+			async () =>
+				await withFileLock(this.messagesFile, () => {
+					const messages = this.readMessages();
+					// Protect pinned blackboard messages (`labels.pin` set) from routine age-based pruning
+					const keptMsgs = messages.filter(
+						(m) =>
+							Date.parse(m.ts) >= cutoffMs ||
+							Boolean(m.labels?.pin && m.labels.pin.trim() && m.labels.pin.trim().toLowerCase() !== "false"),
+					);
+					const rmMsgs = messages.length - keptMsgs.length;
+					if (rmMsgs > 0) this.writeMessages(keptMsgs);
+
+					const refs = new Set<string>();
+					for (const m of keptMsgs) {
+						for (const att of extractAttachmentsFromMeta(m.meta)) {
+							if (att.blob_ref) refs.add(att.blob_ref);
+							if (att.sha256) refs.add(att.sha256);
+						}
+					}
+
+					const items = this.readScheduled();
+					const keptSched = items.filter(
+						(s) =>
+							!(
+								(s.status === "delivered" || s.status === "cancelled" || s.status === "failed") &&
+								Date.parse(s.deliver_at) < cutoffMs
+							),
+					);
+					const rmSched = items.length - keptSched.length;
+					if (rmSched > 0) this.writeScheduled(keptSched);
+					for (const s of keptSched) {
+						for (const att of extractAttachmentsFromMeta(s.meta)) {
+							if (att.blob_ref) refs.add(att.blob_ref);
+							if (att.sha256) refs.add(att.sha256);
+						}
+					}
+
+					let rmBlobs = 0;
+					if (existsSync(this.attachmentsDir)) {
+						for (const entry of readdirSync(this.attachmentsDir)) {
+							if (!SHA256_HEX_RE.test(entry)) continue;
+							if (!refs.has(entry)) {
+								try {
+									rmSync(join(this.attachmentsDir, entry), { force: true });
+									rmBlobs++;
+								} catch {
+									// best effort
+								}
+							}
+						}
+					}
+
+					return {
+						removedMessages: rmMsgs,
+						removedScheduled: rmSched,
+						removedBlobs: rmBlobs,
+						keptMessageIds: new Set(keptMsgs.map((m) => m.id)),
+					};
+				}),
+		);
 		const removedReactions = await withFileLock(this.reactionsFile, () => {
 			const reactions = this.readReactions();
 			const kept = reactions.filter((r) => keptMessageIds.has(r.message_id));
@@ -2115,39 +2513,6 @@ export class MarkdownBusStore implements BusStore {
 			if (removed > 0) this.writeTasks(kept);
 			return removed;
 		});
-		const removedScheduled = await withFileLock(this.scheduledFile, () => {
-			const items = this.readScheduled();
-			const kept = items.filter(
-				(s) =>
-					!(
-						(s.status === "delivered" || s.status === "cancelled" || s.status === "failed") &&
-						Date.parse(s.deliver_at) < cutoffMs
-					),
-			);
-			const removed = items.length - kept.length;
-			if (removed > 0) this.writeScheduled(kept);
-			for (const s of kept) {
-				for (const att of extractAttachmentsFromMeta(s.meta)) {
-					if (att.blob_ref) referencedBlobs.add(att.blob_ref);
-					if (att.sha256) referencedBlobs.add(att.sha256);
-				}
-			}
-			return removed;
-		});
-		let removedBlobs = 0;
-		if (existsSync(this.attachmentsDir)) {
-			for (const entry of readdirSync(this.attachmentsDir)) {
-				if (!SHA256_HEX_RE.test(entry)) continue;
-				if (!referencedBlobs.has(entry)) {
-					try {
-						rmSync(join(this.attachmentsDir, entry), { force: true });
-						removedBlobs++;
-					} catch {
-						// best effort
-					}
-				}
-			}
-		}
 		const removedEvents = await withFileLock(this.eventsFile, () => {
 			if (!existsSync(this.eventsFile)) return 0;
 			const lines = readFileSync(this.eventsFile, "utf8")

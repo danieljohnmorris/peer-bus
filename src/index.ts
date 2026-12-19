@@ -14,11 +14,8 @@
  *      conversation as an internal message, so the agent sees the peer and can
  *      answer without the human relaying anything;
  *   3. exposes `peer_sessions`, `peer_send`, `peer_ask`, `peer_receive`,
- *      `peer_label`, `peer_watch`;
- *   4. exposes the knowledge base as tools too — `kb_search`, `kb_show`,
- *      `kb_write` and `kb_delete` from `./kb.ts` — so reading and writing a note
- *      is a tool call, not a shell pipeline;
- *   5. adds `/peers` for the human.
+ *      `peer_label`, `peer_tasks`, `peer_schedule`, `peer_react`, `peer_watch`;
+ *   4. adds `/peers` and `/tasks` for the human.
  *
  * Delivery is deliberately non-interrupting: an inbound message is injected as
  * an internal message, never as a user prompt, so it does not look like you
@@ -152,40 +149,58 @@ function startDaemon(): void {
 	}
 }
 
+const ACTIVITY_BOILERPLATE_RE =
+	/^(?:complete assignment thoroughly:?|\[wait interrupted[^\]]*\]|#+\s*(?:target|task|assignment|instructions|context)\s*:?|---+)$/i;
+
 const firstLine = (text: string, max = 140): string => {
-	const line =
-		text
-			.split("\n")
-			.map((candidate) => candidate.trim())
-			.find((candidate) => candidate.length > 0) ?? "";
-	return line.length > max ? `${line.slice(0, max - 1)}…` : line;
+	const candidates = text
+		.split("\n")
+		.map((candidate) => candidate.trim())
+		.filter((candidate) => candidate.length > 0);
+	const substantive =
+		candidates.find((candidate) => !ACTIVITY_BOILERPLATE_RE.test(candidate)) ?? candidates[0] ?? "";
+	return substantive.length > max ? `${substantive.slice(0, max - 1)}…` : substantive;
 };
 
-/**
- * What the session is working on, derived from its own transcript: the newest
- * human message, clipped. Read defensively — this reaches into entries the SDK
- * marks as opaque, so every field is guarded rather than asserted.
- */
-function deriveActivity(entries: readonly unknown[]): string | null {
-	for (let i = entries.length - 1; i >= 0; i--) {
-		const entry = entries[i];
-		if (typeof entry !== "object" || entry === null) continue;
-		if (!("type" in entry) || entry.type !== "message") continue;
-		if (!("message" in entry)) continue;
-		const message = entry.message;
-		if (typeof message !== "object" || message === null) continue;
-		if (!("role" in message) || message.role !== "user") continue;
-		if (!("content" in message)) continue;
-		const content = message.content;
-		if (typeof content === "string") return firstLine(content);
-		if (!Array.isArray(content)) continue;
-		for (const part of content) {
-			if (typeof part !== "object" || part === null) continue;
-			if (!("type" in part) || part.type !== "text") continue;
-			if ("text" in part && typeof part.text === "string") return firstLine(part.text);
+function extractUserText(entry: unknown): string | null {
+	if (typeof entry !== "object" || entry === null) return null;
+	if (!("type" in entry) || entry.type !== "message") return null;
+	if (!("message" in entry)) return null;
+	const message = entry.message;
+	if (typeof message !== "object" || message === null) return null;
+	if (!("role" in message) || message.role !== "user") return null;
+	if (!("content" in message)) return null;
+	const content = message.content;
+	if (typeof content === "string") return firstLine(content) || null;
+	if (!Array.isArray(content)) return null;
+	for (const part of content) {
+		if (typeof part !== "object" || part === null) continue;
+		if (!("type" in part) || part.type !== "text") continue;
+		if ("text" in part && typeof part.text === "string") {
+			const line = firstLine(part.text);
+			if (line) return line;
 		}
 	}
 	return null;
+}
+
+/**
+ * What the session is working on, derived from its own transcript: the newest
+ * substantive human message, clipped. Skips boilerplate wrapper lines and tiny
+ * follow-ups ("..", "try again", "[Wait interrupted by message]") when an
+ * earlier substantive prompt exists. Read defensively — this reaches into
+ * entries the SDK marks as opaque, so every field is guarded rather than asserted.
+ */
+function deriveActivity(entries: readonly unknown[]): string | null {
+	let fallback: string | null = null;
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const line = extractUserText(entries[i]);
+		if (!line) continue;
+		if (fallback === null) fallback = line;
+		if (ACTIVITY_BOILERPLATE_RE.test(line)) continue;
+		if (line.length >= 16) return line;
+	}
+	return fallback;
 }
 
 function modelLabel(ctx: ExtensionContext): string | null {
@@ -1272,7 +1287,7 @@ export default function peerBus(pi: ExtensionAPI, options: PeerBusExtensionOptio
 								"[peer-bus] You are on a shared message bus with other coding agent sessions.",
 								`On the bus now: ${names}.`,
 								"Talk to them with peer_send({ to, text, kind?, channel?, labels?, deliver_in_seconds?, attachments? }) — target a session, '#channel', or 'all'; 'note' informs, 'ask' asks a question, 'steer' redirects. peer_ask({ to, question }) blocks for a reply; peer_sessions() lists who is live; peer_receive({ channel?, thread_id?, labels?, search?, attachment_index? }) catches up; peer_label({ label?, channels? }) sets task/channel subscriptions; peer_tasks({ action }) coordinates claimable tasks; peer_schedule({ action }) manages deferred reminders; peer_react({ message_id, reaction, remove? }) sends non-waking acks without waking idle peers. Messages from peers arrive as [peer-bus …] injections — answer asks with peer_send({ to, reply_to }).",
-								"Use it for coordination between agents: handovers, questions, 'is the port free', 'what changed in X'. Don't spam; don't send secrets.",
+								"Use it for coordination between agents: handovers, questions, 'is the port free', 'what changed in X'. Keep peer chatter terse; write peer_label, approval prompts, and needs_human asks in 1 plain-English line for a human supervisor. Don't spam; don't send secrets.",
 							].join("\n"),
 							display: true,
 							attribution: "agent",
