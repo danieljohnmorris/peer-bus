@@ -31,19 +31,39 @@ function formatTable(header: string[], table: string[][]): string {
 	return [line(header), ...table.map(line)].join("\n");
 }
 
+export interface FormatRosterOptions {
+	reservationsBySession?: Record<string, string[]>;
+}
+
 /** Fixed-width roster. `meId` marks the calling session. */
-export function formatRoster(rows: SessionRow[], meId?: string): string {
+export function formatRoster(rows: SessionRow[], meId?: string, options?: FormatRosterOptions): string {
 	if (rows.length === 0) return "peer-bus: no sessions registered yet";
 	const header = ["name", "harness", "host", "model", "state", "seen", "doing"];
-	const table = rows.map((row) => [
-		row.id === meId ? `${row.name} *` : row.name,
-		row.agent ?? "-",
-		row.host,
-		row.model ?? "-",
-		row.status,
-		formatAge(row.age_seconds),
-		(row.label ?? row.activity ?? "").replace(/\s+/g, " "),
-	]);
+	const table = rows.map((row) => {
+		const tags: string[] = [];
+		if (row.role) tags.push(`role:${row.role}`);
+		if (row.seat) tags.push(`seat:${row.seat}`);
+		if (row.capabilities && row.capabilities.length > 0) tags.push(`caps:${row.capabilities.join(",")}`);
+		if (row.repo) tags.push(row.branch ? `${row.repo}@${row.branch}` : row.repo);
+		const locks = options?.reservationsBySession?.[row.id];
+		if (locks && locks.length > 0) tags.push(`locks:${locks.join(",")}`);
+		const doingBase = (row.label ?? row.activity ?? "").replace(/\s+/g, " ").trim();
+		const doing =
+			tags.length > 0
+				? doingBase
+					? `[${tags.join(" ")}] ${doingBase}`
+					: `[${tags.join(" ")}]`
+				: doingBase;
+		return [
+			row.id === meId ? `${row.name} *` : row.name,
+			row.agent ?? "-",
+			row.host,
+			row.model ?? "-",
+			row.status,
+			formatAge(row.age_seconds),
+			doing,
+		];
+	});
 	return formatTable(header, table);
 }
 

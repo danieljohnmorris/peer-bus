@@ -33,12 +33,15 @@ import {
 	KINDS,
 	alive,
 	applyLabelMutation,
+	applySessionProfilePatch,
 	canonicalIso,
 	channelMatchesPrefix,
 	channelMatchesSubscription,
 	clampLeaseSeconds,
 	eventMatchesTypes,
 	eventVisibleTo,
+	extractSessionChannels,
+	extractSessionProfile,
 	extractTaskApproval,
 	isLeaseActive,
 	labelsMatch,
@@ -47,11 +50,15 @@ import {
 	normalizeChannelList,
 	normalizeLabels,
 	normalizeReaction,
+	normalizeSeat,
 	parseChannelRef,
 	pidAlive,
 	resolveDeliverAtIso,
 	sanitizeMetaForEvent,
+	sessionMatchesRole,
+	sessionMatchesSeat,
 	sleep,
+	sortSessionsForAnycast,
 	taskEffectiveState,
 	taskMatchesFilter,
 	validateApprovalReason,
@@ -86,6 +93,7 @@ import {
 	type ScheduledStatus,
 	type SendOptions,
 	type SendResult,
+	type SessionProfilePatch,
 	type SessionRow,
 	type TaskApprovalMeta,
 	type TaskRow,
@@ -108,6 +116,7 @@ interface StoredSession {
 	started_at: string;
 	last_seen: string;
 	channels?: string[] | null;
+	meta?: Record<string, unknown>;
 }
 
 interface StoredCursor {
@@ -177,7 +186,22 @@ async function withFileLock<T>(filePath: string, fn: () => Promise<T> | T): Prom
 function toSessionRow(raw: StoredSession, nowMs = Date.now()): SessionRow {
 	const seenMs = Date.parse(raw.last_seen);
 	const age_seconds = Number.isFinite(seenMs) ? Math.max(0, Math.floor((nowMs - seenMs) / 1000)) : 0;
-	return { ...raw, agent: raw.agent ?? null, channels: raw.channels ?? null, age_seconds };
+	const metaObj = raw.meta && typeof raw.meta === "object" && !Array.isArray(raw.meta) ? raw.meta : {};
+	const profile = extractSessionProfile(metaObj);
+	const channels = raw.channels ?? extractSessionChannels(metaObj);
+	return {
+		...raw,
+		agent: raw.agent ?? null,
+		channels,
+		role: profile.role,
+		capabilities: profile.capabilities,
+		seat: profile.seat,
+		repo: profile.repo,
+		branch: profile.branch,
+		rex_block: profile.rex_block,
+		meta: metaObj,
+		age_seconds,
+	};
 }
 
 function serializeSessions(sessions: StoredSession[]): string {
@@ -816,6 +840,7 @@ export class MarkdownBusStore implements BusStore {
 					started_at: prev.started_at,
 					last_seen: now,
 					channels: prev.channels ?? null,
+					meta: options.meta && Object.keys(options.meta).length > 0 ? { ...(prev.meta ?? {}), ...options.meta } : (prev.meta ?? {}),
 				};
 			} else {
 				const nextStatus = options.status ?? "idle";
@@ -835,6 +860,7 @@ export class MarkdownBusStore implements BusStore {
 					started_at: now,
 					last_seen: now,
 					channels: null,
+					meta: options.meta ? { ...options.meta } : {},
 				});
 			}
 			this.writeSessions(sessions);
@@ -889,6 +915,33 @@ export class MarkdownBusStore implements BusStore {
 		});
 	}
 
+	async setSessionProfile(sessionId: string, patch: SessionProfilePatch): Promise<SessionRow | null> {
+		const seatToClaim = patch.seat !== undefined ? normalizeSeat(patch.seat) : undefined;
+		return await withFileLock(this.sessionsFile, () => {
+			const sessions = this.readSessions();
+			const target = sessions.find((s) => s.id === sessionId);
+			if (!target) return null;
+			const nextMeta = applySessionProfilePatch(target.meta ?? {}, patch);
+			if (seatToClaim) {
+				for (const other of sessions) {
+					if (other.id === sessionId) continue;
+					const otherMeta = other.meta ?? {};
+					if (typeof otherMeta.seat === "string" && otherMeta.seat.toLowerCase() === seatToClaim) {
+						if ((!target.channels || target.channels.length === 0) && other.channels && other.channels.length > 0) {
+							target.channels = [...other.channels];
+						}
+						delete otherMeta.seat;
+						other.meta = otherMeta;
+					}
+				}
+			}
+			target.meta = nextMeta;
+			target.last_seen = canonicalIso();
+			this.writeSessions(sessions);
+			return toSessionRow(target);
+		});
+	}
+
 	async listSessions(limit = 40): Promise<SessionRow[]> {
 		const now = Date.now();
 		return this.readSessions()
@@ -904,7 +957,19 @@ export class MarkdownBusStore implements BusStore {
 		const now = Date.now();
 		const lower = ref.toLowerCase();
 		const hostRef = /^host:(.+)$/i.exec(ref);
+		const roleRef = /^role:(.+)$/i.exec(ref);
+		const seatRef = /^seat:(.+)$/i.exec(ref);
 		const sessions = this.readSessions();
+		if (roleRef || seatRef) {
+			const liveRows = sessions.map((row) => toSessionRow(row, now)).filter(alive);
+			if (roleRef) {
+				return sortSessionsForAnycast(
+					liveRows.filter((row) => sessionMatchesRole(row, roleRef[1]!)),
+					roleRef[1]!,
+				);
+			}
+			return liveRows.filter((row) => sessionMatchesSeat(row, seatRef![1]!));
+		}
 		let matched: StoredSession[];
 		if (hostRef) {
 			const h = hostRef[1]!.toLowerCase();
@@ -1006,6 +1071,30 @@ export class MarkdownBusStore implements BusStore {
 			if (!other) throw new Error("peer-bus: no previous counterpart to reply to");
 			target = other.id;
 			recipients = [{ id: other.id, name: other.name, host: "" }];
+		} else if (/^role:(.+)$/i.test(ref)) {
+			const roleQuery = ref.slice("role:".length).trim();
+			const candidates = (await this.findSessions(ref)).filter((s) => s.id !== me.id);
+			const chosen = candidates[0];
+			if (!chosen) {
+				const roster = await this.listSessions(10);
+				throw new Error(
+					`peer-bus: no live peer matches role '${roleQuery}'. Roster: ${roster.map((s) => s.name).join(", ") || "(empty)"}`,
+				);
+			}
+			target = chosen.id;
+			recipients = [{ id: chosen.id, name: chosen.name, host: chosen.host }];
+		} else if (/^seat:(.+)$/i.test(ref)) {
+			const seatQuery = ref.slice("seat:".length).trim();
+			const candidates = await this.findSessions(ref);
+			const chosen = candidates[0];
+			if (!chosen) {
+				const roster = await this.listSessions(10);
+				throw new Error(
+					`peer-bus: no live peer holds seat '${seatQuery}'. Roster: ${roster.map((s) => s.name).join(", ") || "(empty)"}`,
+				);
+			}
+			target = chosen.id;
+			recipients = [{ id: chosen.id, name: chosen.name, host: chosen.host }];
 		} else {
 			const matches = await this.findSessions(ref);
 			const exact = matches.filter((s) => s.id === ref || s.name.toLowerCase() === ref.toLowerCase());

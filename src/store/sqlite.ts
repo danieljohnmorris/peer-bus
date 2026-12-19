@@ -16,6 +16,7 @@ import {
 	KINDS,
 	alive,
 	applyLabelMutation,
+	applySessionProfilePatch,
 	canonicalIso,
 	channelMatchesPrefix,
 	channelMatchesSubscription,
@@ -23,6 +24,7 @@ import {
 	eventMatchesTypes,
 	eventVisibleTo,
 	extractSessionChannels,
+	extractSessionProfile,
 	extractTaskApproval,
 	isLeaseActive,
 	labelsMatch,
@@ -31,10 +33,14 @@ import {
 	normalizeChannelList,
 	normalizeLabels,
 	normalizeReaction,
+	normalizeSeat,
 	parseChannelRef,
 	resolveDeliverAtIso,
 	sanitizeMetaForEvent,
+	sessionMatchesRole,
+	sessionMatchesSeat,
 	sleep,
+	sortSessionsForAnycast,
 	taskEffectiveState,
 	taskMatchesFilter,
 	validateApprovalReason,
@@ -68,6 +74,7 @@ import {
 	type ScheduledStatus,
 	type SendOptions,
 	type SendResult,
+	type SessionProfilePatch,
 	type SessionRow,
 	type TaskApprovalMeta,
 	type TaskRow,
@@ -393,10 +400,27 @@ function toTaskRow(raw: RawTaskRow): TaskRow {
 	};
 }
 
+function normalizeSqliteTimestamp(raw: unknown): string {
+	if (typeof raw === "number" && Number.isFinite(raw)) {
+		return new Date(raw).toISOString();
+	}
+	if (typeof raw === "string") {
+		if (/^\d{10,16}(?:\.\d+)?$/.test(raw.trim())) {
+			const n = Number(raw.trim());
+			if (Number.isFinite(n)) return new Date(n).toISOString();
+		}
+		return raw;
+	}
+	return new Date().toISOString();
+}
+
 function toSessionRow(raw: RawSessionRow, nowMs = Date.now()): SessionRow {
-	const seenMs = Date.parse(raw.last_seen);
+	const startedAt = normalizeSqliteTimestamp(raw.started_at);
+	const lastSeen = normalizeSqliteTimestamp(raw.last_seen);
+	const seenMs = Date.parse(lastSeen);
 	const age_seconds = Number.isFinite(seenMs) ? Math.max(0, Math.floor((nowMs - seenMs) / 1000)) : 0;
 	const metaObj = parseJsonObject(raw.meta);
+	const profile = extractSessionProfile(metaObj);
 	return {
 		id: raw.id,
 		name: raw.name,
@@ -409,17 +433,24 @@ function toSessionRow(raw: RawSessionRow, nowMs = Date.now()): SessionRow {
 		status: raw.status,
 		pid: raw.pid ?? null,
 		version: raw.version ?? null,
-		started_at: raw.started_at,
-		last_seen: raw.last_seen,
+		started_at: startedAt,
+		last_seen: lastSeen,
 		age_seconds,
 		channels: extractSessionChannels(metaObj),
+		role: profile.role,
+		capabilities: profile.capabilities,
+		seat: profile.seat,
+		repo: profile.repo,
+		branch: profile.branch,
+		rex_block: profile.rex_block,
+		meta: metaObj,
 	};
 }
 
 function toMessageRow(raw: RawMessageRow): MessageRow {
 	return {
 		id: Number(raw.id),
-		ts: raw.ts,
+		ts: normalizeSqliteTimestamp(raw.ts),
 		from_id: raw.from_id,
 		from_name: raw.from_name,
 		to_id: raw.to_id,
@@ -529,12 +560,18 @@ export class SqliteBusStore implements BusStore {
 	async heartbeat(me: Identity, options: HeartbeatOptions = {}): Promise<void> {
 		this.runImmediateSync(() => {
 			const now = new Date().toISOString();
-			const prev = this.db.prepare<{ status: string }>("SELECT status FROM sessions WHERE id = ?1").get(me.id);
+			const prev = this.db
+				.prepare<{ status: string; meta: string }>("SELECT status, meta FROM sessions WHERE id = ?1")
+				.get(me.id);
 			const nextStatus = options.status ?? prev?.status ?? "idle";
+			const mergedMeta =
+				options.meta && Object.keys(options.meta).length > 0
+					? JSON.stringify({ ...parseJsonObject(prev?.meta), ...options.meta })
+					: (prev?.meta ?? "{}");
 			this.db
 				.prepare(
-					`INSERT INTO sessions (id, name, host, agent, cwd, model, pid, label, activity, status, version, started_at, last_seen)
-					 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, COALESCE(?10, 'idle'), ?11, ?12, ?12)
+					`INSERT INTO sessions (id, name, host, agent, cwd, model, pid, label, activity, status, version, started_at, last_seen, meta)
+					 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, COALESCE(?10, 'idle'), ?11, ?12, ?12, ?13)
 					 ON CONFLICT (id) DO UPDATE SET
 					   name      = excluded.name,
 					   host      = excluded.host,
@@ -546,7 +583,8 @@ export class SqliteBusStore implements BusStore {
 					   activity  = COALESCE(?9, sessions.activity),
 					   status    = COALESCE(?10, sessions.status),
 					   version   = COALESCE(?11, sessions.version),
-					   last_seen = ?12`,
+					   last_seen = ?12,
+					   meta      = ?13`,
 				)
 				.run(
 					me.id,
@@ -561,6 +599,7 @@ export class SqliteBusStore implements BusStore {
 					options.status ?? null,
 					options.version ?? null,
 					now,
+					mergedMeta,
 				);
 			if (!prev || prev.status !== nextStatus) {
 				this.emitEventSync({
@@ -595,14 +634,54 @@ export class SqliteBusStore implements BusStore {
 
 	async setSessionChannels(sessionId: string, channels: string[] | null): Promise<void> {
 		const norm = normalizeChannelList(channels);
-		const existing = this.db.prepare<{ meta: string }>("SELECT meta FROM sessions WHERE id = ?1").get(sessionId);
-		if (!existing) return;
-		const meta = parseJsonObject(existing.meta);
-		if (norm === null) delete meta.channels;
-		else meta.channels = norm;
-		this.db
-			.prepare("UPDATE sessions SET meta = ?2, last_seen = ?3 WHERE id = ?1")
-			.run(sessionId, JSON.stringify(meta), canonicalIso());
+		this.runImmediateSync(() => {
+			const existing = this.db.prepare<{ meta: string }>("SELECT meta FROM sessions WHERE id = ?1").get(sessionId);
+			if (!existing) return;
+			const meta = parseJsonObject(existing.meta);
+			if (norm === null) delete meta.channels;
+			else meta.channels = norm;
+			this.db
+				.prepare("UPDATE sessions SET meta = ?2, last_seen = ?3 WHERE id = ?1")
+				.run(sessionId, JSON.stringify(meta), canonicalIso());
+		});
+	}
+
+	async setSessionProfile(sessionId: string, patch: SessionProfilePatch): Promise<SessionRow | null> {
+		const seatToClaim = patch.seat !== undefined ? normalizeSeat(patch.seat) : undefined;
+		return this.runImmediateSync(() => {
+			const existing = this.db
+				.prepare<RawSessionRow>(
+					`SELECT id, name, host, agent, cwd, model, label, activity, status, pid, version, started_at, last_seen, meta
+					   FROM sessions WHERE id = ?1`,
+				)
+				.get(sessionId);
+			if (!existing) return null;
+			const meta = applySessionProfilePatch(parseJsonObject(existing.meta), patch);
+
+			if (seatToClaim) {
+				const allRows = this.db
+					.prepare<{ id: string; meta: string }>("SELECT id, meta FROM sessions WHERE id <> ?1")
+					.all(sessionId);
+				for (const other of allRows) {
+					const otherMeta = parseJsonObject(other.meta);
+					if (typeof otherMeta.seat === "string" && otherMeta.seat.toLowerCase() === seatToClaim) {
+						if (meta.channels === undefined && Array.isArray(otherMeta.channels) && otherMeta.channels.length > 0) {
+							meta.channels = otherMeta.channels;
+						}
+						delete otherMeta.seat;
+						this.db
+							.prepare("UPDATE sessions SET meta = ?2 WHERE id = ?1")
+							.run(other.id, JSON.stringify(otherMeta));
+					}
+				}
+			}
+
+			const now = canonicalIso();
+			this.db
+				.prepare("UPDATE sessions SET meta = ?2, last_seen = ?3 WHERE id = ?1")
+				.run(sessionId, JSON.stringify(meta), now);
+			return toSessionRow({ ...existing, meta: JSON.stringify(meta), last_seen: now });
+		});
 	}
 
 	private getSessionChannelsSync(sessionId: string): string[] | null {
@@ -626,7 +705,27 @@ export class SqliteBusStore implements BusStore {
 	async findSessions(reference: string): Promise<SessionRow[]> {
 		const ref = reference.trim();
 		if (!ref) return [];
+		const now = Date.now();
 		const hostRef = /^host:(.+)$/i.exec(ref);
+		const roleRef = /^role:(.+)$/i.exec(ref);
+		const seatRef = /^seat:(.+)$/i.exec(ref);
+		if (roleRef || seatRef) {
+			const all = this.db
+				.prepare<RawSessionRow>(
+					`SELECT id, name, host, agent, cwd, model, label, activity, status, pid, version, started_at, last_seen, meta
+					   FROM sessions ORDER BY last_seen DESC`,
+				)
+				.all()
+				.map((row) => toSessionRow(row, now))
+				.filter(alive);
+			if (roleRef) {
+				return sortSessionsForAnycast(
+					all.filter((row) => sessionMatchesRole(row, roleRef[1]!)),
+					roleRef[1]!,
+				);
+			}
+			return all.filter((row) => sessionMatchesSeat(row, seatRef![1]!));
+		}
 		const rows = hostRef
 			? this.db
 					.prepare<RawSessionRow>(
@@ -643,7 +742,6 @@ export class SqliteBusStore implements BusStore {
 						  LIMIT 5`,
 					)
 					.all(ref);
-		const now = Date.now();
 		return rows.map((row) => toSessionRow(row, now)).filter(alive);
 	}
 
@@ -730,6 +828,30 @@ export class SqliteBusStore implements BusStore {
 			if (!other) throw new Error("peer-bus: no previous counterpart to reply to");
 			target = other.id;
 			recipients = [{ id: other.id, name: other.name, host: "" }];
+		} else if (/^role:(.+)$/i.test(ref)) {
+			const roleQuery = ref.slice("role:".length).trim();
+			const candidates = (await this.findSessions(ref)).filter((s) => s.id !== me.id);
+			const chosen = candidates[0];
+			if (!chosen) {
+				const roster = await this.listSessions(10);
+				throw new Error(
+					`peer-bus: no live peer matches role '${roleQuery}'. Roster: ${roster.map((s) => s.name).join(", ") || "(empty)"}`,
+				);
+			}
+			target = chosen.id;
+			recipients = [{ id: chosen.id, name: chosen.name, host: chosen.host }];
+		} else if (/^seat:(.+)$/i.test(ref)) {
+			const seatQuery = ref.slice("seat:".length).trim();
+			const candidates = await this.findSessions(ref);
+			const chosen = candidates[0];
+			if (!chosen) {
+				const roster = await this.listSessions(10);
+				throw new Error(
+					`peer-bus: no live peer holds seat '${seatQuery}'. Roster: ${roster.map((s) => s.name).join(", ") || "(empty)"}`,
+				);
+			}
+			target = chosen.id;
+			recipients = [{ id: chosen.id, name: chosen.name, host: chosen.host }];
 		} else {
 			const matches = await this.findSessions(ref);
 			const exact = matches.filter((s) => s.id === ref || s.name.toLowerCase() === ref.toLowerCase());

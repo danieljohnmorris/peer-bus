@@ -50,6 +50,19 @@ export interface HeartbeatOptions {
 	label?: string | null;
 	activity?: string | null;
 	version?: string | null;
+	meta?: Record<string, unknown> | null;
+}
+
+export interface SessionProfilePatch {
+	role?: string | null;
+	capabilities?: string[] | null;
+	seat?: string | null;
+	repo?: string | null;
+	branch?: string | null;
+	rex_block?: string | null;
+	rex_session?: string | null;
+	pubkey?: string | null;
+	interrupted_hold_until?: string | null;
 }
 
 export interface SessionRow {
@@ -68,6 +81,13 @@ export interface SessionRow {
 	last_seen: string;
 	age_seconds: number;
 	channels?: string[] | null;
+	role?: string | null;
+	capabilities?: string[] | null;
+	seat?: string | null;
+	repo?: string | null;
+	branch?: string | null;
+	rex_block?: string | null;
+	meta?: Record<string, unknown>;
 }
 
 export interface MessageRow {
@@ -347,6 +367,7 @@ export interface BusStore {
 	heartbeat(me: Identity, options?: HeartbeatOptions): Promise<void>;
 	setStatus(id: string, status: string): Promise<void>;
 	setSessionChannels(sessionId: string, channels: string[] | null): Promise<void>;
+	setSessionProfile(sessionId: string, patch: SessionProfilePatch): Promise<SessionRow | null>;
 	listSessions(limit?: number): Promise<SessionRow[]>;
 	findSessions(reference: string): Promise<SessionRow[]>;
 	lastCounterpart(meId: string): Promise<{ id: string; name: string } | null>;
@@ -867,6 +888,141 @@ export function extractSessionChannels(meta: unknown): string[] | null {
 	if (!Array.isArray(raw)) return null;
 	const out = raw.filter((v): v is string => typeof v === "string" && v.trim().length > 0);
 	return out.length > 0 ? out : null;
+}
+
+export const ROLE_RE = /^[a-z0-9][a-z0-9_.-]{0,31}$/;
+export const SEAT_RE = /^[a-z0-9][a-z0-9_./-]{0,47}$/;
+export const MAX_CAPABILITIES = 16;
+
+export function normalizeRole(raw?: string | null): string | null {
+	if (raw === undefined || raw === null) return null;
+	const trimmed = raw.trim().replace(/^role:/i, "").toLowerCase();
+	if (!trimmed) return null;
+	if (!ROLE_RE.test(trimmed)) {
+		throw new BusError("validation_error", `invalid role '${raw}' (use 1..32 lowercase [a-z0-9_.-])`);
+	}
+	return trimmed;
+}
+
+export function normalizeSeat(raw?: string | null): string | null {
+	if (raw === undefined || raw === null) return null;
+	const trimmed = raw.trim().replace(/^seat:/i, "").toLowerCase();
+	if (!trimmed) return null;
+	if (!SEAT_RE.test(trimmed)) {
+		throw new BusError("validation_error", `invalid seat '${raw}' (use 1..48 lowercase [a-z0-9_./-])`);
+	}
+	return trimmed;
+}
+
+export function normalizeCapabilities(raw?: readonly string[] | null): string[] | null {
+	if (raw === undefined || raw === null) return null;
+	if (!Array.isArray(raw)) {
+		throw new BusError("validation_error", "capabilities must be an array of strings or null");
+	}
+	const out: string[] = [];
+	const seen = new Set<string>();
+	for (const item of raw) {
+		if (typeof item !== "string") continue;
+		const norm = normalizeRole(item);
+		if (norm && !seen.has(norm)) {
+			seen.add(norm);
+			out.push(norm);
+		}
+	}
+	if (out.length > MAX_CAPABILITIES) {
+		throw new BusError("validation_error", `at most ${MAX_CAPABILITIES} capabilities per session`);
+	}
+	return out.length > 0 ? out : null;
+}
+
+export function extractSessionProfile(meta: unknown): {
+	role: string | null;
+	capabilities: string[] | null;
+	seat: string | null;
+	repo: string | null;
+	branch: string | null;
+	rex_block: string | null;
+} {
+	if (!meta || typeof meta !== "object" || Array.isArray(meta)) {
+		return { role: null, capabilities: null, seat: null, repo: null, branch: null, rex_block: null };
+	}
+	const m = meta as Record<string, unknown>;
+	const role = typeof m.role === "string" && m.role.trim() ? m.role.trim().toLowerCase() : null;
+	const seat = typeof m.seat === "string" && m.seat.trim() ? m.seat.trim().toLowerCase() : null;
+	const repo = typeof m.repo === "string" && m.repo.trim() ? m.repo.trim() : null;
+	const branch = typeof m.branch === "string" && m.branch.trim() ? m.branch.trim() : null;
+	const rex_block = typeof m.rex_block === "string" && m.rex_block.trim() ? m.rex_block.trim() : null;
+	const caps = Array.isArray(m.capabilities)
+		? m.capabilities.filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+		: [];
+	return {
+		role,
+		capabilities: caps.length > 0 ? caps : null,
+		seat,
+		repo,
+		branch,
+		rex_block,
+	};
+}
+
+export function applySessionProfilePatch(
+	currentMeta: Record<string, unknown>,
+	patch: SessionProfilePatch,
+): Record<string, unknown> {
+	const next: Record<string, unknown> = { ...currentMeta };
+	if (patch.role !== undefined) {
+		const norm = normalizeRole(patch.role);
+		if (norm === null) delete next.role;
+		else next.role = norm;
+	}
+	if (patch.capabilities !== undefined) {
+		const norm = normalizeCapabilities(patch.capabilities);
+		if (norm === null) delete next.capabilities;
+		else next.capabilities = norm;
+	}
+	if (patch.seat !== undefined) {
+		const norm = normalizeSeat(patch.seat);
+		if (norm === null) delete next.seat;
+		else next.seat = norm;
+	}
+	for (const key of ["repo", "branch", "rex_block", "rex_session", "pubkey", "interrupted_hold_until"] as const) {
+		if (patch[key] !== undefined) {
+			const val = patch[key]?.trim() || null;
+			if (val === null) delete next[key];
+			else next[key] = val;
+		}
+	}
+	return next;
+}
+
+export function sessionMatchesRole(row: SessionRow, query: string): boolean {
+	const q = query.trim().replace(/^role:/i, "").toLowerCase();
+	if (!q) return false;
+	if (row.role && row.role.toLowerCase() === q) return true;
+	if (row.capabilities && row.capabilities.some((c) => c.toLowerCase() === q)) return true;
+	return false;
+}
+
+export function sessionMatchesSeat(row: SessionRow, query: string): boolean {
+	const q = query.trim().replace(/^seat:/i, "").toLowerCase();
+	if (!q) return false;
+	return Boolean(row.seat && row.seat.toLowerCase() === q);
+}
+
+/** Rank candidate sessions for `role:<role>` anycast: idle before working, exact role before capability, then freshest. */
+export function sortSessionsForAnycast(rows: SessionRow[], roleQuery?: string): SessionRow[] {
+	const q = roleQuery?.trim().replace(/^role:/i, "").toLowerCase() ?? "";
+	return [...rows].sort((a, b) => {
+		const aIdle = a.status === "idle" ? 1 : 0;
+		const bIdle = b.status === "idle" ? 1 : 0;
+		if (aIdle !== bIdle) return bIdle - aIdle;
+		if (q) {
+			const aExact = a.role?.toLowerCase() === q ? 1 : 0;
+			const bExact = b.role?.toLowerCase() === q ? 1 : 0;
+			if (aExact !== bExact) return bExact - aExact;
+		}
+		return b.last_seen.localeCompare(a.last_seen);
+	});
 }
 
 export function messageMatchesFilter(row: MessageRow, filter?: MessageFilter): boolean {

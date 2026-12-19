@@ -54,10 +54,12 @@ import {
 	parseDurationSeconds,
 	parseLabelConditions,
 	parseLabelPairs,
+	sessionMatchesRole,
 	sleep,
 	validateMessageData,
 	type BusStore,
 	type Identity,
+	type SessionProfilePatch,
 	type Kind,
 	type MessageFilter,
 	type ScheduledStatus,
@@ -584,7 +586,19 @@ async function main(argv: string[]): Promise<number> {
 		case "roster":
 		case "sessions":
 		case "ls": {
-			const rows = await bus.listSessions(Number(flagString(args, "limit") ?? 40));
+			const limit = Number(flagString(args, "limit") ?? 40);
+			const roleFilter = flagString(args, "role")?.trim() ?? null;
+			const repoFilter = flagString(args, "repo")?.trim().toLowerCase() ?? null;
+			let rows = await bus.listSessions(roleFilter || repoFilter ? Math.max(limit, 100) : limit);
+			if (roleFilter) rows = rows.filter((r) => sessionMatchesRole(r, roleFilter));
+			if (repoFilter) {
+				rows = rows.filter(
+					(r) =>
+						(r.repo && r.repo.toLowerCase().includes(repoFilter)) ||
+						(r.cwd && r.cwd.toLowerCase().includes(repoFilter)),
+				);
+			}
+			rows = rows.slice(0, limit);
 			if (args.flags.json) console.log(JSON.stringify(rows, null, 2));
 			else console.log(formatRoster(rows, flagString(args, "as")));
 			return 0;
@@ -900,6 +914,29 @@ async function main(argv: string[]): Promise<number> {
 			} else {
 				const entries = Object.entries(updated.labels ?? {}).map(([k, v]) => `${k}=${v}`);
 				console.log(`updated labels on #${updated.id}: ${entries.length > 0 ? entries.join(", ") : "(none)"}`);
+			}
+			return 0;
+		}
+		case "profile": {
+			const me = await resolveIdentity(bus, args);
+			const patch: SessionProfilePatch = {};
+			const roleFlag = flagString(args, "role");
+			const seatFlag = flagString(args, "seat");
+			const caps = flagList(args, "cap").flatMap((s) => s.split(",").map((x) => x.trim()).filter(Boolean));
+			if (roleFlag !== undefined) patch.role = roleFlag === "none" || roleFlag === "" ? null : roleFlag;
+			if (seatFlag !== undefined) patch.seat = seatFlag === "none" || seatFlag === "" ? null : seatFlag;
+			if (caps.length > 0) patch.capabilities = caps.includes("none") ? null : caps;
+			const updated = await bus.setSessionProfile(me.id, patch);
+			if (args.flags.json) console.log(JSON.stringify(updated, null, 2));
+			else {
+				const summary = [
+					updated?.role ? `role=${updated.role}` : null,
+					updated?.seat ? `seat=${updated.seat}` : null,
+					updated?.capabilities?.length ? `caps=${updated.capabilities.join(",")}` : null,
+				]
+					.filter(Boolean)
+					.join(" ");
+				console.log(`${me.name}: ${summary || "(profile cleared)"}`);
 			}
 			return 0;
 		}

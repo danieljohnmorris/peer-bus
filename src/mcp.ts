@@ -24,6 +24,7 @@ import {
 } from "./agy.ts";
 import { resolveActiveClaudeSession, updateClaudeSessionLabel } from "./claude.ts";
 import { formatAttachmentPreview, prepareAttachments, type AttachmentInput } from "./attachments.ts";
+import { budgetOutput, detectEnvironmentMeta } from "./context.ts";
 import { formatMessage, formatRoster, formatScheduled, formatTaskDetail, formatTasks } from "./format.ts";
 import { LeaseKeeper } from "./lease-keeper.ts";
 import { lineSplitter } from "./protocol.ts";
@@ -34,9 +35,11 @@ import {
 	normalizeChannelList,
 	notifyTaskApprovalDecision,
 	resolveApprovalPolicy,
+	sessionMatchesRole,
 	type Identity,
 	type Kind,
 	type ScheduledStatus,
+	type SessionProfilePatch,
 	type TaskFilterStatus,
 } from "./store/index.ts";
 
@@ -58,25 +61,31 @@ const SERVER_INSTRUCTIONS =
 const TOOLS = [
 	{
 		name: "peer_sessions",
-		description: "List live coding agent sessions registered on the shared peer-bus (with harness, host, model, status, and label).",
+		description:
+			"List live coding agent sessions registered on the shared peer-bus (with harness, host, model, status, role, seat, repo@branch, active file locks, and label).",
 		inputSchema: {
 			type: "object",
 			properties: {
 				limit: { type: "number", description: "Max sessions to return (default 40)" },
 				include_self: { type: "boolean", description: "Include this session in the roster (default false)" },
+				role: { type: "string", description: "Optional role or capability filter (e.g. 'reviewer', 'backend')" },
+				repo: { type: "string", description: "Optional repo substring filter (e.g. 'peer-bus')" },
 			},
 		},
 	},
 	{
 		name: "peer_send",
 		description:
-			"Send a message (note, ask, reply, or steer) to another session, '#channel', 'host:<host>', 'last', or 'all'. " +
+			"Send a message (note, ask, reply, or steer) to another session, 'role:<role>' (directed anycast), 'seat:<seat>' (persistent seat), '#channel', 'host:<host>', 'last', or 'all'. " +
 			"Setting reply_to sets kind='reply', links into the thread, and preserves channel broadcast or DM routing. Don't send secrets.",
 		inputSchema: {
 			type: "object",
 			required: ["to", "text"],
 			properties: {
-				to: { type: "string", description: "Recipient: session name, id, '#channel', 'host:<host>', 'last', or 'all'" },
+				to: {
+					type: "string",
+					description: "Recipient: session name, id, 'role:<role>', 'seat:<seat>', '#channel', 'host:<host>', 'last', or 'all'",
+				},
 				text: { type: "string", description: "Message body (markdown supported)" },
 				kind: {
 					type: "string",
@@ -167,11 +176,21 @@ const TOOLS = [
 	{
 		name: "peer_label",
 		description:
-			"Set a short label describing what this session is working on, configure channel subscriptions (pass channels: null to clear), or atomically update labels on a message with compare-and-swap (pass message_id with set/unset/if_match).",
+			"Set session label, role, capabilities, persistent seat (survives /clear & harness swaps), channel subscriptions (channels: null clears), or atomically CAS-update message labels (message_id + set/unset/if_match).",
 		inputSchema: {
 			type: "object",
 			properties: {
 				label: { type: "string", description: "Short description of current task" },
+				role: { type: ["string", "null"], description: "Session role for role:<role> routing (e.g. 'reviewer', 'backend'); null clears" },
+				capabilities: {
+					type: ["array", "null"],
+					items: { type: "string" },
+					description: "Capability tags (e.g. ['rust', 'postgres']); null clears",
+				},
+				seat: {
+					type: ["string", "null"],
+					description: "Persistent seat name (e.g. 'backend', 'qa') transferred atomically across /clear or harness swaps; null clears",
+				},
 				channels: {
 					type: ["array", "null"],
 					items: { type: "string" },
@@ -391,11 +410,12 @@ export function runMcpServer(argv: string[]): Promise<number> {
 		if (registerPromise) return registerPromise;
 		registerPromise = (async () => {
 			await ensureMigrated();
-			await store.heartbeat(defaultIdentity, { status: "idle", label: currentLabel });
+			const envMeta = detectEnvironmentMeta(cwd);
+			await store.heartbeat(defaultIdentity, { status: "idle", label: currentLabel, meta: envMeta });
 			await store.initCursor("mcp", defaultIdentity.id);
 			registered = true;
 			beatTimer = setInterval(() => {
-				void store.heartbeat(defaultIdentity, { label: currentLabel }).catch(() => {});
+				void store.heartbeat(defaultIdentity, { label: currentLabel, meta: detectEnvironmentMeta(cwd) }).catch(() => {});
 			}, 20_000);
 			beatTimer.unref?.();
 		})().catch((error) => {
@@ -474,9 +494,20 @@ export function runMcpServer(argv: string[]): Promise<number> {
 				case "peer_sessions": {
 					const limit = typeof args.limit === "number" ? args.limit : 40;
 					const includeSelf = Boolean(args.include_self);
-					const rows = await store.listSessions(limit);
-					const visible = includeSelf ? rows : rows.filter((r) => r.id !== me.id);
-					return { content: [{ type: "text", text: formatRoster(visible, me.id) }] };
+					const roleFilter = typeof args.role === "string" && args.role.trim() ? args.role.trim() : null;
+					const repoFilter = typeof args.repo === "string" && args.repo.trim() ? args.repo.trim().toLowerCase() : null;
+					const rows = await store.listSessions(roleFilter || repoFilter ? Math.max(limit, 100) : limit);
+					let visible = includeSelf ? rows : rows.filter((r) => r.id !== me.id);
+					if (roleFilter) visible = visible.filter((r) => sessionMatchesRole(r, roleFilter));
+					if (repoFilter) {
+						visible = visible.filter(
+							(r) =>
+								(r.repo && r.repo.toLowerCase().includes(repoFilter)) ||
+								(r.cwd && r.cwd.toLowerCase().includes(repoFilter)),
+						);
+					}
+					visible = visible.slice(0, limit);
+					return { content: [{ type: "text", text: budgetOutput(formatRoster(visible, me.id), { hint: "narrow with role/repo/limit" }) }] };
 				}
 				case "peer_send": {
 					let sender = me;
@@ -647,13 +678,14 @@ export function runMcpServer(argv: string[]): Promise<number> {
 							return { content: [{ type: "text", text: `no thread #${threadId}` }], isError: true };
 						}
 						const rxMap = await store.listReactions(visible.map((v) => v.row.id));
+						const rendered = visible
+							.map((v) => formatMessage(v.row, v.viewerId, { reactions: rxMap[v.row.id] }))
+							.join("\n\n");
 						return {
 							content: [
 								{
 									type: "text",
-									text: visible
-										.map((v) => formatMessage(v.row, v.viewerId, { reactions: rxMap[v.row.id] }))
-										.join("\n\n"),
+									text: budgetOutput(rendered, { hint: "fetch specific message with peer_receive({ id })" }),
 								},
 							],
 						};
@@ -665,7 +697,10 @@ export function runMcpServer(argv: string[]): Promise<number> {
 						const rows = await store.poll(reader, me.id, limit);
 						const rxMap = await store.listReactions(rows.map((r) => r.id));
 						const text = rows.length
-							? rows.map((r) => formatMessage(r, me.id, { reactions: rxMap[r.id] })).join("\n\n")
+							? budgetOutput(
+									rows.map((r) => formatMessage(r, me.id, { reactions: rxMap[r.id] })).join("\n\n"),
+									{ hint: "fetch individual messages via peer_receive({ id })" },
+								)
 							: "(no unread messages)";
 						return { content: [{ type: "text", text }] };
 					}
@@ -673,7 +708,10 @@ export function runMcpServer(argv: string[]): Promise<number> {
 					const ordered = rows.reverse();
 					const rxMap = await store.listReactions(ordered.map((r) => r.id));
 					const text = ordered.length
-						? ordered.map((r) => formatMessage(r, me.id, { reactions: rxMap[r.id] })).join("\n\n")
+						? budgetOutput(
+								ordered.map((r) => formatMessage(r, me.id, { reactions: rxMap[r.id] })).join("\n\n"),
+								{ hint: "narrow with channel/labels/search/limit or fetch by id" },
+							)
 						: "(no traffic yet)";
 					return { content: [{ type: "text", text }] };
 				}
@@ -681,8 +719,11 @@ export function runMcpServer(argv: string[]): Promise<number> {
 					const hasMessageId = args.message_id !== undefined;
 					const hasLabel = args.label !== undefined;
 					const hasChannels = args.channels !== undefined;
-					if (!hasMessageId && !hasLabel && !hasChannels) {
-						throw new BusError("validation_error", "peer_label requires label, channels, or message_id");
+					const hasRole = args.role !== undefined;
+					const hasCapabilities = args.capabilities !== undefined;
+					const hasSeat = args.seat !== undefined;
+					if (!hasMessageId && !hasLabel && !hasChannels && !hasRole && !hasCapabilities && !hasSeat) {
+						throw new BusError("validation_error", "peer_label requires label, channels, role, capabilities, seat, or message_id");
 					}
 					const parts: string[] = [];
 					if (hasMessageId) {
@@ -715,6 +756,23 @@ export function runMcpServer(argv: string[]): Promise<number> {
 						updateAgySessionLabel(me.id, currentLabel);
 						updateClaudeSessionLabel(me.id, currentLabel);
 						parts.push(`label = ${currentLabel ?? "(cleared)"}`);
+					}
+					if (hasRole || hasCapabilities || hasSeat) {
+						const patch: SessionProfilePatch = {};
+						if (hasRole) patch.role = args.role === null ? null : String(args.role);
+						if (hasCapabilities) {
+							patch.capabilities =
+								args.capabilities === null
+									? null
+									: Array.isArray(args.capabilities)
+										? args.capabilities.map(String)
+										: null;
+						}
+						if (hasSeat) patch.seat = args.seat === null ? null : String(args.seat);
+						const updated = await store.setSessionProfile(me.id, patch);
+						if (hasRole) parts.push(`role = ${updated?.role ?? "(cleared)"}`);
+						if (hasCapabilities) parts.push(`capabilities = ${updated?.capabilities?.join(",") ?? "(cleared)"}`);
+						if (hasSeat) parts.push(`seat = ${updated?.seat ?? "(cleared)"}`);
 					}
 					if (hasChannels) {
 						const rawCh = args.channels === null ? null : Array.isArray(args.channels) ? args.channels.map(String) : null;
@@ -751,7 +809,16 @@ export function runMcpServer(argv: string[]): Promise<number> {
 							const limit = typeof args.limit === "number" ? args.limit : 50;
 							const all = await store.listTasks({ status: "all", limit: 500 });
 							const rows = await store.listTasks({ status, channel, labels, limit });
-							return { content: [{ type: "text", text: formatTasks(rows, all) }] };
+							return {
+								content: [
+									{
+										type: "text",
+										text: budgetOutput(formatTasks(rows, all), {
+											hint: "narrow with status/channel/labels/limit or peer_tasks({ action: 'get', id })",
+										}),
+									},
+								],
+							};
 						}
 						case "get": {
 							if (id === undefined) throw new BusError("validation_error", "get requires id");

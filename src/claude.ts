@@ -27,6 +27,7 @@ import {
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { deriveLabelFromPrompt } from "./agy.ts";
+import { detectEnvironmentMeta } from "./context.ts";
 import { EXCERPT_CHARS, REQUEST_CHARS, STATE_DIR, excerpt } from "./protocol.ts";
 import {
 	drainSpoolMessages,
@@ -575,6 +576,7 @@ export async function handleClaudeHookEvent(
 
 	const ownsStore = !options.store;
 	const store = options.store ?? createStore(options.storeConfig ?? {});
+	const envMeta = detectEnvironmentMeta(cwd, env);
 	try {
 		// On Postgres, avoid running schema checks/DDL on hot-path hooks; SessionStart (and local sqlite/md) still ensures readiness.
 		if (store.kind !== "postgres" || eventName === "SessionStart") {
@@ -608,7 +610,7 @@ export async function handleClaudeHookEvent(
 		};
 
 		if (eventName === "SessionStart") {
-			await store.heartbeat(identity, { status: "idle", label: currentLabel });
+			await store.heartbeat(identity, { status: "idle", label: currentLabel, meta: envMeta });
 			await store.initCursor(CLAUDE_READER, identity.id);
 			saveSessionState(currentLabel);
 			if (options.spawnWatcher) {

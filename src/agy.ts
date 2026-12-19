@@ -33,6 +33,7 @@ import {
 	readUnixProcessTable,
 	type ProcessEntry,
 } from "./claude.ts";
+import { detectEnvironmentMeta } from "./context.ts";
 import { formatMessage } from "./format.ts";
 import { EXCERPT_CHARS, REQUEST_CHARS, STATE_DIR, excerpt } from "./protocol.ts";
 import {
@@ -976,6 +977,7 @@ export async function handleAgyHookPayload(
 	} satisfies AgySessionState);
 
 	const store = createStore(storeConfig);
+	const envMeta = detectEnvironmentMeta(cwd);
 	try {
 		// On Postgres, avoid running schema checks/DDL on every PreInvocation/Stop turn;
 		// SessionStart (and local sqlite/md) ensures schema readiness without DDL lock contention.
@@ -1013,19 +1015,19 @@ export async function handleAgyHookPayload(
 					queuePendingMessages(conversationId, nonUrgent, stateDir, me.id);
 				}
 				if (urgentLines.length > 0) {
-					await store.heartbeat(me, label !== null ? { status: "working", label } : { status: "working" });
+					await store.heartbeat(me, label !== null ? { status: "working", label, meta: envMeta } : { status: "working", meta: envMeta });
 					return {
 						decision: "continue",
 						reason: `[peer-bus] Incoming peer message(s) for ${me.name}:\n\n${urgentLines.join("\n\n")}`,
 					};
 				}
 			}
-			await store.heartbeat(me, label !== null ? { status: "idle", label } : { status: "idle" });
+			await store.heartbeat(me, label !== null ? { status: "idle", label, meta: envMeta } : { status: "idle", meta: envMeta });
 			return {};
 		}
 
 		if (event === "SessionStart") {
-			await store.heartbeat(me, label !== null ? { status: "idle", label } : { status: "idle" });
+			await store.heartbeat(me, label !== null ? { status: "idle", label, meta: envMeta } : { status: "idle", meta: envMeta });
 			await store.initCursor(AGY_READER, me.id);
 			if (options.spawnWatcher !== false && !isQuiet() && !isSidecarRunning(stateDir)) {
 				spawnDetachedSidecar(storeConfig, stateDir);
@@ -1034,7 +1036,7 @@ export async function handleAgyHookPayload(
 				injectSteps: [
 					{
 						systemMessage: {
-							systemMessage: `[peer-bus] Live as ${me.name} (${me.id}). Incoming peer messages are delivered automatically; use peer-bus MCP tools (peer_sessions, peer_send with #channel/labels/reply_to/deliver_in_seconds/attachments, peer_ask, peer_receive with channel/thread_id/labels/search/attachment_index, peer_label for task/channel subscriptions, peer_tasks, peer_schedule, peer_react for non-waking acks) to coordinate with other coding agents.`,
+							systemMessage: `[peer-bus] Live as ${me.name} (${me.id}). Incoming peer messages are delivered automatically; use peer-bus MCP tools (peer_sessions, peer_send with #channel/role:/seat:/labels/reply_to/deliver_in_seconds/attachments, peer_ask, peer_receive with channel/thread_id/labels/search/attachment_index, peer_label for task/role/seat/channel subscriptions, peer_tasks, peer_schedule, peer_react for non-waking acks) to coordinate with other coding agents.`,
 						},
 					},
 				],
@@ -1042,7 +1044,7 @@ export async function handleAgyHookPayload(
 		}
 
 		// PreInvocation (or fallback event)
-		await store.heartbeat(me, label !== null ? { status: "working", label } : { status: "working" });
+		await store.heartbeat(me, label !== null ? { status: "working", label, meta: envMeta } : { status: "working", meta: envMeta });
 		if (options.spawnWatcher !== false && !isQuiet() && !isSidecarRunning(stateDir)) {
 			spawnDetachedSidecar(storeConfig, stateDir);
 		}

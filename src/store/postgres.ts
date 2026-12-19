@@ -14,6 +14,7 @@ import {
 	KINDS,
 	alive,
 	applyLabelMutation,
+	applySessionProfilePatch,
 	canonicalIso,
 	channelMatchesPrefix,
 	channelMatchesSubscription,
@@ -21,6 +22,7 @@ import {
 	eventMatchesTypes,
 	eventVisibleTo,
 	extractSessionChannels,
+	extractSessionProfile,
 	extractTaskApproval,
 	isLeaseActive,
 	labelsMatch,
@@ -29,10 +31,14 @@ import {
 	normalizeChannelList,
 	normalizeLabels,
 	normalizeReaction,
+	normalizeSeat,
 	parseChannelRef,
 	resolveDeliverAtIso,
 	sanitizeMetaForEvent,
+	sessionMatchesRole,
+	sessionMatchesSeat,
 	sleep,
+	sortSessionsForAnycast,
 	taskEffectiveState,
 	taskMatchesFilter,
 	validateApprovalReason,
@@ -67,6 +73,7 @@ import {
 	type ScheduledStatus,
 	type SendOptions,
 	type SendResult,
+	type SessionProfilePatch,
 	type SessionRow,
 	type TaskApprovalMeta,
 	type TaskRow,
@@ -152,9 +159,18 @@ function numeric(row: MessageRow): MessageRow {
 }
 
 function normalizePgSession(row: SessionRow & { meta?: unknown }): SessionRow {
+	const metaObj = normalizePgJsonObj(row.meta);
+	const profile = extractSessionProfile(metaObj);
 	return {
 		...row,
-		channels: extractSessionChannels(normalizePgJsonObj(row.meta)),
+		channels: extractSessionChannels(metaObj),
+		role: profile.role,
+		capabilities: profile.capabilities,
+		seat: profile.seat,
+		repo: profile.repo,
+		branch: profile.branch,
+		rex_block: profile.rex_block,
+		meta: metaObj,
 	};
 }
 
@@ -404,13 +420,14 @@ export class PostgresBusStore implements BusStore {
 
 	async heartbeat(me: Identity, options: HeartbeatOptions = {}): Promise<void> {
 		// Single-CTE upsert + conditional status_changed event (0 extra Neon round-trips on steady beats)
+		const metaPatchJson = options.meta && Object.keys(options.meta).length > 0 ? JSON.stringify(options.meta) : null;
 		await this.query(
 			`with prev as (
 			   select status from bus.sessions where id = $1
 			 ),
 			 up as (
-			   insert into bus.sessions (id, name, host, agent, cwd, model, pid, label, activity, status, version, last_seen)
-			   values ($1, $2, $3, $4, $5, $6, $7, $8, $9, coalesce($10::text, 'idle'), $11, now())
+			   insert into bus.sessions (id, name, host, agent, cwd, model, pid, label, activity, status, version, last_seen, meta)
+			   values ($1, $2, $3, $4, $5, $6, $7, $8, $9, coalesce($10::text, 'idle'), $11, now(), coalesce($12::text::jsonb, '{}'::jsonb))
 			   on conflict (id) do update set
 			     name      = excluded.name,
 			     host      = excluded.host,
@@ -422,6 +439,7 @@ export class PostgresBusStore implements BusStore {
 			     activity  = coalesce($9::text, bus.sessions.activity),
 			     status    = coalesce($10::text, bus.sessions.status),
 			     version   = coalesce($11::text, bus.sessions.version),
+			     meta      = coalesce(bus.sessions.meta, '{}'::jsonb) || coalesce($12::text::jsonb, '{}'::jsonb),
 			     last_seen = now()
 			   returning id, name, status, agent
 			 ),
@@ -453,6 +471,7 @@ export class PostgresBusStore implements BusStore {
 				options.activity ?? null,
 				options.status ?? null,
 				options.version ?? null,
+				metaPatchJson,
 			],
 		);
 	}
@@ -499,6 +518,46 @@ export class PostgresBusStore implements BusStore {
 		}
 	}
 
+	async setSessionProfile(sessionId: string, patch: SessionProfilePatch): Promise<SessionRow | null> {
+		const seatToClaim = patch.seat !== undefined ? normalizeSeat(patch.seat) : undefined;
+		return await this.withTx(async (tx) => {
+			const existingRows = await tx.unsafe<SessionRow & { meta?: unknown }>(
+				`select id, name, host, agent, cwd, model, label, activity, status, pid, version, meta,
+				        started_at, last_seen, extract(epoch from (now() - last_seen))::int as age_seconds
+				   from bus.sessions where id = $1 for update`,
+				[sessionId],
+			);
+			const existing = existingRows[0];
+			if (!existing) return null;
+			const nextMeta = applySessionProfilePatch(normalizePgJsonObj(existing.meta), patch);
+
+			if (seatToClaim) {
+				const prevHolders = await tx.unsafe<{ id: string; meta?: unknown }>(
+					`select id, meta from bus.sessions
+					  where id <> $1 and lower(coalesce(meta->>'seat', '')) = $2
+					  for update`,
+					[sessionId, seatToClaim],
+				);
+				for (const holder of prevHolders) {
+					const hm = normalizePgJsonObj(holder.meta);
+					if (nextMeta.channels === undefined && Array.isArray(hm.channels) && hm.channels.length > 0) {
+						nextMeta.channels = hm.channels;
+					}
+					await tx.unsafe("update bus.sessions set meta = meta - 'seat' where id = $1", [holder.id]);
+				}
+			}
+
+			const updated = await tx.unsafe<SessionRow & { meta?: unknown }>(
+				`update bus.sessions set meta = $2::text::jsonb, last_seen = now()
+				  where id = $1
+				  returning id, name, host, agent, cwd, model, label, activity, status, pid, version, meta,
+				            started_at, last_seen, extract(epoch from (now() - last_seen))::int as age_seconds`,
+				[sessionId, JSON.stringify(nextMeta)],
+			);
+			return updated[0] ? normalizePgSession(updated[0]) : null;
+		});
+	}
+
 	private async getSessionChannels(sessionId: string): Promise<string[] | null> {
 		const rows = await this.query<{ meta?: unknown }>("select meta from bus.sessions where id = $1", [sessionId]);
 		return rows[0] ? extractSessionChannels(normalizePgJsonObj(rows[0].meta)) : null;
@@ -521,6 +580,23 @@ export class PostgresBusStore implements BusStore {
 		const ref = reference.trim();
 		if (!ref) return [];
 		const hostRef = /^host:(.+)$/i.exec(ref);
+		const roleRef = /^role:(.+)$/i.exec(ref);
+		const seatRef = /^seat:(.+)$/i.exec(ref);
+		if (roleRef || seatRef) {
+			const rows = await this.query<SessionRow & { meta?: unknown }>(
+				`select id, name, host, agent, cwd, model, label, activity, status, pid, version, meta,
+				        started_at, last_seen, extract(epoch from (now() - last_seen))::int as age_seconds
+				   from bus.sessions order by last_seen desc`,
+			);
+			const live = rows.map(normalizePgSession).filter(alive);
+			if (roleRef) {
+				return sortSessionsForAnycast(
+					live.filter((row) => sessionMatchesRole(row, roleRef[1]!)),
+					roleRef[1]!,
+				);
+			}
+			return live.filter((row) => sessionMatchesSeat(row, seatRef![1]!));
+		}
 		const rows = hostRef
 			? await this.query<SessionRow & { meta?: unknown }>(
 					`select id, name, host, agent, cwd, model, label, activity, status, pid, version, meta,
@@ -621,6 +697,30 @@ export class PostgresBusStore implements BusStore {
 			if (!other) throw new Error("peer-bus: no previous counterpart to reply to");
 			target = other.id;
 			recipients = [{ id: other.id, name: other.name, host: "" }];
+		} else if (/^role:(.+)$/i.test(ref)) {
+			const roleQuery = ref.slice("role:".length).trim();
+			const candidates = (await this.findSessions(ref)).filter((s) => s.id !== me.id);
+			const chosen = candidates[0];
+			if (!chosen) {
+				const roster = await this.listSessions(10);
+				throw new Error(
+					`peer-bus: no live peer matches role '${roleQuery}'. Roster: ${roster.map((s) => s.name).join(", ") || "(empty)"}`,
+				);
+			}
+			target = chosen.id;
+			recipients = [{ id: chosen.id, name: chosen.name, host: chosen.host }];
+		} else if (/^seat:(.+)$/i.test(ref)) {
+			const seatQuery = ref.slice("seat:".length).trim();
+			const candidates = await this.findSessions(ref);
+			const chosen = candidates[0];
+			if (!chosen) {
+				const roster = await this.listSessions(10);
+				throw new Error(
+					`peer-bus: no live peer holds seat '${seatQuery}'. Roster: ${roster.map((s) => s.name).join(", ") || "(empty)"}`,
+				);
+			}
+			target = chosen.id;
+			recipients = [{ id: chosen.id, name: chosen.name, host: chosen.host }];
 		} else {
 			const matches = await this.findSessions(ref);
 			const exact = matches.filter((s) => s.id === ref || s.name.toLowerCase() === ref.toLowerCase());
