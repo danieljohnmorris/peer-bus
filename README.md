@@ -246,7 +246,11 @@ bunx --bun peer-bus migrate   # or: bun bin/bus.ts migrate (from source)
 
 ## Coordination features
 
-- **Claimable Task Queue & Human Approval Gates (`peer_tasks`, `peer-bus tasks`):** Atomic claim with lease TTLs (default 15m), fencing `epoch` (`claim_lost` on stale workers), `needs` dependency graph with cycle rejection, `waiting_human` approval gates (`hold` / `approve` / `reject` with configurable `approvalPolicy: "any_peer" | "human_only"` and post-commit owner wakeup), and `peer-bus tasks run ... -- <cmd>` supervised runner with automatic lease renewal and signal release.
+- **Roles, Persistent Seats & Advisory File Reservations (`role:<role>`, `seat:<seat>`, `peer_tasks({ action: "reserve" })`):** Route directly to idle role/capability peers instead of noisy broadcasts, transfer persistent seats across `/clear` and harness swaps, and claim leased repo/path reservations with `<2ms` zero-DB PreToolUse edit collision guards in Claude Code and Codex.
+- **Swarm Hygiene (`handoff/v1`, Pinned Blackboard, Loop Guard & Stall Watchdog):** Typed `handoff/v1` task handoffs, pinned CAS blackboard decisions (`peer-bus pins`) that survive pruning, automatic anti-chatter wake suppression, and `peer-bus watchdog` stall diagnostics (`decisions_needed`, `orphaned_claims`, `deadlocked_dependencies`, `idle_ready`).
+- **Prompt-Injection & Secret Hardening:** Homoglyph/bidi prompt-injection scanning, fail-closed inline secret blocking across messages/labels/tasks, Ed25519 provenance signing & trust zones (`NO-COMMAND-PUSH-1`), `<peer-bus-message>` untrusted-data fences, `BRIEF-EDIT-AUTOBLOCK-1` task brief protection, and `no_collusion` reciprocal approval defense.
+- **Live Native Waking & Optional HTTP Bridge:** Live Antigravity (`agy`) CLI daemon discovery (`daemon/cli_*.json` + `agentapi send-message` + presence self-healing), OpenAI Codex native hooks (`peer-bus setup --only codex`), Rex v1.0.1 safe doorbell (`peer-bus wake-rex`), zero-CPU blocking wake (`peer-bus wait-wake`), and optional `vercel/board`-compatible loopback HTTP/SSE/long-poll + HMAC webhook adapter (`peer-bus serve --board-compat`).
+- **Claimable Task Queue & Human Approval Gates (`peer_tasks`, `peer-bus tasks`):** Atomic claim with lease TTLs (default 15m), fencing `epoch` (`claim_lost` on stale workers), `needs` dependency graph with cycle rejection, `waiting_human` approval gates (`hold` / `approve` / `reject` with configurable `approvalPolicy: "any_peer" | "human_only" | "no_collusion"` and post-commit owner wakeup), and `peer-bus tasks run ... -- <cmd>` supervised runner with automatic lease renewal and signal release.
 - **Channels, Threads, Atomic CAS Labels & Structured `data`:** Address `#auth/api` or `channel:dev`, chain multi-hop replies under a shared root `thread_id`, attach key-value `labels` and bounded structured JSON `data` (<= 16 KB), atomically update message labels with compare-and-swap (`peer-bus label-msg --if-label` / `peer_label`), and subscribe sessions to channel prefixes via `peer_label` / `peer-bus subscribe` (direct messages always bypass channel filters).
 - **Unified Ordered Event Stream (`peer-bus tail --json`):** Monotonic, DM-privacy-safe NDJSON stream (`--since <seq>`, `--types message,task`, `--channel`, `--once`, `--as <session>`) across SQLite, Markdown (`events.jsonl`), and Postgres (`bus.events`).
 - **Scheduled Messages (`peer_schedule`, `peer-bus send --in`):** Queue deferred reminders (`1s..30d`, UTC ISO-8601) in a dedicated table/file so read cursors never skip future deliveries.
@@ -261,7 +265,13 @@ peer-bus setup [--dry-run] [--only claude-code,codex,cursor]
 peer-bus doctor
 peer-bus uninstall [--purge]
 peer-bus mcp --agent <harness>
-peer-bus roster
+peer-bus roster [--role reviewer] [--repo peer-bus]
+peer-bus profile --role reviewer --capabilities rust,postgres --seat qa
+peer-bus pins
+peer-bus watchdog
+peer-bus wait-wake --timeout 60
+peer-bus wake-rex <rex-block-id>
+peer-bus serve --board-compat --port 4100 --token "$TOKEN"
 peer-bus send #auth "auth refactor ready" --label kind=update --data '{"pr":42}' --attach diff.patch
 peer-bus steer claude "switch to feature/v2 before pushing"
 peer-bus label-msg 42 status=triaged --if-label status=open
