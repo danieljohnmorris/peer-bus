@@ -11,7 +11,7 @@
  *   bun scripts/e2e-harnesses.ts [--only core,claude,codex,omp,opencode,agy,hermes] [--timeout 90] [--keep-tmp] [--allow-postgres]
  */
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -1055,10 +1055,12 @@ After all 3 succeed, reply with only OK.`
 				const agyFakeHome = join(runDir, "agy-push-home");
 				const agyBinDir = join(agyFakeHome, ".gemini", "antigravity-cli", "bin");
 				const agyDaemonDir = join(agyFakeHome, ".gemini", "antigravity-cli", "daemon");
+				const agyPresenceDir = join(agyFakeHome, ".gemini", "antigravity-cli", "presence");
 				const agyState = join(runDir, "agy-push-state");
 				const deliverLog = join(runDir, "agy-agentapi-delivered.log");
 				mkdirSync(agyBinDir, { recursive: true });
 				mkdirSync(agyDaemonDir, { recursive: true });
+				mkdirSync(agyPresenceDir, { recursive: true });
 				mkdirSync(agyState, { recursive: true });
 
 				const fakeAgentApi = join(agyBinDir, "agentapi");
@@ -1072,15 +1074,20 @@ After all 3 succeed, reply with only OK.`
 				const convId = "11111111-2222-3333-4444-555555555555";
 				writeFileSync(
 					join(agyDaemonDir, `cli_${process.pid}.json`),
-					JSON.stringify({ pid: process.pid, port: 49991, csrf_token: "e2e-csrf", conversation_id: convId }),
+					JSON.stringify({ pid: process.pid, httpPort: 49991, csrfToken: "e2e-csrf" }),
 				);
-				const agyEnv = {
+				// Hold an actual open fd on presence/<convId>.lock exactly like a live agy daemon
+				const lockFd = openSync(join(agyPresenceDir, `${convId}.lock`), "w");
+				const agyEnv: NodeJS.ProcessEnv = {
 					...env,
 					HOME: agyFakeHome,
 					PATH: `${agyBinDir}:${process.env.PATH ?? ""}`,
 					PEER_BUS_STATE_DIR: agyState,
 					PEER_BUS_POLL_MS: "500",
 				};
+				for (const key of Object.keys(agyEnv)) {
+					if (key.startsWith("ANTIGRAVITY_")) delete agyEnv[key];
+				}
 
 				const st = new SqliteBusStore(dbPath);
 				await st.heartbeat({ id: `agy:${convId}`, name: "agy-push@e2e#1111", host: "e2e", agent: "agy", pid: process.pid }, { status: "idle" });
@@ -1114,8 +1121,8 @@ After all 3 succeed, reply with only OK.`
 							}
 							await new Promise((r) => setTimeout(r, 100));
 						}
-						if (!payload.includes("agy-realtime-push-ok")) {
-							throw new Error(`agy-sidecar did not push via agentapi within 6s (log=${payload})`);
+						if (!payload.includes("agy-realtime-push-ok") || !payload.includes("127.0.0.1:49991") || !payload.includes("e2e-csrf")) {
+							throw new Error(`agy-sidecar did not push via discovered daemon + agentapi within 6s (log=${payload})`);
 						}
 						record({
 							name: "push-agy",
@@ -1132,6 +1139,11 @@ After all 3 succeed, reply with only OK.`
 						});
 					} finally {
 						sidecar.kill("SIGTERM");
+						try {
+							closeSync(lockFd);
+						} catch {
+							// ignore
+						}
 					}
 				}
 			}
