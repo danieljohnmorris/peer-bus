@@ -1215,7 +1215,12 @@ export class MarkdownBusStore implements BusStore {
 				throw new BusError("not_found", `message #${messageId} not found`);
 			}
 			const previous = { ...(row.labels ?? {}) };
-			const nextLabels = applyLabelMutation(previous, options);
+			const nextLabels = applyLabelMutation(previous, options, {
+				authorId: row.from_id,
+				actorId: me.id,
+				actorTrust: options.actorTrust,
+				force: options.force,
+			});
 			row.labels = nextLabels;
 			this.writeMessages(messages);
 			return { updated: { ...row, labels: nextLabels }, prevLabels: previous };

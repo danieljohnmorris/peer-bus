@@ -566,7 +566,7 @@ const USAGE = [
 	"  steer <to|#ch|all|last> <text|-> [--channel <ch>] [--label k=v] [--data '{...}'] [--attach <file>] [--in <dur>|--at <iso>] [--as <session>]",
 	"  reply <id> <text|->",
 	"  react <message-id> <reaction> [--remove] [--as <session>] [--json]",
-	"  label-msg <id> [k=v ...] [--unset k ...] [--if-label k=v ...] [--as <session>] [--json]",
+	"  label-msg <id> [k=v ...] [--unset k ...] [--if-label k=v ...] [--force] [--as <session>] [--json]",
 	"  inbox [--limit n] [--channel <ch>] [--thread <id>] [--label k=v] [--search <q>] [--as <session>]",
 	"  tail [--json [--since <seq>] [--types <csv>] [--once]] [--channel <ch>] [--label k=v] [--search <q>] [--as <session>] [--interval seconds]",
 	"  channels [--json]",
@@ -1255,7 +1255,8 @@ async function main(argv: string[]): Promise<number> {
 				await sleep(interval);
 			}
 		}
-		case "label-msg": {
+		case "label-msg":
+		case "msg-label": {
 			const msgId = Number(args.positional.shift() ?? 0);
 			if (!Number.isInteger(msgId) || msgId <= 0) {
 				throw new Error(
@@ -1268,10 +1269,14 @@ async function main(argv: string[]): Promise<number> {
 			const rawIf = flagList(args, "if-label");
 			const ifMatch = rawIf.length > 0 ? parseLabelConditions(rawIf) : undefined;
 			const me = await resolveIdentity(bus, args);
+			const force = Boolean(args.flags.force);
+			const actorTrust = inferTrustZone(me, localHost());
 			const updated = await bus.updateMessageLabels(msgId, me, {
 				set,
 				unset: unset.length > 0 ? unset : undefined,
 				ifMatch,
+				force,
+				actorTrust,
 			});
 			if (args.flags.json) {
 				console.log(JSON.stringify(updated, null, 2));

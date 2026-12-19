@@ -974,7 +974,12 @@ export class SqliteBusStore implements BusStore {
 			if (row.to_id !== null && row.from_id !== me.id && row.to_id !== me.id) {
 				throw new BusError("not_found", `message #${messageId} not found`);
 			}
-			const nextLabels = applyLabelMutation(row.labels, options);
+			const nextLabels = applyLabelMutation(row.labels, options, {
+				authorId: row.from_id,
+				actorId: me.id,
+				actorTrust: options.actorTrust,
+				force: options.force,
+			});
 			this.db
 				.prepare("UPDATE messages SET labels = ?2 WHERE id = ?1")
 				.run(messageId, JSON.stringify(nextLabels));

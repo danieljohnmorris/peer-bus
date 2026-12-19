@@ -110,8 +110,12 @@ function mapErrorStatus(error: unknown): { status: number; code: string; message
 			case "permission_denied":
 				return { status: 403, code: error.code, message: error.message };
 			case "sensitive_attachment_blocked":
-			case "validation_error":
 			case "invalid_dependency":
+				return { status: 400, code: error.code, message: error.message };
+			case "validation_error":
+				if (error.message.startsWith("reserved_label:")) {
+					return { status: 400, code: "reserved_label", message: error.message };
+				}
 				return { status: 400, code: error.code, message: error.message };
 		}
 	}
@@ -357,6 +361,8 @@ export async function startBoardCompatServer(
 						"channels",
 						"threads",
 						"cas_labels",
+						"author_labels",
+						"post_message_labels",
 						"reactions",
 						"tasks",
 						"reservations",
@@ -464,20 +470,26 @@ export async function startBoardCompatServer(
 			}
 
 			const msgLabelsMatch = /^\/messages\/(\d+)\/labels$/.exec(path);
-			if (method === "PATCH" && msgLabelsMatch) {
+			if ((method === "POST" || method === "PATCH") && msgLabelsMatch) {
 				const id = Number(msgLabelsMatch[1]);
 				const body = parseJsonBody(await readRawBody(req));
 				const actor = extractActor(req, body, authed);
+				const hasIf = body.if !== undefined;
+				const hasIfMatch = body.if_match !== undefined;
+				if (hasIf && hasIfMatch) {
+					throw new BusError("validation_error", "specify either 'if' or 'if_match', not both");
+				}
+				const rawCond = hasIf ? body.if : body.if_match;
+				if (rawCond !== undefined && (typeof rawCond !== "object" || rawCond === null || Array.isArray(rawCond))) {
+					throw new BusError("validation_error", "label precondition must be an object");
+				}
 				const updated = await store.updateMessageLabels(id, actor, {
 					set:
 						body.set && typeof body.set === "object" && !Array.isArray(body.set)
 							? (body.set as Record<string, string>)
 							: undefined,
 					unset: Array.isArray(body.unset) ? body.unset.map(String) : undefined,
-					ifMatch:
-						body.if_match && typeof body.if_match === "object" && !Array.isArray(body.if_match)
-							? (body.if_match as Record<string, string | null>)
-							: undefined,
+					ifMatch: rawCond ? (rawCond as Record<string, string | null>) : undefined,
 				});
 				sendJson(res, 200, { message: updated });
 				return;

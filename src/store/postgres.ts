@@ -843,7 +843,12 @@ export class PostgresBusStore implements BusStore {
 				throw new BusError("not_found", `message #${messageId} not found`);
 			}
 			const prevLabels = { ...(row.labels ?? {}) };
-			const nextLabels = applyLabelMutation(prevLabels, options);
+			const nextLabels = applyLabelMutation(prevLabels, options, {
+				authorId: row.from_id,
+				actorId: me.id,
+				actorTrust: options.actorTrust,
+				force: options.force,
+			});
 			await tx.unsafe("update bus.messages set labels = $2::text::jsonb where id = $1", [
 				messageId,
 				JSON.stringify(nextLabels),
