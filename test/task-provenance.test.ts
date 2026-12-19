@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "vitest";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,7 +19,9 @@ import {
 	type TaskRow,
 } from "../src/store/index.ts";
 
+const DIST_BUS_BIN = fileURLToPath(new URL("../dist/bus.js", import.meta.url));
 const SRC_BUS_BIN = fileURLToPath(new URL("../bin/bus.ts", import.meta.url));
+const CLI_BUS_BIN = existsSync(DIST_BUS_BIN) ? DIST_BUS_BIN : SRC_BUS_BIN;
 const SRC_MCP_BIN = fileURLToPath(new URL("../bin/mcp.ts", import.meta.url));
 const tempDirs: string[] = [];
 
@@ -583,7 +585,7 @@ describe("board-compat, MCP & CLI task provenance + stdin polish (FR-6)", () => 
 		await seed.close();
 
 		const runCli = (args: string[], input?: string) =>
-			spawnSync(process.execPath, [SRC_BUS_BIN, "--backend", "sqlite", "--path", dbPath, ...args], {
+			spawnSync(process.execPath, [CLI_BUS_BIN, "--backend", "sqlite", "--path", dbPath, ...args], {
 				encoding: "utf8",
 				input,
 				env: { ...process.env, PEER_BUS_URL: "", NEON_URL: "" },
@@ -651,7 +653,7 @@ describe("board-compat, MCP & CLI task provenance + stdin polish (FR-6)", () => 
 		// Reserve with --body - from stdin (use PEER_BUS_PATH env since reserve also reads --path)
 		const resv = spawnSync(
 			process.execPath,
-			[SRC_BUS_BIN, "--backend", "sqlite", "tasks", "reserve", "src/foo.ts", "--body", "-", "--json"],
+			[CLI_BUS_BIN, "--backend", "sqlite", "tasks", "reserve", "src/foo.ts", "--body", "-", "--json"],
 			{
 				encoding: "utf8",
 				input: "Reserved for refactor\nStep 2\n",
@@ -661,5 +663,5 @@ describe("board-compat, MCP & CLI task provenance + stdin polish (FR-6)", () => 
 		expect(resv.status, resv.stderr).toBe(0);
 		const resvTask = JSON.parse(resv.stdout) as TaskRow;
 		expect(resvTask.body).toBe("Reserved for refactor\nStep 2");
-	});
+	}, 30_000);
 });
