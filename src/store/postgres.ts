@@ -1603,19 +1603,25 @@ export class PostgresBusStore implements BusStore {
 		me: { id: string; name: string },
 		result?: string | null,
 		nowMs = Date.now(),
+		metaPatch?: Record<string, unknown> | null,
 	): Promise<TaskRow> {
 		const nowIso = canonicalIso(nowMs);
 		const cleanResult = validateTaskResult(result);
+		const patchJson = metaPatch && Object.keys(metaPatch).length > 0 ? JSON.stringify(metaPatch) : null;
 		return await this.fencedTaskUpdate(
 			id,
 			epoch,
 			me,
 			nowMs,
 			`update bus.tasks
-			    set status = 'completed', lease_expires_at = null, result = $5, updated_at = $4::timestamptz
+			    set status = 'completed',
+			        lease_expires_at = null,
+			        result = $5,
+			        updated_at = $4::timestamptz,
+			        meta = case when $6::text is null then meta else coalesce(meta, '{}'::jsonb) || $6::text::jsonb end
 			  where id = $1 and status = 'claimed' and claimed_by_id = $2 and epoch = $3 and lease_expires_at > $4::timestamptz
 			  returning *`,
-			[id, me.id, epoch, nowIso, cleanResult],
+			[id, me.id, epoch, nowIso, cleanResult, patchJson],
 			(row) => ({
 				ts: nowIso,
 				type: "task.completed",
@@ -1630,19 +1636,25 @@ export class PostgresBusStore implements BusStore {
 		me: { id: string; name: string },
 		result?: string | null,
 		nowMs = Date.now(),
+		metaPatch?: Record<string, unknown> | null,
 	): Promise<TaskRow> {
 		const nowIso = canonicalIso(nowMs);
 		const cleanResult = validateTaskResult(result);
+		const patchJson = metaPatch && Object.keys(metaPatch).length > 0 ? JSON.stringify(metaPatch) : null;
 		return await this.fencedTaskUpdate(
 			id,
 			epoch,
 			me,
 			nowMs,
 			`update bus.tasks
-			    set status = 'failed', lease_expires_at = null, result = $5, updated_at = $4::timestamptz
+			    set status = 'failed',
+			        lease_expires_at = null,
+			        result = $5,
+			        updated_at = $4::timestamptz,
+			        meta = case when $6::text is null then meta else coalesce(meta, '{}'::jsonb) || $6::text::jsonb end
 			  where id = $1 and status = 'claimed' and claimed_by_id = $2 and epoch = $3 and lease_expires_at > $4::timestamptz
 			  returning *`,
-			[id, me.id, epoch, nowIso, cleanResult],
+			[id, me.id, epoch, nowIso, cleanResult, patchJson],
 			(row) => ({
 				ts: nowIso,
 				type: "task.failed",

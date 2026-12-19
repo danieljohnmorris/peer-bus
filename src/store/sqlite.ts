@@ -1718,12 +1718,17 @@ export class SqliteBusStore implements BusStore {
 		me: { id: string; name: string },
 		result?: string | null,
 		nowMs = Date.now(),
+		metaPatch?: Record<string, unknown> | null,
 	): Promise<TaskRow> {
 		const cleanResult = validateTaskResult(result);
 		return this.updateClaimedTaskSync(id, epoch, me, nowMs, (task, nowIso) => {
+			const nextMeta =
+				metaPatch && Object.keys(metaPatch).length > 0 ? { ...task.meta, ...metaPatch } : task.meta;
 			this.db
-				.prepare("UPDATE tasks SET status = 'completed', lease_expires_at = NULL, result = ?2, updated_at = ?3 WHERE id = ?1")
-				.run(id, cleanResult, nowIso);
+				.prepare(
+					"UPDATE tasks SET status = 'completed', lease_expires_at = NULL, result = ?2, updated_at = ?3, meta = ?4 WHERE id = ?1",
+				)
+				.run(id, cleanResult, nowIso, JSON.stringify(nextMeta));
 			this.emitEventSync({
 				ts: nowIso,
 				type: "task.completed",
@@ -1741,12 +1746,17 @@ export class SqliteBusStore implements BusStore {
 		me: { id: string; name: string },
 		result?: string | null,
 		nowMs = Date.now(),
+		metaPatch?: Record<string, unknown> | null,
 	): Promise<TaskRow> {
 		const cleanResult = validateTaskResult(result);
 		return this.updateClaimedTaskSync(id, epoch, me, nowMs, (task, nowIso) => {
+			const nextMeta =
+				metaPatch && Object.keys(metaPatch).length > 0 ? { ...task.meta, ...metaPatch } : task.meta;
 			this.db
-				.prepare("UPDATE tasks SET status = 'failed', lease_expires_at = NULL, result = ?2, updated_at = ?3 WHERE id = ?1")
-				.run(id, cleanResult, nowIso);
+				.prepare(
+					"UPDATE tasks SET status = 'failed', lease_expires_at = NULL, result = ?2, updated_at = ?3, meta = ?4 WHERE id = ?1",
+				)
+				.run(id, cleanResult, nowIso, JSON.stringify(nextMeta));
 			this.emitEventSync({
 				ts: nowIso,
 				type: "task.failed",
