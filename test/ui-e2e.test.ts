@@ -1152,4 +1152,71 @@ describeE2e("Real-browser Playwright E2E (dist/bus.js ui)", () => {
 		expect(errors).toEqual([]);
 		await store.close();
 	}, 25_000);
+
+	test("Supervisor Triage E2E: roster role/locks, pending_brief_edit Live vs Proposed diff approval, Pinned filter, and injection warning", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "peer-bus-e2e-triage-"));
+		cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+		const dbPath = join(dir, "bus.sqlite");
+		const store = new SqliteBusStore(dbPath);
+		await store.migrate();
+
+		const alice = { id: "codex:alice", name: "alice@hades", host: localHost(), agent: "codex", cwd: "/repo" };
+		const bob = { id: "claude:bob", name: "bob@hades", host: localHost(), agent: "claude-code", cwd: "/repo" };
+		await store.heartbeat(alice, { status: "idle", label: "auth work", meta: { repo: "peer-bus", branch: "feat/v1.8" } });
+		await store.setSessionProfile(alice.id, { role: "backend", seat: "auth-owner" });
+		await store.heartbeat(bob, { status: "idle", label: "review work" });
+		await store.reserveTask(alice, { paths: ["src/auth/"], repo: "peer-bus" });
+
+		const t = await store.createTask(alice, { title: "Rotate signing keys", body: "Keep old key 24h", channel: "auth" });
+		await store.updateTask(t.id, bob, { title: "Rotate signing keys immediately", body: "Drop old key after 1h" });
+
+		await store.send(alice, "#auth", "note", "Pinned ADR note", { labels: { pin: "adr" } });
+		await store.send(bob, "#auth", "note", "Flagged peer message", {
+			meta: { security: { injection_flagged: true, findings: ["system_prompt_override"] } },
+		});
+
+		const server = await startBuiltUi(dbPath, ["--supervisor"]);
+		const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: "dark" });
+		cleanups.push(() => ctx.close());
+		const page = await ctx.newPage();
+		const errors = attachErrorWatchers(page);
+
+		await page.goto(server.baseUrl, { waitUntil: "domcontentloaded" });
+		await page.waitForSelector("#roster-list .agent-row");
+
+		// 1. Roster shows role, seat, repo@branch & locks
+		const rosterText = (await page.locator("#roster-list").textContent()) ?? "";
+		expect(rosterText).toContain("role:backend");
+		expect(rosterText).toContain("seat:auth-owner");
+		expect(rosterText).toContain("locks:src/auth/");
+
+		// 2. Inbox shows Live brief vs Proposed edit diff; clicking Approve promotes it cleanly!
+		await page.waitForSelector(".brief-diff");
+		const diffText = (await page.locator(".brief-diff").first().textContent()) ?? "";
+		expect(diffText).toContain("Live brief");
+		expect(diffText).toContain("Proposed edit");
+		expect(diffText).toContain("Rotate signing keys immediately");
+
+		await page.locator(".nudge-box button", { hasText: "Approve & wake" }).first().click();
+		await waitForCondition(
+			async () => (await store.getTask(t.id))?.title === "Rotate signing keys immediately",
+			"supervisor UI approves human_only brief-edit hold",
+		);
+
+		// 3. Messages view shows injection warning and Pinned filter isolates pinned notes
+		await page.locator('[data-view="messages"]').first().click();
+		await page.waitForSelector("#message-list .act-warn-chip");
+		await page.locator("#filter-pinned").click();
+		await waitForCondition(
+			async () => {
+				const txt = (await page.locator("#message-list").textContent()) ?? "";
+				return txt.includes("Pinned ADR note") && !txt.includes("Flagged peer message");
+			},
+			"Pinned toggle filters to pinned notes only",
+		);
+
+		await expectNoHorizontalOverflow(page);
+		expect(errors).toEqual([]);
+		await store.close();
+	}, 25_000);
 });

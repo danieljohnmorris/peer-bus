@@ -347,6 +347,7 @@ export const INDEX_HTML = `<!doctype html>
             <input id="filter-channel" class="field field-sm" type="search" placeholder="channel (e.g. auth)" autocomplete="off">
             <input id="filter-label" class="field field-sm" type="search" placeholder="label (k=v)" autocomplete="off">
             <input id="filter-search" class="field" type="search" placeholder="search messages…" autocomplete="off">
+            <button type="button" id="filter-pinned" class="jv-pill" aria-pressed="false">Pinned</button>
             <button type="submit" class="btn-primary">Filter</button>
             <button type="button" id="filter-reset" class="btn-subtle">Reset</button>
           </form>
@@ -1210,6 +1211,21 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   cursor: pointer;
 }
 .thread-sec-head:hover { color: var(--ink); }
+.brief-diff {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+  margin: 8px 0;
+  padding: 8px 10px;
+  border-left: 2px solid var(--warn-ink);
+  background: var(--bg-soft);
+  font-size: 12px;
+}
+.brief-diff-col { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.brief-diff-label { font-family: var(--mono); font-size: 11px; color: var(--ink-3); text-transform: uppercase; letter-spacing: 0.03em; }
+.brief-diff-title { font-weight: 600; color: var(--ink); word-break: break-word; }
+.brief-diff-body { color: var(--ink-2); white-space: pre-wrap; word-break: break-word; margin: 0; font-family: var(--mono); font-size: 11.5px; }
+.act-warn-chip { color: var(--warn-ink); border-color: var(--warn-ink); font-weight: 500; }
 .thread-sec-noise .thread-sec-head { color: var(--ink-3); }
 .thread-sec-count { color: var(--ink-3); }
 .thread-new-dot {
@@ -1603,6 +1619,7 @@ export const APP_JS = String.raw`(() => {
     channel: "",
     label: "",
     search: "",
+    pinnedOnly: false,
     openThreadId: null,
     supervisor: false,
     actor: null,
@@ -2168,7 +2185,27 @@ export const APP_JS = String.raw`(() => {
       : "";
     if (prompt) box.appendChild(mk("p", "nudge-copy", prompt));
 
-    const metaLine = mk("div", "muted", "Held by " + (t.claimed_by_name || t.claimed_by_id || "unknown"));
+    const pendingEdit = t.meta && t.meta.pending_brief_edit && typeof t.meta.pending_brief_edit === "object"
+      ? t.meta.pending_brief_edit
+      : null;
+    if (pendingEdit) {
+      const diff = mk("div", "brief-diff");
+      const liveCol = mk("div", "brief-diff-col");
+      liveCol.appendChild(mk("div", "brief-diff-label", "Live brief"));
+      liveCol.appendChild(mk("div", "brief-diff-title", t.title || ""));
+      if (t.body) liveCol.appendChild(mk("pre", "brief-diff-body", t.body));
+      diff.appendChild(liveCol);
+
+      const propCol = mk("div", "brief-diff-col");
+      const editorLabel = pendingEdit.editor_name ? " (" + shortSessionName(pendingEdit.editor_name) + ")" : "";
+      propCol.appendChild(mk("div", "brief-diff-label", "Proposed edit" + editorLabel));
+      propCol.appendChild(mk("div", "brief-diff-title", pendingEdit.title || t.title || ""));
+      if (pendingEdit.body) propCol.appendChild(mk("pre", "brief-diff-body", pendingEdit.body));
+      diff.appendChild(propCol);
+      box.appendChild(diff);
+    }
+
+    const metaLine = mk("div", "muted", "Held by " + (t.claimed_by_name || t.claimed_by_id || (pendingEdit && pendingEdit.editor_name) || "unknown"));
     box.appendChild(metaLine);
 
     const controls = mk("div", "nudge-controls");
@@ -2277,6 +2314,13 @@ export const APP_JS = String.raw`(() => {
     const mdl = shortModelName(s.model);
     if (mdl) bits.push(mdl);
     if (s.agent) bits.push(s.agent);
+    if (s.role) bits.push("role:" + s.role);
+    if (s.seat) bits.push("seat:" + s.seat);
+    if (s.repo) bits.push(s.branch ? s.repo + "@" + s.branch : s.repo);
+    const locks = state.snapshot && state.snapshot.reservations && Array.isArray(state.snapshot.reservations[s.id])
+      ? state.snapshot.reservations[s.id]
+      : null;
+    if (locks && locks.length > 0) bits.push("locks:" + locks.slice(0, 2).join(","));
     if (childCount > 0) bits.push(childCount + (childCount === 1 ? " subagent" : " subagents"));
     if (heldTask) bits.push("#" + heldTask.id);
     meta.appendChild(mk("span", "", " · " + bits.join(" · ")));
@@ -3481,6 +3525,9 @@ export const APP_JS = String.raw`(() => {
     left.appendChild(mk("span", "act-dest", dest));
     left.appendChild(mk("span", "act-kind" + (m.kind === "ask" ? " act-kind-ask" : m.kind === "steer" ? " act-kind-steer" : ""), m.kind));
     left.appendChild(mk("span", "act-id", "#" + m.id));
+    if (m.meta && m.meta.security && m.meta.security.injection_flagged) {
+      left.appendChild(mk("span", "meta-chip act-warn-chip", "injection warning"));
+    }
     head.appendChild(left);
     const timeEl = mk("span", "act-time", formatRelativeTime(m.ts));
     timeEl.title = formatTs(m.ts);
@@ -3565,6 +3612,20 @@ export const APP_JS = String.raw`(() => {
         }
       });
       foot.appendChild(ackBtn);
+
+      const isPinned = Boolean(m.labels && m.labels.pin && String(m.labels.pin).toLowerCase() !== "false");
+      const pinBtn = mk("button", "text-action", isPinned ? "unpin" : "pin");
+      pinBtn.type = "button";
+      pinBtn.addEventListener("click", async () => {
+        try {
+          await apiPost("/api/messages/" + m.id + "/pin", { pin: isPinned ? false : true });
+          showToast(isPinned ? "Unpinned #" + m.id : "Pinned #" + m.id);
+          await loadSnapshot();
+        } catch (e) {
+          showToast(e instanceof Error ? e.message : String(e), true);
+        }
+      });
+      foot.appendChild(pinBtn);
     }
     if (showThreadBtn) {
       const rootId = m.thread_id || m.id;
@@ -4574,6 +4635,7 @@ export const APP_JS = String.raw`(() => {
     if (state.channel) params.set("channel", state.channel);
     if (state.label) params.append("label", state.label);
     if (state.search) params.set("search", state.search);
+    if (state.pinnedOnly) params.set("pinned", "1");
     const qs = params.toString();
     const res = await fetch("/api/snapshot" + (qs ? "?" + qs : ""));
     if (res.status === 401) {
@@ -4600,13 +4662,26 @@ export const APP_JS = String.raw`(() => {
     state.search = el("filter-search").value.trim();
     void loadSnapshot();
   });
+  if (el("filter-pinned")) {
+    el("filter-pinned").addEventListener("click", () => {
+      state.pinnedOnly = !state.pinnedOnly;
+      el("filter-pinned").setAttribute("aria-pressed", state.pinnedOnly ? "true" : "false");
+      el("filter-pinned").classList.toggle("active", state.pinnedOnly);
+      void loadSnapshot();
+    });
+  }
   el("filter-reset").addEventListener("click", () => {
     state.channel = "";
     state.label = "";
     state.search = "";
+    state.pinnedOnly = false;
     el("filter-channel").value = "";
     el("filter-label").value = "";
     el("filter-search").value = "";
+    if (el("filter-pinned")) {
+      el("filter-pinned").setAttribute("aria-pressed", "false");
+      el("filter-pinned").classList.remove("active");
+    }
     void loadSnapshot();
   });
   el("clear-channel").addEventListener("click", () => {

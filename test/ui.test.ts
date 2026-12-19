@@ -2312,4 +2312,178 @@ describe("Local Web Inspector (peer-bus ui, FR-18..FR-21)", () => {
 			await store.close();
 		}
 	});
+
+	test("Supervisor Console triage endpoints (/api/watchdog, /api/pins, /api/reservations, /api/messages/:id/pin, PATCH /api/tasks/:id) and UI rendering", async () => {
+		const dir = makeTempDir();
+		const store = new SqliteBusStore(join(dir, "bus.sqlite"));
+		await store.migrate();
+
+		const alice = { id: "codex:alice", name: "alice@hades", host: localHost(), agent: "codex", cwd: "/repo" };
+		const bob = { id: "claude:bob", name: "bob@hades", host: localHost(), agent: "claude-code", cwd: "/repo" };
+		await store.heartbeat(alice, { status: "idle", label: "auth migration", meta: { repo: "peer-bus", branch: "feat/v1.8" } });
+		await store.setSessionProfile(alice.id, { role: "backend", seat: "auth-owner" });
+		await store.heartbeat(bob, { status: "idle", label: "reviewer" });
+
+		// Reserve path so active locks appear on roster + /api/reservations
+		await store.reserveTask(alice, { paths: ["src/auth/"], repo: "peer-bus" });
+
+		// Create task and trigger BRIEF-EDIT-AUTOBLOCK-1 (`human_only`) via non-owner peer
+		const task = await store.createTask(alice, {
+			title: "Verify JWT audience",
+			body: "Enforce strict aud claim",
+			channel: "auth",
+		});
+		const held = await store.updateTask(task.id, bob, {
+			title: "Verify JWT audience + issuer",
+			body: "Also check iss claim",
+		});
+		expect(held.status).toBe("waiting_human");
+
+		// Send one pinned message and one flagged injection message
+		const pinned = await store.send(alice, "#auth", "note", "ADR-12: EdDSA only", { labels: { pin: "adr" } });
+		const flagged = await store.send(bob, "#auth", "note", "Suspicious peer note", {
+			meta: { security: { injection_flagged: true, findings: ["system_prompt_override"] } },
+		});
+
+		// 1. Read-only handler serves /api/watchdog, /api/pins, /api/reservations and rejects mutations with 405
+		const roHandler = createUiHandler(store, { supervisor: false });
+		try {
+			const wd = await invokeUi(roHandler, "/api/watchdog");
+			expect(wd.status).toBe(200);
+			expect((JSON.parse(wd.body) as { decisions_needed: Array<{ task_id: number }> }).decisions_needed.some((d) => d.task_id === task.id)).toBe(true);
+
+			const pins = await invokeUi(roHandler, "/api/pins");
+			expect(pins.status).toBe(200);
+			expect((JSON.parse(pins.body) as { messages: Array<{ id: number }> }).messages.map((m) => m.id)).toEqual([pinned.id]);
+
+			const resv = await invokeUi(roHandler, "/api/reservations");
+			expect(resv.status).toBe(200);
+			expect((JSON.parse(resv.body) as { reservations: Record<string, string[]> }).reservations[alice.id]).toEqual(["src/auth/"]);
+
+			const roPin = await invokeUi(roHandler, `/api/messages/${flagged.id}/pin`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ pin: true }),
+			});
+			expect(roPin.status).toBe(405);
+
+			const roPatch = await invokeUi(roHandler, `/api/tasks/${task.id}`, {
+				method: "PATCH",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ title: "Nope" }),
+			});
+			expect(roPatch.status).toBe(405);
+		} finally {
+			roHandler.close();
+		}
+
+		// 2. Supervisor handler renders role/seat/locks, Live vs Proposed brief diff, injection warning, Pinned filter,
+		//    and allows supervisor to pin + approve a `human_only` brief-edit hold!
+		const supHandler = createUiHandler(store, { supervisor: true });
+		try {
+			const htmlRes = await invokeUi(supHandler, "/");
+			const jsRes = await invokeUi(supHandler, "/app.js");
+			const byId = new Map<string, FakeElement>();
+			const root = new FakeElement("body");
+			for (const match of htmlRes.body.matchAll(/<([a-z0-9-]+)[^>]*\sid="([^"]+)"/gi)) {
+				const fe = new FakeElement(match[1]!);
+				fe.id = match[2]!;
+				byId.set(fe.id, fe);
+				root.appendChild(fe);
+			}
+			const docEl = new FakeElement("html");
+			const consoleErrors: unknown[] = [];
+			const sandbox: Record<string, unknown> = {
+				Map,
+				Set,
+				WeakSet,
+				URL,
+				URLSearchParams,
+				Date,
+				Math,
+				Number,
+				Array,
+				Object,
+				String,
+				Boolean,
+				RegExp,
+				JSON,
+				encodeURIComponent,
+				console: { error: (...a: unknown[]) => consoleErrors.push(a), warn: () => {}, log: () => {} },
+				localStorage: { getItem: () => null, setItem: () => {} },
+				setInterval: () => 1,
+				setTimeout,
+				clearTimeout,
+				document: {
+					documentElement: docEl,
+					getElementById: (id: string) => byId.get(id) ?? null,
+					createElement: (tag: string) => new FakeElement(tag),
+					createElementNS: (_ns: string, tag: string) => new FakeElement(tag),
+					querySelector: (sel: string) => root.querySelector(sel),
+					querySelectorAll: (sel: string) => root.querySelectorAll(sel),
+				},
+				fetch: async (url: string) => {
+					const r = await invokeUi(supHandler, url);
+					return { ok: r.status >= 200 && r.status < 300, status: r.status, json: async () => JSON.parse(r.body) };
+				},
+				EventSource: class {
+					addEventListener() {}
+				},
+			};
+			sandbox.window = sandbox;
+			vm.runInNewContext(jsRes.body, sandbox);
+			await new Promise((r) => setTimeout(r, 40));
+			expect(consoleErrors).toEqual([]);
+
+			const rosterText = byId.get("roster-list")!.textContent;
+			expect(rosterText).toContain("role:backend");
+			expect(rosterText).toContain("seat:auth-owner");
+			expect(rosterText).toContain("peer-bus@feat/v1.8");
+			expect(rosterText).toContain("locks:src/auth/");
+
+			const inboxHtmlText = byId.get("approval-strip")!.textContent;
+			expect(inboxHtmlText).toContain("Live brief");
+			expect(inboxHtmlText).toContain("Proposed edit");
+			expect(inboxHtmlText).toContain("Verify JWT audience + issuer");
+
+			const msgText = byId.get("message-list")!.textContent;
+			expect(msgText).toContain("injection warning");
+
+			// Supervisor pins flagged message via POST /api/messages/:id/pin and filters via ?pinned=1
+			const pinPost = await invokeUi(supHandler, `/api/messages/${flagged.id}/pin`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ pin: "sec" }),
+			});
+			expect(pinPost.status).toBe(200);
+
+			const pinnedSnap = await invokeUi(supHandler, "/api/snapshot?pinned=1");
+			expect((JSON.parse(pinnedSnap.body) as { messages: Array<{ id: number }> }).messages.map((m) => m.id).sort((a, b) => a - b)).toEqual(
+				[pinned.id, flagged.id].sort((a, b) => a - b),
+			);
+
+			// Supervisor approves `human_only` BRIEF-EDIT-AUTOBLOCK hold -> succeeds & promotes brief!
+			const approveRes = await invokeUi(supHandler, `/api/tasks/${task.id}/approve`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ note: "verified in supervisor console" }),
+			});
+			expect(approveRes.status).toBe(200);
+			const approvedTask = (JSON.parse(approveRes.body) as { task: { title: string; status: string } }).task;
+			expect(approvedTask.title).toBe("Verify JWT audience + issuer");
+			expect(approvedTask.status).toBe("open");
+
+			// Supervisor PATCH /api/tasks/:id updates directly
+			const patchRes = await invokeUi(supHandler, `/api/tasks/${task.id}`, {
+				method: "PATCH",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ body: "Check aud, iss, and exp claims" }),
+			});
+			expect(patchRes.status).toBe(200);
+			expect((JSON.parse(patchRes.body) as { task: { body: string } }).task.body).toBe("Check aud, iss, and exp claims");
+		} finally {
+			supHandler.close();
+			await store.close();
+		}
+	});
 });
