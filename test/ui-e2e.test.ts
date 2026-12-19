@@ -870,4 +870,122 @@ describeE2e("Real-browser Playwright E2E (dist/bus.js ui)", () => {
 		await expectNoHorizontalOverflow(page);
 		expect(errors).toEqual([]);
 	}, 20_000);
+
+	test("Nodes strip renders live telemetry bars, updates via SSE, and gates Drain/Cancel controls to --supervisor mode", async () => {
+		const { dbPath } = createTempWorkspace();
+		const store = new SqliteBusStore(dbPath);
+		await store.migrate();
+
+		const nodeId = "node:omarchy-e2e:4200:ef";
+		const nodeIdent = { id: nodeId, name: "node@omarchy-e2e#ef", host: "omarchy-e2e", agent: "node" };
+		const publishNodeTel = async (overrides: Partial<{ slots_busy: number; load_ratio: number; draining: boolean; active_task_ids: number[] }> = {}) => {
+			await store.heartbeat(nodeIdent, {
+				status: overrides.slots_busy ? "working" : "idle",
+				label: overrides.draining ? "draining (0/4)" : `slots ${overrides.slots_busy ?? 1}/4`,
+				meta: {
+					role: "node",
+					capabilities: ["linux", "x64", "rust", "codex"],
+					node: {
+						schema: "node/v1",
+						slots_max: 4,
+						slots_busy: overrides.slots_busy ?? 1,
+						active_task_ids: overrides.active_task_ids ?? [],
+						cpu_count: 16,
+						load_1m: Number(((overrides.load_ratio ?? 0.24) * 16).toFixed(2)),
+						load_ratio: overrides.load_ratio ?? 0.24,
+						mem_free_mb: 24576,
+						mem_total_mb: 32768,
+						platform: "linux",
+						arch: "x64",
+						distro: "omarchy",
+						gpu: null,
+						allow_modes: ["compute", "agent"],
+						allow_agents: ["codex"],
+						allow_repos: ["danieljohnmorris/*"],
+						max_load_ratio: 0.85,
+						min_free_mem_mb: 1024,
+						draining: overrides.draining ?? false,
+						auth_mode: "hmac",
+					},
+				},
+			});
+		};
+
+		const t = await store.createTask(nodeIdent, {
+			title: "offload: cargo test --workspace",
+			channel: "offload",
+			labels: { kind: "offload", mode: "compute" },
+		});
+		await store.claimTask(nodeIdent, { id: t.id, leaseSeconds: 600 });
+		await publishNodeTel({ slots_busy: 1, load_ratio: 0.24, draining: false, active_task_ids: [t.id] });
+
+		// 1. Read-only mode: Nodes strip renders telemetry & active task chip, hides Drain/Cancel, and rejects POST with 405
+		const roServer = await startBuiltUi(dbPath);
+		const roCtx = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: "dark" });
+		cleanups.push(() => roCtx.close());
+		const roPage = await roCtx.newPage();
+		const roErrors = attachErrorWatchers(roPage);
+
+		await roPage.goto(roServer.baseUrl, { waitUntil: "domcontentloaded" });
+		await roPage.waitForSelector("#nodes-strip-list .node-card");
+		const roStripText = (await roPage.locator("#nodes-strip-sec").textContent()) ?? "";
+		expect(roStripText).toContain("omarchy-e2e");
+		expect(roStripText).toContain("slots 1/4");
+		expect(roStripText).toContain("load 0.24");
+		expect(roStripText).toContain("24/32G");
+		expect(roStripText).toContain("cargo test --workspace");
+		expect(await roPage.locator("#nodes-strip-list button[data-node-action]").count()).toBe(0);
+		expect(await roPage.locator("#nodes-strip-list button[data-cancel-task-id]").count()).toBe(0);
+		await expectNoHorizontalOverflow(roPage);
+		expect(roErrors).toEqual([]);
+		const roDrainStatus = await roPage.evaluate(async (nid: string) => {
+			const res = await fetch("/api/nodes/" + encodeURIComponent(nid) + "/drain", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: "{}",
+			});
+			return res.status;
+		}, nodeId);
+		expect(roDrainStatus).toBe(405);
+		await roServer.stop();
+
+		// 2. Supervisor mode: Drain, SSE telemetry update -> draining badge + Resume button, and Cancel active offload task
+		const supServer = await startBuiltUi(dbPath, ["--supervisor"]);
+		const supCtx = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: "dark" });
+		cleanups.push(() => supCtx.close());
+		const page = await supCtx.newPage();
+		const errors = attachErrorWatchers(page);
+
+		await page.goto(supServer.baseUrl, { waitUntil: "domcontentloaded" });
+		await page.waitForSelector("#nodes-strip-list .node-card");
+		expect(await page.locator('#nodes-strip-list button[data-node-action="drain"]').isVisible()).toBe(true);
+
+		// Click Drain -> sends node_control=drain message to worker node
+		await page.locator('#nodes-strip-list button[data-node-action="drain"]').click();
+		await waitForCondition(async () => {
+			const msgs = await store.recent(nodeId, 10);
+			return msgs.some((m) => (m.meta?.data as Record<string, unknown> | undefined)?.node_control === "drain");
+		}, "node drain control message");
+
+		// Simulate node heartbeat reflecting draining=true & higher CPU load -> SSE pushes live update to browser
+		await publishNodeTel({ slots_busy: 1, load_ratio: 0.72, draining: true, active_task_ids: [t.id] });
+		await waitForCondition(
+			async () => ((await page.locator("#nodes-strip-list").textContent()) ?? "").includes("load 0.72"),
+			"SSE live node telemetry update",
+		);
+		expect(await page.locator("#nodes-strip-list .node-badge-draining").textContent()).toBe("draining");
+		expect(await page.locator('#nodes-strip-list button[data-node-action="resume"]').isVisible()).toBe(true);
+
+		// Click Cancel on the active offloaded task chip -> cancels task in store and removes chip
+		await page.locator(`#nodes-strip-list button[data-cancel-task-id="${t.id}"]`).click();
+		await waitForCondition(async () => (await store.getTask(t.id))?.status === "cancelled", "offload task cancelled via UI");
+		await waitForCondition(
+			async () => (await page.locator(`#nodes-strip-list .node-task-chip[data-task-id="${t.id}"]`).count()) === 0,
+			"cancelled task chip removed from node card",
+		);
+
+		await expectNoHorizontalOverflow(page);
+		expect(errors).toEqual([]);
+		await store.close();
+	}, 25_000);
 });

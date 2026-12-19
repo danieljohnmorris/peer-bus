@@ -26,7 +26,9 @@ import {
 	MAX_LOG_ATTACHMENT_BYTES,
 	NonceReplayCache,
 	extractOffloadSpec,
+	isNodeEligibleToClaim,
 	loadTrustedKeys,
+	matchesPlacementConstraints,
 	resolveNodeSecret,
 	verifyOffloadAuthorization,
 	type NodeAuthMode,
@@ -36,6 +38,7 @@ import {
 	type OffloadResultV1,
 	type OffloadSpecV1,
 } from "./node-spec.ts";
+export { isNodeEligibleToClaim, matchesPlacementConstraints };
 import {
 	SAFE_GIT_ARGS,
 	cleanupWorkerWorkspace,
@@ -272,49 +275,10 @@ export function computeHeadroom(telemetry: NodeTelemetryV1): number {
 	return clamp(cpuAvail * slotAvail, 0, 1);
 }
 
-export function isNodeEligibleToClaim(telemetry: NodeTelemetryV1): boolean {
-	return (
-		!telemetry.draining &&
-		telemetry.slots_busy < telemetry.slots_max &&
-		telemetry.load_ratio <= telemetry.max_load_ratio &&
-		telemetry.mem_free_mb >= telemetry.min_free_mem_mb
-	);
-}
-
 export function computeClaimJitterMs(headroom: number, rng: () => number = Math.random, scale = 1): number {
 	if (scale <= 0) return 0;
 	const h = clamp(headroom, 0, 1);
 	return Math.round(((1 - h) * 1500 + rng() * 150) * scale);
-}
-
-export function matchesPlacementConstraints(
-	spec: OffloadSpecV1,
-	telemetry: NodeTelemetryV1,
-	capabilities: readonly string[],
-	hostName: string,
-): { ok: true } | { ok: false; reason: string } {
-	if (spec.require_host && spec.require_host.trim().toLowerCase() !== hostName.toLowerCase()) {
-		return { ok: false, reason: `host '${hostName}' != require_host '${spec.require_host}'` };
-	}
-	if (spec.require_os && spec.require_os.trim().toLowerCase() !== telemetry.platform.toLowerCase()) {
-		return { ok: false, reason: `os '${telemetry.platform}' != require_os '${spec.require_os}'` };
-	}
-	if (spec.require_arch && spec.require_arch.trim().toLowerCase() !== telemetry.arch.toLowerCase()) {
-		return { ok: false, reason: `arch '${telemetry.arch}' != require_arch '${spec.require_arch}'` };
-	}
-	if (typeof spec.min_free_mem_mb === "number" && telemetry.mem_free_mb < spec.min_free_mem_mb) {
-		return { ok: false, reason: `free RAM ${telemetry.mem_free_mb}MB < min_free_mem_mb ${spec.min_free_mem_mb}MB` };
-	}
-	if (spec.require_caps && spec.require_caps.length > 0) {
-		const capSet = new Set(capabilities.map((c) => c.trim().toLowerCase()));
-		for (const req of spec.require_caps) {
-			const norm = req.trim().toLowerCase();
-			if (norm && !capSet.has(norm)) {
-				return { ok: false, reason: `missing capability '${norm}'` };
-			}
-		}
-	}
-	return { ok: true };
 }
 
 /**

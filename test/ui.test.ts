@@ -1691,4 +1691,120 @@ describe("Local Web Inspector (peer-bus ui, FR-18..FR-21)", () => {
 			await store.close();
 		}
 	});
+
+	test("exposes normalized nodes telemetry in /api/snapshot and gates drain/resume/cancel strictly to --supervisor mode", async () => {
+		const dir = makeTempDir("peer-bus-ui-nodes-");
+		const store = new SqliteBusStore(join(dir, "bus.sqlite"));
+		await store.migrate();
+
+		const worker = { id: "node:omarchy-2:9001:aa", name: "node@omarchy-2#aa", host: "omarchy-2", agent: "node" };
+		await store.heartbeat(worker, {
+			status: "working",
+			label: "slots 1/4",
+			meta: {
+				role: "node",
+				capabilities: ["linux", "x64", "rust", "codex"],
+				node: {
+					schema: "node/v1",
+					slots_max: 4,
+					slots_busy: 1,
+					active_task_ids: [],
+					cpu_count: 16,
+					load_1m: 2.88,
+					load_ratio: 0.18,
+					mem_free_mb: 26624,
+					mem_total_mb: 32768,
+					platform: "linux",
+					arch: "x64",
+					distro: "omarchy",
+					gpu: null,
+					allow_modes: ["compute", "agent"],
+					allow_agents: ["codex"],
+					allow_repos: ["*"],
+					max_load_ratio: 0.85,
+					min_free_mem_mb: 1024,
+					draining: false,
+					auth_mode: "hmac",
+				},
+			},
+		});
+		const task = await store.createTask(worker, {
+			title: "offload: cargo test",
+			channel: "offload",
+			labels: { kind: "offload", mode: "compute" },
+		});
+		await store.claimTask(worker, { id: task.id, leaseSeconds: 300 });
+
+		// Read-only handler serves nodes snapshot but rejects drain/cancel POST with 405
+		const ro = createUiHandler(store, { host: "127.0.0.1", supervisor: false });
+		try {
+			const snapRes = await invokeUi(ro, "/api/snapshot");
+			expect(snapRes.status).toBe(200);
+			const snap = JSON.parse(snapRes.body) as {
+				nodes: Array<{ id: string; host: string; telemetry: { slots_max: number; load_ratio: number }; active_tasks: Array<{ id: number }> }>;
+			};
+			expect(snap.nodes).toHaveLength(1);
+			expect(snap.nodes[0]!.host).toBe("omarchy-2");
+			expect(snap.nodes[0]!.telemetry.slots_max).toBe(4);
+			expect(snap.nodes[0]!.active_tasks.map((t) => t.id)).toEqual([task.id]);
+
+			expect(
+				(
+					await invokeUi(ro, `/api/nodes/${encodeURIComponent(worker.id)}/drain`, {
+						method: "POST",
+						headers: { "content-type": "application/json" },
+						body: "{}",
+					})
+				).status,
+			).toBe(405);
+			expect(
+				(
+					await invokeUi(ro, `/api/tasks/${task.id}/cancel`, {
+						method: "POST",
+						headers: { "content-type": "application/json" },
+						body: "{}",
+					})
+				).status,
+			).toBe(405);
+		} finally {
+			ro.close();
+		}
+
+		// Supervisor handler executes drain, resume, and cancel cleanly
+		const sup = createUiHandler(store, { host: "127.0.0.1", supervisor: true });
+		try {
+			const drainRes = await invokeUi(sup, `/api/nodes/${encodeURIComponent(worker.id)}/drain`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: "{}",
+			});
+			expect(drainRes.status).toBe(200);
+			const drainJson = JSON.parse(drainRes.body) as { ok: boolean; action: string; message_id: number };
+			expect(drainJson.ok).toBe(true);
+			expect(drainJson.action).toBe("drain");
+
+			const ctrlMsg = await store.getMessage(drainJson.message_id);
+			expect(ctrlMsg?.to_id).toBe(worker.id);
+			expect((ctrlMsg?.meta?.data as Record<string, unknown>)?.node_control).toBe("drain");
+
+			const resumeRes = await invokeUi(sup, `/api/nodes/${encodeURIComponent(worker.id)}/resume`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: "{}",
+			});
+			expect(resumeRes.status).toBe(200);
+			expect((JSON.parse(resumeRes.body) as { action: string }).action).toBe("resume");
+
+			const cancelRes = await invokeUi(sup, `/api/tasks/${task.id}/cancel`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: "{}",
+			});
+			expect(cancelRes.status).toBe(200);
+			expect((await store.getTask(task.id))?.status).toBe("cancelled");
+		} finally {
+			sup.close();
+			await store.close();
+		}
+	});
 });

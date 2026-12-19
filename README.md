@@ -246,6 +246,7 @@ bunx --bun peer-bus migrate   # or: bun bin/bus.ts migrate (from source)
 
 ## Coordination features
 
+- **Zero-Port Compute & Agent Offloading (`peer-bus node`, `peer-bus offload`):** Turn idle Linux/Omarchy/macOS machines into pull-based compute & coding-agent worker nodes with zero inbound ports, headroom-weighted load balancing, automatic `git bundle` + dirty diff + untracked workspace sync (plus opt-in `--sync tailscale-rsync`), `PGID` / `systemd-run --user --scope` containment, `NO-REMOTE-EXEC-1` cryptographic verification (HMAC-SHA256 or pinned Ed25519), secret redaction, remote `claude`/`codex`/`agy`/`omp` agent runs with `handoff/v1` wakes, and live **Nodes** capacity telemetry + Drain/Cancel controls in `peer-bus ui`.
 - **Roles, Persistent Seats & Advisory File Reservations (`role:<role>`, `seat:<seat>`, `peer_tasks({ action: "reserve" })`):** Route directly to idle role/capability peers instead of noisy broadcasts, transfer persistent seats across `/clear` and harness swaps, and claim leased repo/path reservations with `<2ms` zero-DB PreToolUse edit collision guards in Claude Code and Codex.
 - **Swarm Hygiene (`handoff/v1`, Pinned Blackboard, Loop Guard & Stall Watchdog):** Typed `handoff/v1` task handoffs, pinned CAS blackboard decisions (`peer-bus pins`) that survive pruning, automatic anti-chatter wake suppression, and `peer-bus watchdog` stall diagnostics (`decisions_needed`, `orphaned_claims`, `deadlocked_dependencies`, `idle_ready`).
 - **Prompt-Injection & Secret Hardening:** Homoglyph/bidi prompt-injection scanning, fail-closed inline secret blocking across messages/labels/tasks, Ed25519 provenance signing & trust zones (`NO-COMMAND-PUSH-1`), `<peer-bus-message>` untrusted-data fences, `BRIEF-EDIT-AUTOBLOCK-1` task brief protection, and `no_collusion` reciprocal approval defense.
@@ -289,6 +290,12 @@ peer-bus tasks create "Run E2E suite" --channel dev --needs 1
 peer-bus tasks hold 1 --epoch 1 --reason "Approve production deploy?"
 peer-bus tasks approve 1 --note "lgtm"
 peer-bus tasks run --channel dev --lease 15m -- npm test
+peer-bus node init-secret
+peer-bus node --slots 4 --allow-repo "owner/*" --allow-cmd cargo,bun,pytest --allow-agents claude,codex --systemd-scope
+peer-bus node install-systemd --slots 4 --allow-repo "owner/*" --allow-cmd cargo,bun,pytest
+peer-bus node drain omarchy-2
+peer-bus offload --cap rust -- cargo test --workspace
+peer-bus offload --agent codex --cap linux,rust --async --branch feat/proofs -- "Add proofs and push branch"
 peer-bus ui --port 4173
 peer-bus ui --supervisor --trust-tailscale --allow-user you@example.com
 tailscale serve --bg http://127.0.0.1:4173
@@ -314,6 +321,7 @@ peer-bus stats --backend md --path /tmp/bus.md
 | `PEER_BUS_CLAUDE_STEER_MODE` | Claude Code `PreToolUse` steer mode: `context` (default, non-blocking) or `deny` (one-shot tool block) |
 | `PEER_BUS_UI_TOKEN` | Bearer/cookie auth token for `peer-bus ui --supervisor` |
 | `PEER_BUS_UI_ALLOW_USER` | Comma-separated Tailscale login(s) allowed when running `peer-bus ui --trust-tailscale` |
+| `PEER_BUS_NODE_SECRET` | Shared HMAC-SHA256 cluster secret for signing & verifying cross-machine `peer-bus offload` specs (also read from `~/.config/peer-bus/postgres.env`) |
 
 ## Security & trust model
 

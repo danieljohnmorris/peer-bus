@@ -474,6 +474,9 @@ export function buildTailscaleRsyncArgs(
 ): string[] {
 	const check = validateTailscaleSource(source, allowHosts);
 	if (!check.ok) throw new BusError("permission_denied", check.reason);
+	if (!destDir || destDir.startsWith("-") || destDir.includes("\x00")) {
+		throw new BusError("validation_error", "invalid rsync destination directory");
+	}
 	const cleanSrc = check.remotePath.endsWith("/") ? `${check.userHost}:${check.remotePath}` : `${check.userHost}:${check.remotePath}/`;
 	const cleanDest = destDir.endsWith("/") ? destDir : `${destDir}/`;
 	return [

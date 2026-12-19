@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { evaluateOffloadPolicy } from "../src/node-policy.ts";
 import {
 	buildTailscaleRsyncArgs,
 	captureWorkspaceArtifacts,
@@ -148,15 +149,80 @@ describe("peer-bus node git workspace sync (bundle + tracked diff + untracked + 
 		expect(env0.BUN_INSTALL_CACHE_DIR).toBe(env1.BUN_INSTALL_CACHE_DIR);
 	});
 
-	test("buildTailscaleRsyncArgs validates allowlist and excludes .git and sensitive files", () => {
+	test("buildTailscaleRsyncArgs & policy enforce opt-in allowlists, block shell metacharacters/option injection, and exclude sensitive files", () => {
 		const args = buildTailscaleRsyncArgs("dan@omarchy-2:/home/dan/code/app", "/tmp/work", ["omarchy-*"]);
+		expect(args).toContain("--rsh=ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new");
 		expect(args).toContain("--exclude=.git/");
 		expect(args).toContain("--exclude=.env");
+		expect(args).toContain("--exclude=.env.*");
 		expect(args).toContain("--exclude=postgres.env");
+		expect(args).toContain("--exclude=*.pem");
+		expect(args).toContain("--exclude=*.key");
+		expect(args).toContain("--exclude=credentials.json");
 		expect(args).toContain("--filter=:- .gitignore");
 		expect(args[args.length - 2]).toBe("dan@omarchy-2:/home/dan/code/app/");
 		expect(args[args.length - 1]).toBe("/tmp/work/");
 
-		expect(() => buildTailscaleRsyncArgs("dan@evil-box:/tmp/app", "/tmp/work", ["omarchy-*"])).toThrow(/not in --allow-tailscale-host/);
+		// Unallowlisted host rejected
+		expect(() => buildTailscaleRsyncArgs("dan@evil-box:/tmp/app", "/tmp/work", ["omarchy-*"])).toThrow(
+			/not in --allow-tailscale-host/,
+		);
+		// Option injection / shell metacharacters / path traversal rejected
+		expect(() => buildTailscaleRsyncArgs("-oProxyCommand=id:/tmp/app", "/tmp/work", ["*"])).toThrow(/invalid tailscale host/i);
+		expect(() => buildTailscaleRsyncArgs("dan@omarchy-2:/tmp/app;rm -rf /", "/tmp/work", ["omarchy-*"])).toThrow(
+			/invalid tailscale_source characters/i,
+		);
+		expect(() => buildTailscaleRsyncArgs("dan@omarchy-2:/tmp/$(whoami)", "/tmp/work", ["omarchy-*"])).toThrow(
+			/invalid tailscale_source characters/i,
+		);
+		expect(() => buildTailscaleRsyncArgs("dan@omarchy-2:/tmp/'quoted'", "/tmp/work", ["omarchy-*"])).toThrow(
+			/invalid tailscale_source characters/i,
+		);
+		expect(() => buildTailscaleRsyncArgs("dan@omarchy-2:relative/path", "/tmp/work", ["omarchy-*"])).toThrow(
+			/invalid tailscale remote path/i,
+		);
+		expect(() => buildTailscaleRsyncArgs("dan@omarchy-2:/home/dan/../etc", "/tmp/work", ["omarchy-*"])).toThrow(
+			/invalid tailscale remote path/i,
+		);
+		expect(() => buildTailscaleRsyncArgs("dan@omarchy-2:/home/dan/app", "-evil", ["omarchy-*"])).toThrow(
+			/invalid rsync destination/i,
+		);
+
+		// Policy refuses tailscale-rsync unless explicitly enabled on worker node
+		const tsSpec = {
+			schema: "offload/v1" as const,
+			mode: "compute" as const,
+			argv: ["cargo", "test"],
+			workspace: {
+				sync_mode: "tailscale-rsync" as const,
+				repo: "danieljohnmorris/demo",
+				tailscale_source: "dan@omarchy-2:/home/dan/code/demo",
+			},
+			timeout_seconds: 300,
+			offload_depth: 0,
+			nonce: "0123456789abcdef0123456789abcdef",
+			created_at: new Date().toISOString(),
+			expires_at: new Date(Date.now() + 60_000).toISOString(),
+		};
+		expect(
+			evaluateOffloadPolicy(tsSpec, {
+				allowModes: ["compute"],
+				allowCmd: ["cargo"],
+				allowAgents: [],
+				allowRepos: ["danieljohnmorris/*"],
+				allowTailscaleRsync: false,
+				allowTailscaleHosts: ["omarchy-*"],
+			}).allowed,
+		).toBe(false);
+		expect(
+			evaluateOffloadPolicy(tsSpec, {
+				allowModes: ["compute"],
+				allowCmd: ["cargo"],
+				allowAgents: [],
+				allowRepos: ["danieljohnmorris/*"],
+				allowTailscaleRsync: true,
+				allowTailscaleHosts: ["omarchy-*"],
+			}).allowed,
+		).toBe(true);
 	});
 });

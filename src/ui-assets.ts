@@ -254,6 +254,14 @@ export const INDEX_HTML = `<!doctype html>
             <div id="inbox-empty" class="empty-note hidden">Nothing waiting on you right now.</div>
           </section>
 
+          <section class="section hidden" id="nodes-strip-sec" aria-label="Compute nodes">
+            <div class="section-head">
+              <h2 class="section-title">Nodes</h2>
+              <span id="nodes-strip-meta" class="section-meta">0 online</span>
+            </div>
+            <div id="nodes-strip-list" class="nodes-grid"></div>
+          </section>
+
           <section class="section">
             <div class="section-head">
               <h2 class="section-title">Live sessions by workspace</h2>
@@ -964,6 +972,156 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 .attach-link:hover { text-decoration: underline; }
 
 /* Tasks */
+/* Nodes capacity strip */
+.nodes-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 10px;
+}
+.node-card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 11px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+.node-card.is-draining {
+  border-color: var(--warn-line);
+  background: var(--warn-surface);
+}
+.node-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.node-ident {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.node-host {
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.node-os {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--ink-3);
+}
+.node-top-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.node-slots {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+.node-badge-draining {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--warn-ink);
+  background: var(--warn-surface);
+  border: 1px solid var(--warn-line);
+  border-radius: 999px;
+  padding: 1px 7px;
+}
+.node-meter-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+.node-load-meter {
+  flex: 1;
+  min-width: 64px;
+  height: 6px;
+  appearance: none;
+  -webkit-appearance: none;
+  border: none;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--line);
+}
+.node-load-meter::-webkit-progress-bar {
+  background: var(--line);
+  border-radius: 999px;
+}
+.node-load-meter::-webkit-progress-value {
+  background: var(--ok);
+  border-radius: 999px;
+}
+.node-load-meter::-moz-progress-bar {
+  background: var(--ok);
+  border-radius: 999px;
+}
+.node-load-meter.load-warn::-webkit-progress-value { background: var(--warn); }
+.node-load-meter.load-warn::-moz-progress-bar { background: var(--warn); }
+.node-load-meter.load-high::-webkit-progress-value { background: var(--err); }
+.node-load-meter.load-high::-moz-progress-bar { background: var(--err); }
+.node-caps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.node-cap-chip {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-2);
+  background: var(--hover);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 1px 6px;
+}
+.node-tasks {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line-soft);
+}
+.node-task-chip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ink-2);
+  min-width: 0;
+}
+.node-task-label {
+  font-family: var(--mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.node-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line-soft);
+}
+
 .task-groups { display: flex; flex-direction: column; gap: 22px; }
 .task-chain { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
 .task-row {
@@ -2236,6 +2394,21 @@ export const APP_JS = String.raw`(() => {
           }
         });
         right.appendChild(rel);
+
+        if (t.labels && t.labels.kind === "offload") {
+          const canBtn = mk("button", "btn-danger-quiet btn-inline", "Cancel");
+          canBtn.type = "button";
+          canBtn.addEventListener("click", async () => {
+            try {
+              await apiPost("/api/tasks/" + t.id + "/cancel", {});
+              showToast("Cancelled task #" + t.id);
+              await loadSnapshot();
+            } catch (e) {
+              showToast(e instanceof Error ? e.message : String(e), true);
+            }
+          });
+          right.appendChild(canBtn);
+        }
       }
     } else if (eff === "waiting_human") {
       right.appendChild(mk("span", "state-waiting_human", "waiting_human · ep " + t.epoch));
@@ -2813,6 +2986,139 @@ export const APP_JS = String.raw`(() => {
     });
   }
 
+  function formatRamGb(mb) {
+    const gb = (Number(mb) || 0) / 1024;
+    return gb >= 10 ? String(Math.round(gb)) : gb.toFixed(1);
+  }
+
+  function renderNodes(data) {
+    const sec = el("nodes-strip-sec");
+    const list = el("nodes-strip-list");
+    const metaEl = el("nodes-strip-meta");
+    if (!sec || !list) return;
+    const nodes = Array.isArray(data.nodes) ? data.nodes : [];
+    list.replaceChildren();
+    if (nodes.length === 0) {
+      sec.classList.add("hidden");
+      return;
+    }
+    sec.classList.remove("hidden");
+
+    const totalBusy = nodes.reduce((acc, n) => acc + (n.telemetry ? n.telemetry.slots_busy : 0), 0);
+    const totalMax = nodes.reduce((acc, n) => acc + (n.telemetry ? n.telemetry.slots_max : 0), 0);
+    const drainingCount = nodes.filter((n) => n.telemetry && n.telemetry.draining).length;
+    if (metaEl) {
+      metaEl.textContent =
+        nodes.length + " online · " + totalBusy + "/" + totalMax + " slots" +
+        (drainingCount > 0 ? " · " + drainingCount + " draining" : "");
+    }
+
+    for (const n of nodes) {
+      const tel = n.telemetry;
+      if (!tel) continue;
+      const card = mk("article", "node-card" + (tel.draining ? " is-draining" : ""));
+      card.dataset.nodeId = n.id;
+
+      const top = mk("div", "node-top");
+      const ident = mk("div", "node-ident");
+      const dotCls = tel.draining
+        ? "dot dot-warn"
+        : tel.slots_busy >= tel.slots_max || tel.load_ratio > tel.max_load_ratio
+          ? "dot dot-err"
+          : tel.slots_busy > 0
+            ? "dot dot-accent"
+            : "dot dot-ok";
+      ident.appendChild(mk("span", dotCls));
+      ident.appendChild(mk("span", "node-host", n.host || n.name));
+      const osDesc = (tel.distro && tel.distro !== tel.platform ? tel.distro + " · " : "") + tel.platform + "/" + tel.arch;
+      ident.appendChild(mk("span", "node-os", osDesc));
+      top.appendChild(ident);
+
+      const topRight = mk("div", "node-top-right");
+      if (tel.draining) {
+        topRight.appendChild(mk("span", "node-badge-draining", "draining"));
+      }
+      topRight.appendChild(mk("span", "node-slots", "slots " + tel.slots_busy + "/" + tel.slots_max));
+      top.appendChild(topRight);
+      card.appendChild(top);
+
+      const meterRow = mk("div", "node-meter-row");
+      const pct = Math.max(0, Math.min(100, Math.round((Number(tel.load_ratio) || 0) * 100)));
+      const meterCls =
+        tel.load_ratio > tel.max_load_ratio
+          ? "node-load-meter load-high"
+          : tel.load_ratio >= tel.max_load_ratio * 0.75
+            ? "node-load-meter load-warn"
+            : "node-load-meter";
+      const meter = mk("progress", meterCls);
+      meter.setAttribute("max", "100");
+      meter.setAttribute("value", String(pct));
+      meter.setAttribute("aria-label", "CPU load ratio " + pct + "%");
+      meterRow.appendChild(meter);
+      meterRow.appendChild(mk("span", "", "load " + Number(tel.load_ratio || 0).toFixed(2)));
+      meterRow.appendChild(mk("span", "", formatRamGb(tel.mem_free_mb) + "/" + formatRamGb(tel.mem_total_mb) + "G"));
+      card.appendChild(meterRow);
+
+      const caps = Array.isArray(n.capabilities) ? n.capabilities.slice(0, 8) : [];
+      if (caps.length > 0) {
+        const capWrap = mk("div", "node-caps");
+        for (const c of caps) {
+          capWrap.appendChild(mk("span", "node-cap-chip", c));
+        }
+        card.appendChild(capWrap);
+      }
+
+      const activeTasks = Array.isArray(n.active_tasks) ? n.active_tasks : [];
+      if (activeTasks.length > 0) {
+        const taskWrap = mk("div", "node-tasks");
+        for (const t of activeTasks) {
+          const chip = mk("div", "node-task-chip");
+          chip.dataset.taskId = String(t.id);
+          chip.appendChild(mk("span", "node-task-label", "#" + t.id + " " + t.title));
+          if (state.supervisor) {
+            const cancelBtn = mk("button", "btn-danger-quiet btn-compact", "Cancel");
+            cancelBtn.type = "button";
+            cancelBtn.dataset.cancelTaskId = String(t.id);
+            cancelBtn.addEventListener("click", async () => {
+              try {
+                await apiPost("/api/tasks/" + t.id + "/cancel", {});
+                showToast("Cancelled task #" + t.id);
+                await loadSnapshot();
+              } catch (e) {
+                showToast(e instanceof Error ? e.message : String(e), true);
+              }
+            });
+            chip.appendChild(cancelBtn);
+          }
+          taskWrap.appendChild(chip);
+        }
+        card.appendChild(taskWrap);
+      }
+
+      if (state.supervisor) {
+        const foot = mk("div", "node-foot");
+        foot.appendChild(mk("span", "muted mono", "seen " + formatAge(n.age_seconds) + " ago"));
+        const nextAction = tel.draining ? "resume" : "drain";
+        const actionBtn = mk("button", "ghost-btn btn-inline", tel.draining ? "Resume" : "Drain");
+        actionBtn.type = "button";
+        actionBtn.dataset.nodeAction = nextAction;
+        actionBtn.addEventListener("click", async () => {
+          try {
+            await apiPost("/api/nodes/" + encodeURIComponent(n.id) + "/" + nextAction, {});
+            showToast((nextAction === "drain" ? "Drain" : "Resume") + " sent to " + (n.host || n.name));
+            await loadSnapshot();
+          } catch (e) {
+            showToast(e instanceof Error ? e.message : String(e), true);
+          }
+        });
+        foot.appendChild(actionBtn);
+        card.appendChild(foot);
+      }
+
+      list.appendChild(card);
+    }
+  }
+
   function renderSnapshot(data) {
     state.snapshot = data;
     state.supervisor = Boolean(data.supervisor);
@@ -2836,6 +3142,7 @@ export const APP_JS = String.raw`(() => {
     renderRosterInto(el("roster-list"), data);
     renderRosterInto(el("mobile-roster-list"), data);
     renderChannels(data.channels);
+    renderNodes(data);
     renderInbox(data);
     renderTasks(data.tasks);
     renderScheduled(data.scheduled);

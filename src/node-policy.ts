@@ -173,7 +173,7 @@ export function validateTailscaleSource(
 	allowHosts: readonly string[],
 ): { ok: true; userHost: string; host: string; remotePath: string } | { ok: false; reason: string } {
 	const trimmed = source.trim();
-	if (!trimmed || /[\x00-\x1f\x7f\s;&|`$<>\\]/.test(trimmed)) {
+	if (!trimmed || /[\x00-\x1f\x7f\s;&|`$<>\\'"(){}]/.test(trimmed)) {
 		return { ok: false, reason: "invalid tailscale_source characters" };
 	}
 	const colonIdx = trimmed.indexOf(":");

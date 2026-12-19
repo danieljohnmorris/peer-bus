@@ -321,4 +321,154 @@ describe("Swarm Stall Watchdog & Decisions Needed brief", () => {
 		expect(formatted).toContain("DEADLOCKED DEPENDENCIES");
 		expect(formatted).toContain("IDLE UNCLAIMED READY TASKS");
 	});
+
+	it("reports unserviced_offloads and saturated_nodes in watchdog nodes summary", () => {
+		const now = Date.now();
+		const ago = (min: number) => new Date(now - min * 60_000).toISOString();
+
+		const sessions: SessionRow[] = [
+			{
+				id: "node:omarchy-1:1001:aa",
+				name: "node@omarchy-1#aa",
+				host: "omarchy-1",
+				agent: "node",
+				cwd: "/home/dan/.peer-bus/node-work",
+				model: null,
+				pid: 1001,
+				status: "working",
+				label: "slots 2/2",
+				activity: null,
+				version: null,
+				role: "node",
+				capabilities: ["linux", "x64", "rust"],
+				meta: {
+					role: "node",
+					capabilities: ["linux", "x64", "rust"],
+					node: {
+						schema: "node/v1",
+						slots_max: 2,
+						slots_busy: 2,
+						active_task_ids: [10, 11],
+						cpu_count: 16,
+						load_1m: 15.2,
+						load_ratio: 0.95,
+						mem_free_mb: 8192,
+						mem_total_mb: 32768,
+						platform: "linux",
+						arch: "x64",
+						distro: "omarchy",
+						gpu: null,
+						allow_modes: ["compute"],
+						allow_agents: [],
+						allow_repos: ["*"],
+						max_load_ratio: 0.85,
+						min_free_mem_mb: 1024,
+						draining: false,
+						auth_mode: "hmac",
+					},
+				},
+				started_at: ago(30),
+				last_seen: ago(0),
+				age_seconds: 3,
+			},
+			{
+				id: "node:omarchy-2:1002:bb",
+				name: "node@omarchy-2#bb",
+				host: "omarchy-2",
+				agent: "node",
+				cwd: "/home/dan/.peer-bus/node-work",
+				model: null,
+				pid: 1002,
+				status: "idle",
+				label: "draining (0/4)",
+				activity: null,
+				version: null,
+				role: "node",
+				capabilities: ["linux", "x64", "gpu", "docker"],
+				meta: {
+					role: "node",
+					capabilities: ["linux", "x64", "gpu", "docker"],
+					node: {
+						schema: "node/v1",
+						slots_max: 4,
+						slots_busy: 0,
+						active_task_ids: [],
+						cpu_count: 16,
+						load_1m: 1.0,
+						load_ratio: 0.06,
+						mem_free_mb: 24000,
+						mem_total_mb: 32768,
+						platform: "linux",
+						arch: "x64",
+						distro: "omarchy",
+						gpu: "rtx-4090",
+						allow_modes: ["compute", "agent"],
+						allow_agents: ["codex"],
+						allow_repos: ["*"],
+						max_load_ratio: 0.85,
+						min_free_mem_mb: 1024,
+						draining: true,
+						auth_mode: "hmac",
+					},
+				},
+				started_at: ago(30),
+				last_seen: ago(0),
+				age_seconds: 4,
+			},
+		];
+
+		const tasks: TaskRow[] = [
+			{
+				id: 99,
+				title: "offload: docker build .",
+				body: "docker build .",
+				status: "open",
+				channel: "offload",
+				labels: { kind: "offload", mode: "compute", caps: "docker,gpu" },
+				needs: [],
+				created_by_id: ALICE.id,
+				created_by_name: ALICE.name,
+				claimed_by_id: null,
+				claimed_by_name: null,
+				lease_expires_at: null,
+				epoch: 0,
+				result: null,
+				meta: {
+					offload: {
+						schema: "offload/v1",
+						mode: "compute",
+						argv: ["docker", "build", "."],
+						workspace: { sync_mode: "none" },
+						require_caps: ["docker", "gpu"],
+						require_os: "linux",
+						timeout_seconds: 600,
+						offload_depth: 0,
+						nonce: "0123456789abcdef0123456789abcdef",
+						created_at: ago(2),
+						expires_at: new Date(now + 3600_000).toISOString(),
+					},
+				},
+				ts: ago(2),
+				updated_at: ago(2),
+			},
+		];
+
+		const report = inspectSwarmHealth(sessions, tasks, { nowMs: now });
+		expect(report.nodes.online_nodes).toBe(2);
+		expect(report.nodes.draining_nodes).toBe(1);
+		expect(report.nodes.eligible_nodes).toBe(0);
+		expect(report.nodes.saturated).toBe(true);
+		expect(report.nodes.saturated_nodes).toHaveLength(1);
+		expect(report.nodes.saturated_nodes[0]!.host).toBe("omarchy-1");
+		expect(report.nodes.saturated_nodes[0]!.reason).toContain("slots 2/2");
+		expect(report.nodes.saturated_nodes[0]!.reason).toContain("load 0.95 > 0.85");
+		expect(report.nodes.unserviced_offloads).toHaveLength(1);
+		expect(report.nodes.unserviced_offloads[0]!.task_id).toBe(99);
+		expect(report.nodes.unserviced_offloads[0]!.detail).toContain("caps=docker,gpu");
+
+		const formatted = formatWatchdogReport(report);
+		expect(formatted).toContain("UNSERVICED OFFLOAD TASKS (1)");
+		expect(formatted).toContain("SATURATED WORKER NODES (1 — ALL ELIGIBLE NODES FULL)");
+		expect(formatted).toContain("omarchy-1");
+	});
 });

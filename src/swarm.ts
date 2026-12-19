@@ -10,6 +10,13 @@
  *    waiting_human queues, idle unclaimed ready tasks, and deadlocked DAG chains).
  */
 import {
+	extractNodeTelemetry,
+	extractOffloadSpec,
+	isNodeEligibleToClaim,
+	matchesPlacementConstraints,
+	type NodeTelemetryV1,
+} from "./node-spec.ts";
+import {
 	BusError,
 	extractTaskApproval,
 	isLeaseActive,
@@ -407,6 +414,37 @@ export interface StalledTaskItem {
 	owner: string | null;
 }
 
+export interface SaturatedNodeItem {
+	node_id: string;
+	name: string;
+	host: string;
+	slots_busy: number;
+	slots_max: number;
+	load_ratio: number;
+	max_load_ratio: number;
+	mem_free_mb: number;
+	min_free_mem_mb: number;
+	reason: string;
+}
+
+export interface UnservicedOffloadItem {
+	task_id: number;
+	title: string;
+	channel: string | null;
+	mode: string;
+	detail: string;
+	age_seconds: number;
+}
+
+export interface WatchdogNodesSummary {
+	online_nodes: number;
+	eligible_nodes: number;
+	draining_nodes: number;
+	saturated: boolean;
+	saturated_nodes: SaturatedNodeItem[];
+	unserviced_offloads: UnservicedOffloadItem[];
+}
+
 export interface SwarmWatchdogReport {
 	generated_at: string;
 	live_sessions: number;
@@ -415,6 +453,7 @@ export interface SwarmWatchdogReport {
 	orphaned_claims: StalledTaskItem[];
 	idle_ready: StalledTaskItem[];
 	deadlocked_dependencies: StalledTaskItem[];
+	nodes: WatchdogNodesSummary;
 }
 
 export function inspectSwarmHealth(
@@ -429,10 +468,54 @@ export function inspectSwarmHealth(
 	const idleSessions = sessions.filter((s) => s.status === "idle");
 	const byId = new Map(tasks.map((t) => [t.id, t]));
 
+	// Analyze online worker nodes (`sessions.meta.node` schema === "node/v1")
+	const onlineNodeEntries: Array<{ session: SessionRow; telemetry: NodeTelemetryV1; caps: string[] }> = [];
+	for (const s of sessions) {
+		if (s.status === "offline") continue;
+		const tel = extractNodeTelemetry(s);
+		if (!tel) continue;
+		const caps = Array.isArray(s.capabilities)
+			? s.capabilities
+			: Array.isArray(s.meta?.capabilities)
+				? (s.meta.capabilities as unknown[]).filter((c): c is string => typeof c === "string")
+				: [];
+		onlineNodeEntries.push({ session: s, telemetry: tel, caps });
+	}
+	const drainingNodes = onlineNodeEntries.filter((n) => n.telemetry.draining);
+	const nonDrainingNodes = onlineNodeEntries.filter((n) => !n.telemetry.draining);
+	const eligibleNodes = nonDrainingNodes.filter((n) => isNodeEligibleToClaim(n.telemetry));
+	const saturated_nodes: SaturatedNodeItem[] = [];
+	for (const { session, telemetry } of nonDrainingNodes) {
+		if (isNodeEligibleToClaim(telemetry)) continue;
+		const reasons: string[] = [];
+		if (telemetry.slots_busy >= telemetry.slots_max) {
+			reasons.push(`slots ${telemetry.slots_busy}/${telemetry.slots_max}`);
+		}
+		if (telemetry.load_ratio > telemetry.max_load_ratio) {
+			reasons.push(`load ${telemetry.load_ratio.toFixed(2)} > ${telemetry.max_load_ratio.toFixed(2)}`);
+		}
+		if (telemetry.mem_free_mb < telemetry.min_free_mem_mb) {
+			reasons.push(`free RAM ${telemetry.mem_free_mb}MB < ${telemetry.min_free_mem_mb}MB`);
+		}
+		saturated_nodes.push({
+			node_id: session.id,
+			name: session.name,
+			host: session.host,
+			slots_busy: telemetry.slots_busy,
+			slots_max: telemetry.slots_max,
+			load_ratio: telemetry.load_ratio,
+			max_load_ratio: telemetry.max_load_ratio,
+			mem_free_mb: telemetry.mem_free_mb,
+			min_free_mem_mb: telemetry.min_free_mem_mb,
+			reason: reasons.join(", ") || "ineligible",
+		});
+	}
+
 	const decisions_needed: StalledTaskItem[] = [];
 	const orphaned_claims: StalledTaskItem[] = [];
 	const idle_ready: StalledTaskItem[] = [];
 	const deadlocked_dependencies: StalledTaskItem[] = [];
+	const unserviced_offloads: UnservicedOffloadItem[] = [];
 
 	for (const task of tasks) {
 		const eff = taskEffectiveState(task, byId, nowMs);
@@ -482,16 +565,51 @@ export function inspectSwarmHealth(
 			continue;
 		}
 
-		if (eff === "ready" && ageSec >= staleReadySec && idleSessions.length > 0) {
-			idle_ready.push({
-				task_id: task.id,
-				title: task.title,
-				channel: task.channel,
-				category: "idle_ready",
-				detail: `ready unclaimed for ${Math.round(ageSec / 60)}m while ${idleSessions.length} idle peer(s) available`,
-				age_seconds: ageSec,
-				owner: null,
-			});
+		if (eff === "ready") {
+			const offloadSpec = extractOffloadSpec(task);
+			if (offloadSpec) {
+				const matchingNode = nonDrainingNodes.find(({ session, telemetry, caps }) => {
+					if (!telemetry.allow_modes.includes(offloadSpec.mode)) return false;
+					if (
+						offloadSpec.mode === "agent" &&
+						(!offloadSpec.harness || !telemetry.allow_agents.includes(offloadSpec.harness))
+					) {
+						return false;
+					}
+					return matchesPlacementConstraints(offloadSpec, telemetry, caps, session.host).ok;
+				});
+				if (!matchingNode) {
+					const reqs = [
+						offloadSpec.require_host ? `host=${offloadSpec.require_host}` : null,
+						offloadSpec.require_os ? `os=${offloadSpec.require_os}` : null,
+						offloadSpec.require_arch ? `arch=${offloadSpec.require_arch}` : null,
+						offloadSpec.require_caps?.length ? `caps=${offloadSpec.require_caps.join(",")}` : null,
+						offloadSpec.mode === "agent" && offloadSpec.harness ? `agent=${offloadSpec.harness}` : null,
+						typeof offloadSpec.min_free_mem_mb === "number" ? `mem>=${offloadSpec.min_free_mem_mb}MB` : null,
+					].filter(Boolean);
+					unserviced_offloads.push({
+						task_id: task.id,
+						title: task.title,
+						channel: task.channel,
+						mode: offloadSpec.mode,
+						detail:
+							nonDrainingNodes.length === 0
+								? "0 online non-draining worker nodes available"
+								: `no online non-draining node matches [${reqs.join(", ") || offloadSpec.mode}]`,
+						age_seconds: ageSec,
+					});
+				}
+			} else if (ageSec >= staleReadySec && idleSessions.length > 0) {
+				idle_ready.push({
+					task_id: task.id,
+					title: task.title,
+					channel: task.channel,
+					category: "idle_ready",
+					detail: `ready unclaimed for ${Math.round(ageSec / 60)}m while ${idleSessions.length} idle peer(s) available`,
+					age_seconds: ageSec,
+					owner: null,
+				});
+			}
 			continue;
 		}
 
@@ -516,6 +634,7 @@ export function inspectSwarmHealth(
 	decisions_needed.sort((a, b) => b.age_seconds - a.age_seconds);
 	orphaned_claims.sort((a, b) => b.age_seconds - a.age_seconds);
 	idle_ready.sort((a, b) => b.age_seconds - a.age_seconds);
+	unserviced_offloads.sort((a, b) => b.age_seconds - a.age_seconds);
 
 	return {
 		generated_at: new Date(nowMs).toISOString(),
@@ -525,20 +644,36 @@ export function inspectSwarmHealth(
 		orphaned_claims,
 		idle_ready,
 		deadlocked_dependencies,
+		nodes: {
+			online_nodes: onlineNodeEntries.length,
+			eligible_nodes: eligibleNodes.length,
+			draining_nodes: drainingNodes.length,
+			saturated: nonDrainingNodes.length > 0 && eligibleNodes.length === 0,
+			saturated_nodes,
+			unserviced_offloads,
+		},
 	};
 }
 
 export function formatWatchdogReport(report: SwarmWatchdogReport): string {
+	const nodesSummary = report.nodes;
+	const nodeAlerts =
+		nodesSummary.unserviced_offloads.length + (nodesSummary.saturated ? nodesSummary.saturated_nodes.length : 0);
 	const total =
 		report.decisions_needed.length +
 		report.orphaned_claims.length +
 		report.idle_ready.length +
-		report.deadlocked_dependencies.length;
+		report.deadlocked_dependencies.length +
+		nodeAlerts;
+	const nodeMeta =
+		nodesSummary.online_nodes > 0
+			? `, ${nodesSummary.eligible_nodes}/${nodesSummary.online_nodes} node(s) eligible`
+			: "";
 	if (total === 0) {
-		return `peer-bus watchdog: healthy (${report.live_sessions} live, ${report.idle_sessions} idle; 0 stalled tasks)`;
+		return `peer-bus watchdog: healthy (${report.live_sessions} live, ${report.idle_sessions} idle${nodeMeta}; 0 stalled tasks)`;
 	}
 	const lines = [
-		`peer-bus watchdog (${report.live_sessions} live, ${report.idle_sessions} idle — ${total} item(s) need attention):`,
+		`peer-bus watchdog (${report.live_sessions} live, ${report.idle_sessions} idle${nodeMeta} — ${total} item(s) need attention):`,
 	];
 	const pushGroup = (heading: string, items: StalledTaskItem[]) => {
 		if (items.length === 0) return;
@@ -552,5 +687,20 @@ export function formatWatchdogReport(report: SwarmWatchdogReport): string {
 	pushGroup("ORPHANED CLAIMS (owner offline or lease expired)", report.orphaned_claims);
 	pushGroup("DEADLOCKED DEPENDENCIES (failed/cancelled prereq)", report.deadlocked_dependencies);
 	pushGroup("IDLE UNCLAIMED READY TASKS", report.idle_ready);
+	if (nodesSummary.unserviced_offloads.length > 0) {
+		lines.push(`\nUNSERVICED OFFLOAD TASKS (${nodesSummary.unserviced_offloads.length}):`);
+		for (const item of nodesSummary.unserviced_offloads) {
+			const ch = item.channel ? ` [#${item.channel}]` : "";
+			lines.push(`  #${item.task_id}${ch} [${item.mode}] ${item.title} — ${item.detail}`);
+		}
+	}
+	if (nodesSummary.saturated_nodes.length > 0) {
+		lines.push(
+			`\nSATURATED WORKER NODES (${nodesSummary.saturated_nodes.length}${nodesSummary.saturated ? " — ALL ELIGIBLE NODES FULL" : ""}):`,
+		);
+		for (const n of nodesSummary.saturated_nodes) {
+			lines.push(`  ${n.host} (${n.name}) — ${n.reason}`);
+		}
+	}
 	return lines.join("\n");
 }
