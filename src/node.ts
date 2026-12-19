@@ -1286,12 +1286,28 @@ export interface ServiceInstallOptions {
 	busEntry?: string;
 	nodeArgs: string[];
 	homeDir?: string;
+	envPath?: string;
 	dryRun?: boolean;
+}
+
+function normalizeServicePath(rawPath?: string): string {
+	const raw = (rawPath ?? process.env.PATH ?? "").trim();
+	if (!raw) return "";
+	const seen = new Set<string>();
+	const parts: string[] = [];
+	for (const seg of raw.split(":")) {
+		const trimmed = seg.trim();
+		if (!trimmed || seen.has(trimmed)) continue;
+		seen.add(trimmed);
+		parts.push(trimmed);
+	}
+	return parts.join(":");
 }
 
 export function renderSystemdUserUnit(options: ServiceInstallOptions): string {
 	const execPath = options.execPath || process.execPath;
 	const entry = options.busEntry || process.argv[1] || "peer-bus";
+	const envPath = normalizeServicePath(options.envPath);
 	const cmd = [execPath, entry, "node", ...options.nodeArgs]
 		.map((a) => (/[\s"'\\]/.test(a) ? JSON.stringify(a) : a))
 		.join(" ");
@@ -1302,6 +1318,7 @@ export function renderSystemdUserUnit(options: ServiceInstallOptions): string {
 		"",
 		"[Service]",
 		"Type=simple",
+		...(envPath ? [`Environment=${JSON.stringify(`PATH=${envPath}`)}`] : []),
 		"EnvironmentFile=-%h/.config/peer-bus/postgres.env",
 		`ExecStart=${cmd}`,
 		"Restart=on-failure",
@@ -1333,6 +1350,7 @@ export function renderLaunchdPlist(options: ServiceInstallOptions): string {
 	const execPath = options.execPath || process.execPath;
 	const entry = options.busEntry || process.argv[1] || "peer-bus";
 	const homeDir = options.homeDir ?? homedir();
+	const envPath = normalizeServicePath(options.envPath);
 	const argv = [execPath, entry, "node", ...options.nodeArgs];
 	const logPath = join(homeDir, ".peer-bus", "node.log");
 	return [
@@ -1346,6 +1364,12 @@ export function renderLaunchdPlist(options: ServiceInstallOptions): string {
 		"  <array>",
 		...argv.map((a) => `    <string>${escapeXml(a)}</string>`),
 		"  </array>",
+		"  <key>EnvironmentVariables</key>",
+		"  <dict>",
+		"    <key>HOME</key>",
+		`    <string>${escapeXml(homeDir)}</string>`,
+		...(envPath ? ["    <key>PATH</key>", `    <string>${escapeXml(envPath)}</string>`] : []),
+		"  </dict>",
 		"  <key>RunAtLoad</key>",
 		"  <true/>",
 		"  <key>KeepAlive</key>",
@@ -1365,6 +1389,7 @@ export function installNodeLaunchd(options: ServiceInstallOptions): { path: stri
 	const plistPath = join(homeDir, "Library", "LaunchAgents", "io.peer-bus.node.plist");
 	const content = renderLaunchdPlist(options);
 	if (!options.dryRun) {
+		mkdirSync(join(homeDir, ".peer-bus"), { recursive: true, mode: 0o700 });
 		mkdirSync(dirname(plistPath), { recursive: true, mode: 0o755 });
 		writeFileSync(plistPath, content, { encoding: "utf8", mode: 0o644 });
 	}
