@@ -1205,6 +1205,229 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 .act-foot { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 2px; font-size: 12px; color: var(--ink-3); }
 .meta-chip { font-family: var(--mono); font-size: 12px; color: var(--ink-3); }
 
+/* Quiet Structured-Payload Block Reader (Slice 3) */
+.data-block {
+  margin-top: 4px;
+  border-top: 1px solid var(--line-soft);
+  padding-top: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.data-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.data-toggle {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+  background: transparent;
+  border: none;
+  padding: 2px 0;
+  text-align: left;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--ink-3);
+  cursor: pointer;
+}
+.data-toggle:hover { color: var(--ink); }
+.data-chev { flex: 0 0 auto; color: var(--ink-3); }
+.data-tag { flex: 0 0 auto; font-weight: 600; color: var(--ink-2); }
+.data-preview {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-3);
+}
+.data-body {
+  padding: 4px 0 2px 12px;
+  border-left: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.data-mode-bar, .jv-mode-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.jv-pill {
+  background: transparent;
+  border: 1px solid var(--line-soft);
+  border-radius: 4px;
+  padding: 1px 6px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-3);
+  cursor: pointer;
+}
+.jv-pill:hover { color: var(--ink); border-color: var(--line); }
+.jv-pill.active { color: var(--ink); border-color: var(--accent); }
+.jv-tree {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.45;
+  min-width: 0;
+}
+.jv-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  min-width: 0;
+}
+.jv-line {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.jv-key { color: var(--ink-2); font-weight: 500; flex: 0 0 auto; }
+.jv-val { color: var(--ink); overflow-wrap: anywhere; min-width: 0; }
+.jv-val-str { color: var(--ink); white-space: pre-wrap; }
+.jv-val-num { color: var(--accent); }
+.jv-val-bool { color: var(--ok); }
+.jv-val-null { color: var(--ink-3); font-style: italic; }
+.jv-note { font-size: 11px; color: var(--warn-ink); }
+.jv-branch-btn {
+  background: transparent;
+  border: none;
+  padding: 0;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--ink-3);
+  cursor: pointer;
+  text-align: left;
+}
+.jv-branch-btn:hover { color: var(--ink); }
+.jv-children {
+  padding-left: 14px;
+  border-left: 1px solid var(--line-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.jv-trunc-btn {
+  flex: 0 0 auto;
+  background: transparent;
+  border: 1px solid var(--line-soft);
+  border-radius: 3px;
+  padding: 0 4px;
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--ink-3);
+  cursor: pointer;
+}
+.jv-trunc-btn:hover { color: var(--ink); border-color: var(--line); }
+.jv-copy {
+  flex: 0 0 auto;
+  margin-left: auto;
+  background: transparent;
+  border: none;
+  padding: 0 4px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-3);
+  cursor: pointer;
+}
+.jv-copy:hover { color: var(--accent); text-decoration: underline; }
+@media (hover: hover) {
+  .jv-row > .jv-line > .jv-copy { opacity: 0; transition: opacity 120ms ease; }
+  .jv-row:hover:not(:has(.jv-row:hover)) > .jv-line > .jv-copy,
+  .jv-row:focus-within:not(:has(.jv-row:focus-within)) > .jv-line > .jv-copy { opacity: 1; }
+}
+@media (hover: none) {
+  .jv-row > .jv-line > .jv-copy { opacity: 0.85; }
+}
+.jv-more-btn {
+  align-self: flex-start;
+  background: transparent;
+  border: none;
+  padding: 2px 0;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--accent);
+  cursor: pointer;
+}
+.jv-more-btn:hover { text-decoration: underline; }
+.md-render {
+  font-family: var(--sans);
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink-2);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 4px 0;
+  min-width: 0;
+}
+.md-p { margin: 0; overflow-wrap: anywhere; }
+.md-h { font-weight: 600; color: var(--ink); margin-top: 2px; }
+.md-h-1 { font-size: 15px; }
+.md-h-2 { font-size: 14px; }
+.md-h-3, .md-h-4 { font-size: 13px; }
+.md-list { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 2px; }
+.md-code {
+  margin: 2px 0;
+  padding: 6px 8px;
+  background: var(--rail);
+  border: 1px solid var(--line-soft);
+  border-radius: 4px;
+  font-family: var(--mono);
+  font-size: 12px;
+  overflow-x: auto;
+  white-space: pre;
+}
+.md-inline {
+  font-family: var(--mono);
+  font-size: 12px;
+  background: var(--rail);
+  padding: 0 3px;
+  border-radius: 3px;
+}
+.md-link { color: var(--accent); text-decoration: underline; overflow-wrap: anywhere; }
+.handoff-summary, .offload-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12.5px;
+  color: var(--ink-2);
+  min-width: 0;
+}
+.hs-meta { display: flex; flex-wrap: wrap; gap: 8px; font-family: var(--mono); font-size: 11.5px; color: var(--ink-3); }
+.hs-list { margin: 0; padding-left: 16px; display: flex; flex-direction: column; gap: 2px; }
+.fact-retired { color: var(--ink-3); text-decoration: line-through; }
+.hs-pre {
+  margin: 2px 0 0;
+  padding: 6px 8px;
+  background: var(--rail);
+  border: 1px solid var(--line-soft);
+  border-radius: 4px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
 .event-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
 .event-row {
   display: grid;
@@ -1335,6 +1558,9 @@ export const APP_JS = String.raw`(() => {
     snapshot: null,
     nameById: new Map(),
     expandedMsgIds: new Set(),
+    expandedDataIds: new Map(),
+    dataViewModes: new Map(),
+    lastCopiedText: null,
     sse: null,
     toastTimer: null,
   };
@@ -2447,6 +2673,730 @@ export const APP_JS = String.raw`(() => {
     return li;
   }
 
+  // ── Quiet Structured-Payload Block Reader (Slice 3) ─────────────────────────
+
+  const JV_MAX_DEPTH = 12;
+  const JV_ARRAY_PAGE = 50;
+  const JV_TRUNC_THRESHOLD = 48;
+
+  function copyPlainText(text, label) {
+    const raw = String(text);
+    state.lastCopiedText = raw;
+    if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      try {
+        const res = navigator.clipboard.writeText(raw);
+        if (res && typeof res.then === "function") {
+          res.then(() => showToast("Copied " + (label || "value"))).catch(() => showToast("Copied " + (label || "value")));
+          return;
+        }
+      } catch {}
+    }
+    showToast("Copied " + (label || "value"));
+  }
+
+  function isSafeHttpUrl(raw) {
+    const s = String(raw || "").trim();
+    if (!s || /[\x00-\x1f\s]/.test(s)) return false;
+    const httpPrefix = "http" + "://";
+    const httpsPrefix = "https" + "://";
+    const low = s.toLowerCase();
+    if (!low.startsWith(httpPrefix) && !low.startsWith(httpsPrefix)) return false;
+    if (typeof URL === "function") {
+      try {
+        const u = new URL(s);
+        return u.protocol === "https:" || u.protocol === "http:";
+      } catch {
+        return false;
+      }
+    }
+    return s.length > httpsPrefix.length;
+  }
+
+  function hasUnsafeJsonInteger(raw) {
+    let inStr = false;
+    let esc = false;
+    for (let i = 0; i < raw.length; i++) {
+      const ch = raw[i];
+      if (inStr) {
+        if (esc) { esc = false; continue; }
+        if (ch === "\\") { esc = true; continue; }
+        if (ch === '"') inStr = false;
+        continue;
+      }
+      if (ch === '"') { inStr = true; continue; }
+      if (ch === "-" || (ch >= "0" && ch <= "9")) {
+        const prev = i > 0 ? raw[i - 1] : "";
+        if (prev && /[a-zA-Z0-9_.]/.test(prev)) continue;
+        let j = i;
+        if (raw[j] === "-") j++;
+        const intStart = j;
+        while (j < raw.length && raw[j] >= "0" && raw[j] <= "9") j++;
+        const intLen = j - intStart;
+        const nextCh = j < raw.length ? raw[j] : "";
+        if (intLen >= 16 && nextCh !== "." && nextCh !== "e" && nextCh !== "E") {
+          const tok = raw.slice(i, j);
+          const num = Number(tok);
+          if (!Number.isSafeInteger(num) || String(num) !== tok) return true;
+        }
+        i = j - 1;
+      }
+    }
+    return false;
+  }
+
+  function inspectJsonInString(str) {
+    if (typeof str !== "string" || str.length < 2 || str.length > 16384) return null;
+    const trimmed = str.trim();
+    const isObj = trimmed.startsWith("{") && trimmed.endsWith("}");
+    const isArr = trimmed.startsWith("[") && trimmed.endsWith("]");
+    if (!isObj && !isArr) return null;
+    if (hasUnsafeJsonInteger(trimmed)) return { kind: "unsafe_int" };
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object") return { kind: "json", value: parsed };
+    } catch {}
+    return null;
+  }
+
+  function hasMarkdownCues(str) {
+    if (typeof str !== "string" || !str.includes("\n")) return false;
+    return (
+      /^#{1,6}\s+\S/m.test(str) ||
+      /^\x60{3}/m.test(str) ||
+      /^\s*[-*+]\s+\S/m.test(str) ||
+      /^\s*\d+\.\s+\S/m.test(str) ||
+      /\[[^\]\n]+\]\([^)\s]+\)/.test(str) ||
+      /\x60[^\x60\n]+\x60/.test(str)
+    );
+  }
+
+  function middleTruncateToken(str) {
+    if (typeof str !== "string" || str.length <= JV_TRUNC_THRESHOLD || /\s/.test(str)) return null;
+    if (str.includes("/")) {
+      const parts = str.split("/");
+      const tail = parts[parts.length - 1] || parts[parts.length - 2] || "";
+      if (tail && tail.length < str.length - 12) {
+        const prefixBudget = Math.max(10, Math.min(22, JV_TRUNC_THRESHOLD - tail.length - 3));
+        const candidate = str.slice(0, prefixBudget) + "…/" + tail;
+        if (candidate.length < str.length) return candidate;
+      }
+    }
+    return str.slice(0, 18) + "…" + str.slice(-12);
+  }
+
+  function appendInlineMarkdown(parent, text) {
+    const src = String(text || "");
+    let i = 0;
+    let buf = "";
+    const flush = () => {
+      if (buf) {
+        parent.appendChild(mk("span", "", buf));
+        buf = "";
+      }
+    };
+    while (i < src.length) {
+      if (src[i] === "\x60") {
+        const end = src.indexOf("\x60", i + 1);
+        if (end > i + 1) {
+          flush();
+          parent.appendChild(mk("code", "md-inline", src.slice(i + 1, end)));
+          i = end + 1;
+          continue;
+        }
+      }
+      if (src[i] === "[") {
+        const closeBracket = src.indexOf("]", i + 1);
+        if (closeBracket > i + 1 && src[closeBracket + 1] === "(") {
+          const closeParen = src.indexOf(")", closeBracket + 2);
+          if (closeParen > closeBracket + 2) {
+            const label = src.slice(i + 1, closeBracket);
+            const url = src.slice(closeBracket + 2, closeParen).trim();
+            flush();
+            if (isSafeHttpUrl(url)) {
+              const a = mk("a", "md-link", label);
+              a.href = url;
+              a.target = "_blank";
+              a.rel = "noopener noreferrer";
+              parent.appendChild(a);
+            } else {
+              parent.appendChild(mk("span", "", src.slice(i, closeParen + 1)));
+            }
+            i = closeParen + 1;
+            continue;
+          }
+        }
+      }
+      if (src[i] === "*" && src[i + 1] === "*") {
+        const end = src.indexOf("**", i + 2);
+        if (end > i + 2) {
+          flush();
+          parent.appendChild(mk("strong", "", src.slice(i + 2, end)));
+          i = end + 2;
+          continue;
+        }
+      }
+      if (src[i] === "*" && src[i + 1] !== "*") {
+        const end = src.indexOf("*", i + 1);
+        if (end > i + 1) {
+          flush();
+          parent.appendChild(mk("em", "", src.slice(i + 1, end)));
+          i = end + 1;
+          continue;
+        }
+      }
+      buf += src[i];
+      i++;
+    }
+    flush();
+  }
+
+  function renderMarkdownDom(raw) {
+    const wrap = mk("div", "md-render");
+    const lines = String(raw || "").split(/\r?\n/);
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (/^\x60{3}/.test(line.trim())) {
+        const codeLines = [];
+        i++;
+        while (i < lines.length && !/^\x60{3}/.test(lines[i].trim())) {
+          codeLines.push(lines[i]);
+          i++;
+        }
+        if (i < lines.length) i++;
+        const pre = mk("pre", "md-code");
+        pre.appendChild(mk("code", "", codeLines.join("\n")));
+        wrap.appendChild(pre);
+        continue;
+      }
+      const headMatch = /^(#{1,4})\s+(.+)$/.exec(line);
+      if (headMatch) {
+        const lvl = headMatch[1].length;
+        const hd = mk("div", "md-h md-h-" + lvl);
+        appendInlineMarkdown(hd, headMatch[2].trim());
+        wrap.appendChild(hd);
+        i++;
+        continue;
+      }
+      if (/^\s*[-*+]\s+/.test(line)) {
+        const ul = mk("ul", "md-list");
+        while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+          const li = mk("li", "");
+          appendInlineMarkdown(li, lines[i].replace(/^\s*[-*+]\s+/, ""));
+          ul.appendChild(li);
+          i++;
+        }
+        wrap.appendChild(ul);
+        continue;
+      }
+      if (/^\s*\d+\.\s+/.test(line)) {
+        const ol = mk("ol", "md-list");
+        while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+          const li = mk("li", "");
+          appendInlineMarkdown(li, lines[i].replace(/^\s*\d+\.\s+/, ""));
+          ol.appendChild(li);
+          i++;
+        }
+        wrap.appendChild(ol);
+        continue;
+      }
+      if (!line.trim()) {
+        i++;
+        continue;
+      }
+      const p = mk("p", "md-p");
+      appendInlineMarkdown(p, line);
+      wrap.appendChild(p);
+      i++;
+    }
+    return wrap;
+  }
+
+  function isScalarValue(v) {
+    return v === null || v === undefined || typeof v === "string" || typeof v === "number" || typeof v === "boolean";
+  }
+
+  function formatScalarCompact(v) {
+    if (v === null) return "null";
+    if (v === undefined) return "undefined";
+    if (typeof v === "string") {
+      if (v.length > 26) return JSON.stringify(v.slice(0, 23) + "…");
+      return JSON.stringify(v);
+    }
+    return String(v);
+  }
+
+  function compactContainerPreview(val) {
+    if (Array.isArray(val)) {
+      if (val.length === 0) return "[]";
+      if (val.length <= 3 && val.every(isScalarValue)) {
+        const s = "[" + val.map(formatScalarCompact).join(", ") + "]";
+        if (s.length <= 60) return s;
+      }
+      return null;
+    }
+    if (val && typeof val === "object") {
+      const entries = Object.entries(val);
+      if (entries.length === 0) return "{}";
+      if (entries.length <= 3 && entries.every(([, v]) => isScalarValue(v))) {
+        const s = "{ " + entries.map(([k, v]) => k + ": " + formatScalarCompact(v)).join(", ") + " }";
+        if (s.length <= 60) return s;
+      }
+    }
+    return null;
+  }
+
+  function summarizeObjectKeys(obj) {
+    const keys = Object.keys(obj || {});
+    if (keys.length === 0) return "{}";
+    const shown = keys.slice(0, 4).join(", ");
+    return keys.length > 4 ? "{ " + shown + ", +" + (keys.length - 4) + " }" : "{ " + shown + " }";
+  }
+
+  function safeJsonStringify(val) {
+    const seen = new WeakSet();
+    try {
+      return JSON.stringify(
+        val,
+        (_k, v) => {
+          if (v && typeof v === "object") {
+            if (seen.has(v)) return "[circular]";
+            seen.add(v);
+          }
+          return v;
+        },
+        2,
+      );
+    } catch {
+      return String(val);
+    }
+  }
+
+  function makeCopyBtn(getText, label) {
+    const btn = mk("button", "jv-copy", "Copy");
+    btn.type = "button";
+    btn.setAttribute("aria-label", "Copy " + (label || "value"));
+    btn.addEventListener("click", (ev) => {
+      if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+      copyPlainText(getText(), label);
+    });
+    return btn;
+  }
+
+  function renderStringValue(row, line, str, depth, ancestors) {
+    const jsonCheck = inspectJsonInString(str);
+    if (jsonCheck && jsonCheck.kind === "json") {
+      let mode = "json";
+      const modeBar = mk("span", "jv-mode-bar");
+      const contentBox = mk("div", "jv-children");
+      const pills = {};
+      const renderMode = () => {
+        contentBox.replaceChildren();
+        for (const [mName, pBtn] of Object.entries(pills)) {
+          pBtn.classList.toggle("active", mName === mode);
+          pBtn.setAttribute("aria-pressed", mName === mode ? "true" : "false");
+        }
+        if (mode === "json") {
+          contentBox.appendChild(renderJsonNode(null, jsonCheck.value, depth + 1, ancestors, true));
+        } else if (mode === "text") {
+          contentBox.appendChild(mk("span", "jv-val jv-val-str", str));
+        } else {
+          contentBox.appendChild(mk("span", "jv-val jv-val-str", JSON.stringify(str)));
+        }
+      };
+      for (const mName of ["json", "text", "escaped"]) {
+        const pBtn = mk("button", "jv-pill" + (mName === mode ? " active" : ""), mName);
+        pBtn.type = "button";
+        pBtn.addEventListener("click", () => {
+          mode = mName;
+          renderMode();
+        });
+        pills[mName] = pBtn;
+        modeBar.appendChild(pBtn);
+      }
+      line.appendChild(modeBar);
+      line.appendChild(makeCopyBtn(() => str, "string"));
+      row.appendChild(line);
+      renderMode();
+      row.appendChild(contentBox);
+      return;
+    }
+
+    if (jsonCheck && jsonCheck.kind === "unsafe_int") {
+      line.appendChild(mk("span", "jv-val jv-val-str", str));
+      line.appendChild(mk("span", "jv-note", "64-bit int"));
+      line.appendChild(makeCopyBtn(() => str, "string"));
+      row.appendChild(line);
+      return;
+    }
+
+    if (hasMarkdownCues(str)) {
+      let mode = "text";
+      const modeBar = mk("span", "jv-mode-bar");
+      const contentBox = mk("div", "jv-children");
+      const pills = {};
+      const renderMode = () => {
+        contentBox.replaceChildren();
+        for (const [mName, pBtn] of Object.entries(pills)) {
+          pBtn.classList.toggle("active", mName === mode);
+          pBtn.setAttribute("aria-pressed", mName === mode ? "true" : "false");
+        }
+        if (mode === "markdown") {
+          contentBox.appendChild(renderMarkdownDom(str));
+        } else if (mode === "escaped") {
+          contentBox.appendChild(mk("span", "jv-val jv-val-str", JSON.stringify(str)));
+        } else {
+          contentBox.appendChild(mk("span", "jv-val jv-val-str", str));
+        }
+      };
+      for (const mName of ["text", "markdown", "escaped"]) {
+        const pBtn = mk("button", "jv-pill" + (mName === mode ? " active" : ""), mName);
+        pBtn.type = "button";
+        pBtn.addEventListener("click", () => {
+          mode = mName;
+          renderMode();
+        });
+        pills[mName] = pBtn;
+        modeBar.appendChild(pBtn);
+      }
+      line.appendChild(modeBar);
+      line.appendChild(makeCopyBtn(() => str, "string"));
+      row.appendChild(line);
+      renderMode();
+      row.appendChild(contentBox);
+      return;
+    }
+
+    const trunc = middleTruncateToken(str);
+    if (trunc) {
+      let expanded = false;
+      const valEl = mk("span", "jv-val jv-val-str", trunc);
+      valEl.title = str;
+      const tBtn = mk("button", "jv-trunc-btn", "↗");
+      tBtn.type = "button";
+      tBtn.setAttribute("aria-expanded", "false");
+      tBtn.addEventListener("click", () => {
+        expanded = !expanded;
+        valEl.textContent = expanded ? str : trunc;
+        tBtn.textContent = expanded ? "↙" : "↗";
+        tBtn.setAttribute("aria-expanded", expanded ? "true" : "false");
+      });
+      line.appendChild(valEl);
+      line.appendChild(tBtn);
+      line.appendChild(makeCopyBtn(() => str, "value"));
+      row.appendChild(line);
+      return;
+    }
+
+    line.appendChild(mk("span", "jv-val jv-val-str", str));
+    line.appendChild(makeCopyBtn(() => str, "string"));
+    row.appendChild(line);
+  }
+
+  function renderJsonNode(keyName, val, depth, ancestors, startExpanded) {
+    const row = mk("div", "jv-row");
+    const line = mk("div", "jv-line");
+    if (keyName !== null && keyName !== undefined) {
+      line.appendChild(mk("span", "jv-key", String(keyName) + ":"));
+    }
+
+    if (val === null || val === undefined) {
+      line.appendChild(mk("span", "jv-val jv-val-null", val === null ? "null" : "undefined"));
+      line.appendChild(makeCopyBtn(() => (val === null ? "null" : "undefined"), keyName || "value"));
+      row.appendChild(line);
+      return row;
+    }
+    if (typeof val === "boolean") {
+      line.appendChild(mk("span", "jv-val jv-val-bool", String(val)));
+      line.appendChild(makeCopyBtn(() => String(val), keyName || "value"));
+      row.appendChild(line);
+      return row;
+    }
+    if (typeof val === "number") {
+      line.appendChild(mk("span", "jv-val jv-val-num", String(val)));
+      line.appendChild(makeCopyBtn(() => String(val), keyName || "value"));
+      row.appendChild(line);
+      return row;
+    }
+    if (typeof val === "string") {
+      renderStringValue(row, line, val, depth, ancestors);
+      return row;
+    }
+
+    if (depth >= JV_MAX_DEPTH) {
+      line.appendChild(mk("span", "jv-val jv-val-null", "[max depth]"));
+      row.appendChild(line);
+      return row;
+    }
+    if (ancestors.has(val)) {
+      line.appendChild(mk("span", "jv-val jv-val-null", "[circular]"));
+      row.appendChild(line);
+      return row;
+    }
+
+    const compact = !startExpanded ? compactContainerPreview(val) : null;
+    if (compact !== null) {
+      line.appendChild(mk("span", "jv-val", compact));
+      line.appendChild(makeCopyBtn(() => safeJsonStringify(val), keyName || "json"));
+      row.appendChild(line);
+      return row;
+    }
+
+    const isArr = Array.isArray(val);
+    const labelSummary = isArr ? "[" + val.length + " items]" : summarizeObjectKeys(val);
+    let expanded = Boolean(startExpanded);
+    let populated = false;
+    const nextAncestors = new Set(ancestors);
+    nextAncestors.add(val);
+
+    const childrenBox = mk("div", expanded ? "jv-children" : "jv-children hidden");
+    const populateChildren = () => {
+      if (populated) return;
+      populated = true;
+      if (isArr) {
+        let shown = 0;
+        const appendPage = () => {
+          const end = Math.min(val.length, shown + JV_ARRAY_PAGE);
+          for (let idx = shown; idx < end; idx++) {
+            childrenBox.appendChild(renderJsonNode("[" + idx + "]", val[idx], depth + 1, nextAncestors, false));
+          }
+          shown = end;
+          const remaining = val.length - shown;
+          if (remaining > 0) {
+            const moreBtn = mk("button", "jv-more-btn", "Show " + Math.min(JV_ARRAY_PAGE, remaining) + " more (" + remaining + " remaining)");
+            moreBtn.type = "button";
+            moreBtn.addEventListener("click", () => {
+              moreBtn.classList.add("hidden");
+              appendPage();
+            });
+            childrenBox.appendChild(moreBtn);
+          }
+        };
+        appendPage();
+      } else {
+        for (const [k, v] of Object.entries(val)) {
+          childrenBox.appendChild(renderJsonNode(k, v, depth + 1, nextAncestors, false));
+        }
+      }
+    };
+
+    const branchBtn = mk("button", "jv-branch-btn", (expanded ? "▾ " : "▸ ") + labelSummary);
+    branchBtn.type = "button";
+    branchBtn.setAttribute("aria-expanded", expanded ? "true" : "false");
+    branchBtn.addEventListener("click", () => {
+      expanded = !expanded;
+      if (expanded) populateChildren();
+      childrenBox.classList.toggle("hidden", !expanded);
+      branchBtn.textContent = (expanded ? "▾ " : "▸ ") + labelSummary;
+      branchBtn.setAttribute("aria-expanded", expanded ? "true" : "false");
+    });
+
+    line.appendChild(branchBtn);
+    line.appendChild(makeCopyBtn(() => safeJsonStringify(val), keyName || "json"));
+    row.appendChild(line);
+    if (expanded) populateChildren();
+    row.appendChild(childrenBox);
+    return row;
+  }
+
+  function renderHandoffSummary(data) {
+    const box = mk("div", "handoff-summary");
+    const metaRow = mk("div", "hs-meta");
+    if (data.status) metaRow.appendChild(mk("span", "meta-chip", "status=" + data.status));
+    if (data.branch) metaRow.appendChild(mk("span", "meta-chip", "branch=" + data.branch));
+    if (data.commit) metaRow.appendChild(mk("span", "meta-chip", "commit=" + String(data.commit).slice(0, 12)));
+    if (metaRow.childNodes.length > 0) box.appendChild(metaRow);
+    if (data.summary) box.appendChild(mk("p", "md-p", String(data.summary)));
+
+    if (Array.isArray(data.facts) && data.facts.length > 0) {
+      box.appendChild(mk("div", "jv-key", "Facts (" + data.facts.length + "):"));
+      const ul = mk("ul", "hs-list");
+      for (const f of data.facts) {
+        const isObj = f && typeof f === "object";
+        const text = isObj ? String(f.statement || f.text || f.fact || safeJsonStringify(f)) : String(f);
+        const retired = Boolean(isObj && (f.status === "retired" || f.retired === true));
+        ul.appendChild(mk("li", retired ? "fact-retired" : "", (retired ? "[retired] " : "") + text));
+      }
+      box.appendChild(ul);
+    }
+    if (Array.isArray(data.files) && data.files.length > 0) {
+      box.appendChild(mk("div", "jv-key", "Files (" + data.files.length + "):"));
+      const ul = mk("ul", "hs-list");
+      for (const file of data.files) {
+        const s = typeof file === "string" ? file : (file && file.path ? String(file.path) : safeJsonStringify(file));
+        const li = mk("li", "mono");
+        const tr = middleTruncateToken(s);
+        li.textContent = tr || s;
+        li.title = s;
+        ul.appendChild(li);
+      }
+      box.appendChild(ul);
+    }
+    if (Array.isArray(data.checks) && data.checks.length > 0) {
+      box.appendChild(mk("div", "jv-key", "Checks (" + data.checks.length + "):"));
+      const ul = mk("ul", "hs-list");
+      for (const c of data.checks) {
+        const label = c && typeof c === "object" ? (c.name || c.cmd || "check") + ": " + (c.status || "?") : String(c);
+        ul.appendChild(mk("li", "mono", label));
+      }
+      box.appendChild(ul);
+    }
+    if (Array.isArray(data.next_actions) && data.next_actions.length > 0) {
+      box.appendChild(mk("div", "jv-key", "Next actions:"));
+      const ul = mk("ul", "hs-list");
+      for (const a of data.next_actions) ul.appendChild(mk("li", "", String(a)));
+      box.appendChild(ul);
+    }
+    if (Array.isArray(data.blockers) && data.blockers.length > 0) {
+      box.appendChild(mk("div", "jv-key", "Blockers:"));
+      const ul = mk("ul", "hs-list");
+      for (const b of data.blockers) ul.appendChild(mk("li", "", String(b)));
+      box.appendChild(ul);
+    }
+    return box;
+  }
+
+  function renderOffloadResultSummary(data) {
+    const box = mk("div", "offload-summary");
+    const metaRow = mk("div", "hs-meta");
+    if (data.exit_code !== undefined && data.exit_code !== null) metaRow.appendChild(mk("span", "meta-chip", "exit=" + data.exit_code));
+    if (data.host) metaRow.appendChild(mk("span", "meta-chip", "host=" + data.host));
+    if (data.slot !== undefined) metaRow.appendChild(mk("span", "meta-chip", "slot=" + data.slot));
+    if (typeof data.duration_ms === "number") metaRow.appendChild(mk("span", "meta-chip", data.duration_ms + "ms"));
+    if (data.timed_out) metaRow.appendChild(mk("span", "meta-chip", "timed_out"));
+    if (data.cancelled) metaRow.appendChild(mk("span", "meta-chip", "cancelled"));
+    if (data.result_branch) metaRow.appendChild(mk("span", "meta-chip", "branch=" + data.result_branch));
+    if (data.result_commit) metaRow.appendChild(mk("span", "meta-chip", "commit=" + String(data.result_commit).slice(0, 12)));
+    box.appendChild(metaRow);
+    if (data.stdout_tail) {
+      box.appendChild(mk("div", "jv-key", "stdout:"));
+      box.appendChild(mk("pre", "hs-pre", String(data.stdout_tail)));
+    }
+    if (data.stderr_tail) {
+      box.appendChild(mk("div", "jv-key", "stderr:"));
+      box.appendChild(mk("pre", "hs-pre", String(data.stderr_tail)));
+    }
+    return box;
+  }
+
+  function describeStructuredDataHeader(data) {
+    if (data.schema === "handoff/v1") {
+      const parts = [];
+      if (data.status) parts.push(String(data.status));
+      if (Array.isArray(data.facts)) parts.push(data.facts.length + " facts");
+      if (Array.isArray(data.files)) parts.push(data.files.length + " files");
+      if (Array.isArray(data.checks) && data.checks.length > 0) {
+        const pass = data.checks.filter((c) => c && c.status === "pass").length;
+        const fail = data.checks.filter((c) => c && c.status === "fail").length;
+        parts.push(pass + " pass" + (fail > 0 ? " / " + fail + " fail" : ""));
+      }
+      return { tag: "handoff/v1", preview: parts.join(" · ") || summarizeObjectKeys(data), semantic: "handoff" };
+    }
+    if (data.schema === "offload-result/v1") {
+      const parts = [];
+      if (data.exit_code !== undefined && data.exit_code !== null) parts.push("exit " + data.exit_code);
+      if (data.host) parts.push(String(data.host));
+      if (typeof data.duration_ms === "number") parts.push(data.duration_ms + "ms");
+      if (data.timed_out) parts.push("timed_out");
+      if (data.cancelled) parts.push("cancelled");
+      return { tag: "offload-result", preview: parts.join(" · ") || summarizeObjectKeys(data), semantic: "offload" };
+    }
+    return { tag: typeof data.schema === "string" ? data.schema : "data", preview: summarizeObjectKeys(data), semantic: null };
+  }
+
+  function renderDataBlock(m) {
+    const rawData =
+      m && m.meta && m.meta.data && typeof m.meta.data === "object" && !Array.isArray(m.meta.data)
+        ? m.meta.data
+        : m && m.meta && m.meta.offload_result && typeof m.meta.offload_result === "object" && !Array.isArray(m.meta.offload_result)
+          ? m.meta.offload_result
+          : null;
+    if (!rawData || Object.keys(rawData).length === 0) return null;
+
+    const hasProse = String((m && m.text) || "").trim().length > 0;
+    const defaultOpen = !hasProse;
+    const msgKey = m && m.id !== undefined ? m.id : null;
+    let isOpen = msgKey !== null && state.expandedDataIds.has(msgKey) ? state.expandedDataIds.get(msgKey) : defaultOpen;
+
+    const info = describeStructuredDataHeader(rawData);
+    const block = mk("div", "data-block");
+    const head = mk("div", "data-head");
+    const toggle = mk("button", "data-toggle");
+    toggle.type = "button";
+    toggle.setAttribute("aria-expanded", isOpen ? "true" : "false");
+    const chev = mk("span", "data-chev", isOpen ? "▾" : "▸");
+    toggle.appendChild(chev);
+    toggle.appendChild(mk("span", "data-tag", info.tag));
+    toggle.appendChild(mk("span", "data-preview", info.preview));
+    head.appendChild(toggle);
+    head.appendChild(makeCopyBtn(() => safeJsonStringify(rawData), info.tag));
+    block.appendChild(head);
+
+    const body = mk("div", isOpen ? "data-body" : "data-body hidden");
+    let bodyRendered = false;
+    const renderBody = () => {
+      body.replaceChildren();
+      bodyRendered = true;
+      if (info.semantic) {
+        let viewMode = (msgKey !== null && state.dataViewModes.get(msgKey)) || "summary";
+        const bar = mk("div", "data-mode-bar");
+        const inner = mk("div", "");
+        const btns = {};
+        const paint = () => {
+          inner.replaceChildren();
+          for (const [k, b] of Object.entries(btns)) {
+            b.classList.toggle("active", k === viewMode);
+            b.setAttribute("aria-pressed", k === viewMode ? "true" : "false");
+          }
+          if (viewMode === "summary") {
+            inner.appendChild(info.semantic === "handoff" ? renderHandoffSummary(rawData) : renderOffloadResultSummary(rawData));
+          } else {
+            const tree = mk("div", "jv-tree");
+            const anc = new Set([rawData]);
+            for (const [k, v] of Object.entries(rawData)) {
+              tree.appendChild(renderJsonNode(k, v, 0, anc, false));
+            }
+            inner.appendChild(tree);
+          }
+        };
+        for (const [k, lbl] of [["summary", "Summary"], ["json", "JSON"]]) {
+          const b = mk("button", "jv-pill" + (k === viewMode ? " active" : ""), lbl);
+          b.type = "button";
+          b.addEventListener("click", () => {
+            viewMode = k;
+            if (msgKey !== null) state.dataViewModes.set(msgKey, k);
+            paint();
+          });
+          btns[k] = b;
+          bar.appendChild(b);
+        }
+        body.appendChild(bar);
+        paint();
+        body.appendChild(inner);
+      } else {
+        const tree = mk("div", "jv-tree");
+        const anc = new Set([rawData]);
+        for (const [k, v] of Object.entries(rawData)) {
+          tree.appendChild(renderJsonNode(k, v, 0, anc, false));
+        }
+        body.appendChild(tree);
+      }
+    };
+
+    toggle.addEventListener("click", () => {
+      isOpen = !isOpen;
+      if (msgKey !== null) state.expandedDataIds.set(msgKey, isOpen);
+      if (isOpen && !bodyRendered) renderBody();
+      body.classList.toggle("hidden", !isOpen);
+      chev.textContent = isOpen ? "▾" : "▸";
+      toggle.setAttribute("aria-expanded", isOpen ? "true" : "false");
+    });
+
+    if (isOpen) renderBody();
+    block.appendChild(body);
+    return block;
+  }
+
   function renderMessageRow(m, reactionsMap, showThreadBtn) {
     const row = mk("article", "act-row");
     const head = mk("div", "act-head");
@@ -2464,26 +3414,32 @@ export const APP_JS = String.raw`(() => {
     row.appendChild(head);
 
     const textStr = String(m.text || "");
-    const isLong = textStr.length > 240 || textStr.split("\n").length > 4;
-    const isExpanded = state.expandedMsgIds.has(m.id);
-    const body = mk("p", isLong && !isExpanded ? "act-text clamped" : "act-text", textStr);
-    row.appendChild(body);
-    if (isLong) {
-      const toggle = mk("button", "expand-btn", isExpanded ? "Show less" : "Show more");
-      toggle.type = "button";
-      toggle.addEventListener("click", () => {
-        if (state.expandedMsgIds.has(m.id)) {
-          state.expandedMsgIds.delete(m.id);
-          body.classList.add("clamped");
-          toggle.textContent = "Show more";
-        } else {
-          state.expandedMsgIds.add(m.id);
-          body.classList.remove("clamped");
-          toggle.textContent = "Show less";
-        }
-      });
-      row.appendChild(toggle);
+    const hasText = textStr.trim().length > 0;
+    if (hasText) {
+      const isLong = textStr.length > 240 || textStr.split("\n").length > 4;
+      const isExpanded = state.expandedMsgIds.has(m.id);
+      const body = mk("p", isLong && !isExpanded ? "act-text clamped" : "act-text", textStr);
+      row.appendChild(body);
+      if (isLong) {
+        const toggle = mk("button", "expand-btn", isExpanded ? "Show less" : "Show more");
+        toggle.type = "button";
+        toggle.addEventListener("click", () => {
+          if (state.expandedMsgIds.has(m.id)) {
+            state.expandedMsgIds.delete(m.id);
+            body.classList.add("clamped");
+            toggle.textContent = "Show more";
+          } else {
+            state.expandedMsgIds.add(m.id);
+            body.classList.remove("clamped");
+            toggle.textContent = "Show less";
+          }
+        });
+        row.appendChild(toggle);
+      }
     }
+
+    const dataBlock = renderDataBlock(m);
+    if (dataBlock) row.appendChild(dataBlock);
 
     const attachments = m.meta && Array.isArray(m.meta.attachments) ? m.meta.attachments : [];
     for (let idx = 0; idx < attachments.length; idx++) {
@@ -3264,6 +4220,20 @@ export const APP_JS = String.raw`(() => {
         scheduleSseReconnect();
       }
     };
+  }
+
+  if (typeof window !== "undefined") {
+    window.__peerBusUiHelpers = Object.freeze({
+      isSafeHttpUrl,
+      hasUnsafeJsonInteger,
+      inspectJsonInString,
+      hasMarkdownCues,
+      middleTruncateToken,
+      renderMarkdownDom,
+      renderJsonNode,
+      renderDataBlock,
+      getState: () => state,
+    });
   }
 
   void loadSnapshot().then(() => {

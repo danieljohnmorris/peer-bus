@@ -993,4 +993,78 @@ describeE2e("Real-browser Playwright E2E (dist/bus.js ui)", () => {
 		expect(errors).toEqual([]);
 		await store.close();
 	}, 25_000);
+
+	test("Slice 3 E2E: quiet structured-payload block reader expands handoff/v1, middle-truncation & Markdown toggle with zero CSP errors", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "peer-bus-e2e-s3-"));
+		cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+		const dbPath = join(dir, "bus.sqlite");
+		const store = new SqliteBusStore(dbPath);
+		await store.migrate();
+
+		const bob = { id: "codex:bob", name: "bob@hades", host: localHost(), agent: "codex" };
+		await store.heartbeat(bob, { status: "idle", label: "handoff ready" });
+
+		const longPath = "/Users/dan/code/peer-bus/packages/deeply-nested-workspace/src/renderers/structured-payload.ts";
+		await store.send(bob, "#dev", "note", "Handoff round complete", {
+			channel: "dev",
+			data: {
+				schema: "handoff/v1",
+				status: "ready",
+				summary: "Built quiet structured reader",
+				facts: [
+					{ statement: "Zero runtime deps", status: "active" },
+					{ statement: "Legacy plain text only", status: "retired" },
+				],
+				files: [longPath],
+				checks: [{ name: "vitest", status: "pass" }],
+			},
+		});
+
+		await store.send(bob, "#dev", "note", "", {
+			channel: "dev",
+			data: {
+				long_file: longPath,
+				markdown_note: "## Notes\n- rendered safely with `code`\n- [evil](javascript:alert(1))",
+			},
+		});
+
+		const server = await startBuiltUi(dbPath);
+		const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: "dark" });
+		cleanups.push(() => ctx.close());
+		const page = await ctx.newPage();
+		const errors = attachErrorWatchers(page);
+
+		await page.goto(server.baseUrl, { waitUntil: "domcontentloaded" });
+		await page.locator('[data-view="messages"]').first().click();
+		await page.waitForSelector("#message-list .data-block");
+
+		// Prose + handoff/v1 starts collapsed, expands on click, switches to JSON tree
+		const handoffBlock = page.locator("#message-list .data-block", { hasText: "handoff/v1" }).first();
+		expect(await handoffBlock.locator(".data-body").isVisible()).toBe(false);
+		await handoffBlock.locator(".data-toggle").click();
+		await handoffBlock.locator(".handoff-summary").waitFor({ state: "visible" });
+		expect(await handoffBlock.locator(".fact-retired").count()).toBe(1);
+		await handoffBlock.locator(".jv-pill", { hasText: "JSON" }).click();
+		await handoffBlock.locator(".jv-tree").waitFor({ state: "visible" });
+
+		// Data-only block starts open -> middle-truncation ↗/↙ toggle & Markdown-in-string opt-in toggle
+		const dataBlock = page.locator("#message-list .data-block", { hasText: "long_file" }).first();
+		expect(await dataBlock.locator(".data-body").isVisible()).toBe(true);
+		const truncBtn = dataBlock.locator(".jv-trunc-btn").first();
+		expect((await truncBtn.textContent())?.trim()).toBe("↗");
+		await truncBtn.click();
+		expect((await truncBtn.textContent())?.trim()).toBe("↙");
+		expect((await dataBlock.textContent()) ?? "").toContain(longPath);
+
+		// Markdown defaults to text; clicking `markdown` renders .md-render safely without javascript: links
+		expect(await dataBlock.locator(".md-render").count()).toBe(0);
+		await dataBlock.locator(".jv-pill", { hasText: "markdown" }).click();
+		await dataBlock.locator(".md-render").waitFor({ state: "visible" });
+		expect(await dataBlock.locator(".md-render a").count()).toBe(0);
+		expect((await dataBlock.locator(".md-render").textContent()) ?? "").toContain("rendered safely");
+
+		await expectNoHorizontalOverflow(page);
+		expect(errors).toEqual([]);
+		await store.close();
+	}, 25_000);
 });

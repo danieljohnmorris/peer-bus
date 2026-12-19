@@ -196,9 +196,12 @@ class FakeElement {
 	alt = "";
 	target = "";
 	rel = "";
+	title = "";
+	disabled = false;
 	childNodes: FakeElement[] = [];
 	classList: FakeClassList;
 	private _text = "";
+	private attrs = new Map<string, string>();
 	private listeners = new Map<string, ((ev: unknown) => void)[]>();
 
 	constructor(tag: string, className = "") {
@@ -226,10 +229,17 @@ class FakeElement {
 	set innerHTML(_val: string) {
 		throw new Error("innerHTML mutation forbidden");
 	}
-	setAttribute(name: string, _val: string) {
+	setAttribute(name: string, val: string) {
 		if (name.toLowerCase() === "style") {
 			throw new Error("inline style attribute forbidden under strict CSP");
 		}
+		this.attrs.set(name.toLowerCase(), String(val));
+	}
+	getAttribute(name: string): string | null {
+		return this.attrs.get(name.toLowerCase()) ?? null;
+	}
+	removeAttribute(name: string): void {
+		this.attrs.delete(name.toLowerCase());
 	}
 	appendChild(child: FakeElement): FakeElement {
 		this.childNodes.push(child);
@@ -1804,6 +1814,269 @@ describe("Local Web Inspector (peer-bus ui, FR-18..FR-21)", () => {
 			expect((await store.getTask(task.id))?.status).toBe("cancelled");
 		} finally {
 			sup.close();
+			await store.close();
+		}
+	});
+
+	test("Slice 3: Quiet structured-payload block reader (handoff/v1, offload-result, pagination, middle-trunc, IEEE-754 & XSS-safe Markdown) + task provenance chip", async () => {
+		const dir = makeTempDir("pb-ui-s3-");
+		const store = new SqliteBusStore(join(dir, "bus.sqlite"));
+		await store.migrate();
+
+		const dan = { id: "cli:dan", name: "dan@hades", host: localHost(), agent: "cli" };
+		const bob = { id: "codex:bob", name: "bob@hades", host: localHost(), agent: "codex" };
+		await store.heartbeat(bob, { status: "working", label: "running tests" });
+
+		// Task returned to open pool by bob (different from creator dan) -> task provenance chip
+		const tTarget = await store.createTask(dan, { title: "Targeted work", for: "fixer" });
+		const tPooled = await store.createTask(dan, { title: "Returned work", for: "fixer" });
+		await store.assignTask(tPooled.id, bob, { for: null });
+
+		// Message 1: prose + handoff/v1 -> collapsed by default
+		const longPath = "/Users/dan/code/peer-bus/packages/super-deep-nested-module/src/components/structured-reader.ts";
+		const handoffMsg = await store.send(bob, "#dev", "note", "Completed handoff round 1", {
+			channel: "dev",
+			data: {
+				schema: "handoff/v1",
+				status: "ready",
+				summary: "Implemented Slice 3 reader",
+				branch: "feat/board-provenance-ui",
+				commit: "abcdef1234567890abcdef1234567890abcdef12",
+				facts: [
+					{ statement: "Uses textContent only", status: "active" },
+					{ statement: "Used innerHTML previously", status: "retired" },
+				],
+				files: [longPath],
+				checks: [{ name: "typecheck", status: "pass" }],
+				next_actions: ["Run Playwright E2E"],
+			},
+		});
+
+		// Message 2: data-only (empty prose) -> open by default; exercises array >50, middle-trunc, JSON-in-string, IEEE-754 64-bit int, and Markdown-in-string with XSS!
+		const unsafeJsonStr = '{"snowflake": 9007199254740993}';
+		const safeJsonStr = '{"nested_ok": true, "count": 42}';
+		const mdPayload = [
+			"# Heading One",
+			"- item with `inline` and **bold** and *italic*",
+			"- safe [docs](" + "https:" + "//example.com/docs)",
+			"- evil [click](javascript:alert(1)) and <img src=x onerror=alert(1)> and <script>window.__xss=1</script>",
+			"```ts",
+			"const x = 1;",
+			"```",
+		].join("\n");
+		const bigArr = Array.from({ length: 65 }, (_, i) => i + 1);
+		const dataOnlyMsg = await store.send(bob, "#dev", "note", "", {
+			channel: "dev",
+			data: {
+				path: longPath,
+				items: bigArr,
+				embedded_json: safeJsonStr,
+				unsafe_id_json: unsafeJsonStr,
+				notes_md: mdPayload,
+			},
+		});
+
+		// Message 3: offload-result/v1
+		await store.send(bob, "#offload", "note", "Build exited 0", {
+			channel: "offload",
+			data: {
+				schema: "offload-result/v1",
+				exit_code: 0,
+				host: "pipsqueek",
+				slot: 1,
+				duration_ms: 4210,
+				stdout_tail: "all 42 tests passed",
+			},
+		});
+
+		const handler = createUiHandler(store, { host: "127.0.0.1", supervisor: false });
+		try {
+			const cssRes = await invokeUi(handler, "/app.css");
+			expect(cssRes.body).toContain(".jv-row:hover:not(:has(.jv-row:hover))");
+
+			const htmlRes = await invokeUi(handler, "/");
+			const jsRes = await invokeUi(handler, "/app.js");
+			const byId = new Map<string, FakeElement>();
+			const root = new FakeElement("div");
+			for (const match of htmlRes.body.matchAll(/id="([^"]+)"/g)) {
+				const fe = new FakeElement("div");
+				fe.id = match[1]!;
+				byId.set(fe.id, fe);
+				root.appendChild(fe);
+			}
+			const docEl = new FakeElement("html");
+			const consoleErrors: unknown[] = [];
+			const copiedTexts: string[] = [];
+			const sandbox: Record<string, unknown> = {
+				Map,
+				Set,
+				WeakSet,
+				URL,
+				URLSearchParams,
+				Date,
+				Math,
+				Number,
+				Array,
+				Object,
+				String,
+				Boolean,
+				RegExp,
+				JSON,
+				encodeURIComponent,
+				navigator: {
+					clipboard: {
+						writeText: async (txt: string) => {
+							copiedTexts.push(txt);
+						},
+					},
+				},
+				console: { error: (...a: unknown[]) => consoleErrors.push(a), warn: () => {}, log: () => {} },
+				localStorage: { getItem: () => null, setItem: () => {} },
+				setInterval: () => 1,
+				setTimeout,
+				clearTimeout,
+				document: {
+					documentElement: docEl,
+					getElementById: (id: string) => byId.get(id) ?? null,
+					createElement: (tag: string) => new FakeElement(tag),
+					createElementNS: (_ns: string, tag: string) => new FakeElement(tag),
+					querySelector: (sel: string) => root.querySelector(sel),
+					querySelectorAll: (sel: string) => root.querySelectorAll(sel),
+				},
+				fetch: async (url: string) => {
+					const res = await invokeUi(handler, url);
+					return { ok: res.status >= 200 && res.status < 300, status: res.status, json: async () => JSON.parse(res.body) };
+				},
+				EventSource: class {
+					addEventListener() {}
+				},
+			};
+			sandbox.window = sandbox;
+
+			vm.runInNewContext(jsRes.body, sandbox);
+			await new Promise((r) => setTimeout(r, 40));
+
+			expect(consoleErrors).toEqual([]);
+			expect(sandbox.__xss).toBeUndefined();
+
+			// Verify task provenance chips rendered on task board
+			const taskBoardText = byId.get("task-board")!.textContent;
+			expect(taskBoardText).toContain("for fixer");
+			expect(taskBoardText).toContain("pool ← bob");
+
+			const msgList = byId.get("message-list")!;
+			const dataBlocks = msgList.querySelectorAll(".data-block");
+			expect(dataBlocks.length).toBe(3);
+
+			// Find handoff block (prose + data -> collapsed by default!)
+			const handoffBlock = dataBlocks.find((b) => b.querySelector(".data-tag")?.textContent === "handoff/v1")!;
+			expect(handoffBlock).toBeTruthy();
+			const handoffToggle = handoffBlock.querySelector(".data-toggle")!;
+			const handoffBody = handoffBlock.querySelector(".data-body")!;
+			expect(handoffToggle.getAttribute("aria-expanded")).toBe("false");
+			expect(handoffBody.classList.contains("hidden")).toBe(true);
+
+			// Click to expand handoff -> shows Summary view with active + retired facts
+			handoffToggle.dispatch("click");
+			expect(handoffToggle.getAttribute("aria-expanded")).toBe("true");
+			expect(handoffBody.classList.contains("hidden")).toBe(false);
+			expect(handoffBody.textContent).toContain("Implemented Slice 3 reader");
+			expect(handoffBody.querySelectorAll(".fact-retired")).toHaveLength(1);
+
+			// Switch handoff Summary -> JSON tree
+			const jsonPill = handoffBody.querySelectorAll(".jv-pill").find((p) => p.textContent === "JSON")!;
+			jsonPill.dispatch("click");
+			expect(handoffBody.querySelectorAll(".jv-tree")).toHaveLength(1);
+
+			// Verify disclosure state survives reload/re-render
+			const helpers = sandbox.__peerBusUiHelpers as {
+				hasUnsafeJsonInteger: (s: string) => boolean;
+				middleTruncateToken: (s: string) => string | null;
+				isSafeHttpUrl: (s: string) => boolean;
+				renderJsonNode: (k: string | null, v: unknown, d: number, a: Set<unknown>, open: boolean) => FakeElement;
+				getState: () => { expandedDataIds: Map<number, boolean>; lastCopiedText: string | null };
+			};
+			expect(helpers.getState().expandedDataIds.get(handoffMsg.id)).toBe(true);
+
+			// Find data-only block (empty prose -> OPEN by default!)
+			const dataOnlyBlock = dataBlocks.find((b) => b.querySelector(".data-tag")?.textContent === "data")!;
+			expect(dataOnlyBlock.querySelector(".data-toggle")!.getAttribute("aria-expanded")).toBe("true");
+			expect(dataOnlyBlock.querySelector(".data-body")!.classList.contains("hidden")).toBe(false);
+
+			// Middle-truncation + stationary ↗/↙ toggle + lossless Copy
+			const truncBtn = dataOnlyBlock.querySelector(".jv-trunc-btn")!;
+			expect(truncBtn.textContent).toBe("↗");
+			const pathRow = dataOnlyBlock.querySelectorAll(".jv-row").find((r) => r.querySelector(".jv-key")?.textContent === "path:")!;
+			expect(pathRow.querySelector(".jv-val")!.textContent).toContain("…/structured-reader.ts");
+			truncBtn.dispatch("click");
+			expect(truncBtn.textContent).toBe("↙");
+			expect(pathRow.querySelector(".jv-val")!.textContent).toBe(longPath);
+			pathRow.querySelector(".jv-copy")!.dispatch("click");
+			expect(copiedTexts.at(-1)).toBe(longPath);
+
+			// IEEE-754 64-bit integer safety: unsafe_id_json kept in text mode with "64-bit int" note & exact digit string preserved
+			expect(helpers.hasUnsafeJsonInteger(unsafeJsonStr)).toBe(true);
+			expect(helpers.hasUnsafeJsonInteger(safeJsonStr)).toBe(false);
+			expect(helpers.hasUnsafeJsonInteger('{"quoted": "9007199254740993"}')).toBe(false);
+			const unsafeRow = dataOnlyBlock.querySelectorAll(".jv-row").find((r) => r.querySelector(".jv-key")?.textContent === "unsafe_id_json:")!;
+			expect(unsafeRow.textContent).toContain("64-bit int");
+			expect(unsafeRow.textContent).toContain("9007199254740993");
+
+			// Safe JSON-in-string defaults to json mode and switches to text/escaped cleanly
+			const safeJsonRow = dataOnlyBlock.querySelectorAll(".jv-row").find((r) => r.querySelector(".jv-key")?.textContent === "embedded_json:")!;
+			expect(safeJsonRow.textContent).toContain("nested_ok");
+			const escBtn = safeJsonRow.querySelectorAll(".jv-pill").find((p) => p.textContent === "escaped")!;
+			escBtn.dispatch("click");
+			expect(safeJsonRow.textContent).toContain('\\"nested_ok\\"');
+
+			// Markdown-in-string defaults strictly to `text` (never mangles raw logs), then switches to `markdown` safely!
+			const mdRow = dataOnlyBlock.querySelectorAll(".jv-row").find((r) => r.querySelector(".jv-key")?.textContent === "notes_md:")!;
+			expect(mdRow.querySelectorAll(".md-render")).toHaveLength(0); // defaults to text!
+			const mdBtn = mdRow.querySelectorAll(".jv-pill").find((p) => p.textContent === "markdown")!;
+			mdBtn.dispatch("click");
+			expect(mdRow.querySelectorAll(".md-render")).toHaveLength(1);
+			// Safe https link rendered as <a>, evil javascript: link rendered as plain text (NOT <a>)!
+			const links = mdRow.querySelectorAll(".md-link");
+			expect(links).toHaveLength(1);
+			expect(links[0]!.href).toBe("https:" + "//example.com/docs");
+			expect(links[0]!.target).toBe("_blank");
+			expect(links[0]!.rel).toBe("noopener noreferrer");
+			expect(mdRow.textContent).toContain("[click](javascript:alert(1))");
+			expect(mdRow.textContent).toContain("<img src=x onerror=alert(1)>");
+			expect(sandbox.__xss).toBeUndefined();
+			// Lossless Copy on Markdown string copies exact raw markdown
+			mdRow.querySelector(".jv-copy")!.dispatch("click");
+			expect(copiedTexts.at(-1)).toBe(mdPayload);
+
+			// Array >50 pagination: expands lazily to 50 items + "Show 15 more (15 remaining)"
+			const itemsRow = dataOnlyBlock.querySelectorAll(".jv-row").find((r) => r.querySelector(".jv-key")?.textContent === "items:")!;
+			itemsRow.querySelector(".jv-branch-btn")!.dispatch("click");
+			const moreBtn = itemsRow.querySelector(".jv-more-btn")!;
+			expect(moreBtn.textContent).toContain("15 remaining");
+			moreBtn.dispatch("click");
+			expect(itemsRow.textContent).toContain("[64]:");
+
+			// Depth-12 guard & circular reference guard
+			let deep: Record<string, unknown> = { leaf: 1 };
+			for (let i = 0; i < 16; i++) deep = { nested: deep };
+			const deepNode = helpers.renderJsonNode("deep", deep, 12, new Set(), true);
+			expect(deepNode.textContent).toContain("[max depth]");
+
+			const circ: Record<string, unknown> = { name: "loop" };
+			circ.self = circ;
+			const circNode = helpers.renderJsonNode("circ", circ, 0, new Set([circ]), true);
+			expect(circNode.textContent).toContain("[circular]");
+
+			// Offload-result summary block renders exit code, host, duration
+			const offBlock = dataBlocks.find((b) => b.querySelector(".data-tag")?.textContent === "offload-result")!;
+			expect(offBlock.querySelector(".data-preview")!.textContent).toContain("exit 0");
+			expect(offBlock.querySelector(".data-preview")!.textContent).toContain("pipsqueek");
+			offBlock.querySelector(".data-toggle")!.dispatch("click");
+			expect(offBlock.querySelector(".data-body")!.textContent).toContain("all 42 tests passed");
+			expect(dataOnlyMsg.id).toBeGreaterThan(0);
+			expect(tTarget.id).toBeGreaterThan(0);
+		} finally {
+			handler.close();
 			await store.close();
 		}
 	});

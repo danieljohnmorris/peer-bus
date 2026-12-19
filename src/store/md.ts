@@ -1056,8 +1056,11 @@ export class MarkdownBusStore implements BusStore {
 		options: SendOptions = {},
 	): Promise<SendResult> {
 		if (!KINDS.includes(kind)) throw new Error(`peer-bus: unknown kind '${kind}' (use ${KINDS.join(", ")})`);
-		const body = text?.trim();
-		if (!body) throw new Error("peer-bus: empty message");
+		const body = (text ?? "").trim();
+		const hasData = Boolean(
+			options.data && typeof options.data === "object" && !Array.isArray(options.data) && Object.keys(options.data).length > 0,
+		);
+		if (!body && !hasData) throw new Error("peer-bus: empty message");
 
 		const ref = (to ?? "").trim();
 		if (!ref) {
