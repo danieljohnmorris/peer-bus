@@ -1088,6 +1088,7 @@ export class SqliteBusStore implements BusStore {
 			filter &&
 				(filter.channel ||
 					filter.threadId !== undefined ||
+					filter.pinnedOnly ||
 					(filter.labels && Object.keys(filter.labels).length > 0) ||
 					filter.search?.trim()),
 		);
@@ -1110,6 +1111,7 @@ export class SqliteBusStore implements BusStore {
 			filter &&
 				(filter.channel ||
 					filter.threadId !== undefined ||
+					filter.pinnedOnly ||
 					(filter.labels && Object.keys(filter.labels).length > 0) ||
 					filter.search?.trim()),
 		);
@@ -2146,7 +2148,17 @@ export class SqliteBusStore implements BusStore {
 		const cutoff = canonicalIso(Date.now() - days * 86400 * 1000);
 		return this.runImmediateSync(() => {
 			const rxBefore = Number(this.db.prepare<{ c: number }>("SELECT COUNT(*) AS c FROM reactions").get()?.c ?? 0);
-			const msgRes = this.db.prepare("DELETE FROM messages WHERE ts < ?1").run(cutoff);
+			// Protect pinned blackboard messages (`labels.pin` set) from routine age-based pruning
+			const oldMsgs = this.db
+				.prepare<{ id: number; labels: string }>("SELECT id, labels FROM messages WHERE ts < ?1")
+				.all(cutoff);
+			const delMsg = this.db.prepare("DELETE FROM messages WHERE id = ?1");
+			let removedMessages = 0;
+			for (const m of oldMsgs) {
+				const lbls = parseJsonLabels(m.labels);
+				if (lbls.pin && lbls.pin.toLowerCase() !== "false") continue;
+				removedMessages += Number(delMsg.run(m.id).changes ?? 0);
+			}
 			const rxAfter = Number(this.db.prepare<{ c: number }>("SELECT COUNT(*) AS c FROM reactions").get()?.c ?? 0);
 			const allTasks = this.loadAllTasksSync();
 			const referenced = new Set<number>();
@@ -2172,7 +2184,7 @@ export class SqliteBusStore implements BusStore {
 				.run(cutoff);
 			const evRes = this.db.prepare("DELETE FROM events WHERE ts < ?1").run(cutoff);
 			return {
-				messages: Number(msgRes.changes ?? 0),
+				messages: removedMessages,
 				tasks: removedTasks,
 				scheduled: Number(schedRes.changes ?? 0),
 				reactions: Math.max(0, rxBefore - rxAfter),

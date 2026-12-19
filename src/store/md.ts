@@ -2266,7 +2266,12 @@ export class MarkdownBusStore implements BusStore {
 			async () =>
 				await withFileLock(this.messagesFile, () => {
 					const messages = this.readMessages();
-					const keptMsgs = messages.filter((m) => Date.parse(m.ts) >= cutoffMs);
+					// Protect pinned blackboard messages (`labels.pin` set) from routine age-based pruning
+					const keptMsgs = messages.filter(
+						(m) =>
+							Date.parse(m.ts) >= cutoffMs ||
+							Boolean(m.labels?.pin && m.labels.pin.trim() && m.labels.pin.trim().toLowerCase() !== "false"),
+					);
 					const rmMsgs = messages.length - keptMsgs.length;
 					if (rmMsgs > 0) this.writeMessages(keptMsgs);
 

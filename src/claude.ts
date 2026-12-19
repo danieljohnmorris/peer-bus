@@ -422,6 +422,7 @@ export function updateClaudeSessionLabel(busId: string, label: string | null, st
 function toSpoolMessage(row: MessageRow, sessionId: string): SpoolMessage {
 	const request = row.kind === "ask" || row.kind === "steer";
 	const clipped = excerpt(row.text, request ? REQUEST_CHARS : EXCERPT_CHARS);
+	const loopGuard = row.meta?.loop_guard as { suppressWake?: boolean } | undefined;
 	return {
 		id: row.id,
 		ts: row.ts,
@@ -430,6 +431,7 @@ function toSpoolMessage(row: MessageRow, sessionId: string): SpoolMessage {
 		channel: row.channel ?? null,
 		direct: row.to_id === sessionId,
 		reply_to: row.reply_to ?? null,
+		...(loopGuard?.suppressWake ? { suppress_wake: true } : {}),
 		text: clipped.more ? `${clipped.text} …` : clipped.text,
 	};
 }
@@ -695,17 +697,22 @@ export async function handleClaudeHookEvent(
 				return {};
 			}
 
-			// Drain all steers + urgent ask/steer items from pending (leave passive notes in pending for next prompt)
+			// Drain all steers + urgent ask/steer items from pending (leave passive notes & loop-guarded items in pending for next prompt)
 			const urgent: SpoolMessage[] = [
 				...drainSpoolMessages(baseDir, "steer", sessionId),
-				...drainSpoolMessages(baseDir, "pending", sessionId, (m) => m.kind === "ask" || m.kind === "steer"),
+				...drainSpoolMessages(
+					baseDir,
+					"pending",
+					sessionId,
+					(m) => !m.suppress_wake && (m.kind === "ask" || m.kind === "steer"),
+				),
 			];
 			await store.initCursor(CLAUDE_READER, identity.id);
 			const polled = await store.poll(CLAUDE_READER, identity.id, 25);
 			const notes: SpoolMessage[] = [];
 			for (const row of polled) {
 				const sp = toSpoolMessage(row, identity.id);
-				if (row.kind === "ask" || row.kind === "steer") urgent.push(sp);
+				if (!sp.suppress_wake && (row.kind === "ask" || row.kind === "steer")) urgent.push(sp);
 				else notes.push(sp);
 			}
 			if (notes.length > 0) enqueueSpoolMessages(baseDir, "pending", sessionId, notes);
@@ -796,7 +803,7 @@ export async function claudeWatchTick(
 	const pending: SpoolMessage[] = [];
 	for (const row of rows) {
 		const sp = toSpoolMessage(row, identity.id);
-		if (row.kind === "steer") steers.push(sp);
+		if (row.kind === "steer" && !sp.suppress_wake) steers.push(sp);
 		else pending.push(sp);
 	}
 	if (steers.length > 0) enqueueSpoolMessages(baseDir, "steer", sessionId, steers);

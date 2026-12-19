@@ -4,6 +4,7 @@
  */
 import { extractAttachmentsFromMeta, formatAttachmentSummary } from "./attachments.ts";
 import { extractTaskReservation } from "./reservations.ts";
+import { isHandoffV1Data, renderHandoffV1Compact } from "./swarm.ts";
 import {
 	extractTaskApproval,
 	taskEffectiveState,
@@ -100,9 +101,17 @@ export function formatMessage(row: MessageRow, meId?: string, options?: FormatMe
 		out += `\n  ${formatAttachmentSummary(attachments)}`;
 	}
 	if (row.meta && typeof row.meta.data === "object" && row.meta.data !== null && !Array.isArray(row.meta.data)) {
-		const rawData = JSON.stringify(row.meta.data);
-		const clipped = rawData.length > 240 ? `${rawData.slice(0, 239)}…` : rawData;
-		out += `\n  [data: ${clipped}]`;
+		if (isHandoffV1Data(row.meta.data)) {
+			out += `\n${renderHandoffV1Compact(row.meta.data)}`;
+		} else {
+			const rawData = JSON.stringify(row.meta.data);
+			const clipped = rawData.length > 240 ? `${rawData.slice(0, 239)}…` : rawData;
+			out += `\n  [data: ${clipped}]`;
+		}
+	}
+	const loopGuard = row.meta?.loop_guard as { tripped?: boolean; hint?: string } | undefined;
+	if (loopGuard?.tripped && loopGuard.hint) {
+		out += `\n  [loop-guard: ${loopGuard.hint}]`;
 	}
 	const reactions = options?.reactions;
 	if (reactions && reactions.length > 0) {

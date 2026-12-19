@@ -175,6 +175,7 @@ export interface MessageFilter {
 	threadId?: number | null;
 	labels?: Record<string, string> | null;
 	search?: string | null;
+	pinnedOnly?: boolean;
 }
 
 export interface ChannelSummary {
@@ -1046,6 +1047,12 @@ export function sortSessionsForAnycast(rows: SessionRow[], roleQuery?: string): 
 
 export function messageMatchesFilter(row: MessageRow, filter?: MessageFilter): boolean {
 	if (!filter) return true;
+	if (filter.pinnedOnly) {
+		const pinVal = row.labels?.pin;
+		if (typeof pinVal !== "string" || !pinVal.trim() || pinVal.trim().toLowerCase() === "false") {
+			return false;
+		}
+	}
 	if (filter.channel) {
 		const norm = normalizeChannel(filter.channel);
 		if (!channelMatchesPrefix(row.channel ?? null, norm)) return false;

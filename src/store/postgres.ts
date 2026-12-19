@@ -959,6 +959,7 @@ export class PostgresBusStore implements BusStore {
 			filter &&
 				(filter.channel ||
 					filter.threadId !== undefined ||
+					filter.pinnedOnly ||
 					(filter.labels && Object.keys(filter.labels).length > 0) ||
 					filter.search?.trim()),
 		);
@@ -981,6 +982,7 @@ export class PostgresBusStore implements BusStore {
 			filter &&
 				(filter.channel ||
 					filter.threadId !== undefined ||
+					filter.pinnedOnly ||
 					(filter.labels && Object.keys(filter.labels).length > 0) ||
 					filter.search?.trim()),
 		);
@@ -2025,7 +2027,9 @@ export class PostgresBusStore implements BusStore {
 	async pruneAll(days = 14): Promise<PruneReport> {
 		const msgReactRows = await this.query<{ messages: string | number; reactions: string | number }>(
 			`with doomed as (
-			   select id from bus.messages where ts < now() - ($1 || ' days')::interval
+			   select id from bus.messages
+			    where ts < now() - ($1 || ' days')::interval
+			      and coalesce(nullif(lower(labels->>'pin'), ''), 'false') = 'false'
 			 ),
 			 del_r as (
 			   delete from bus.reactions where message_id in (select id from doomed) returning 1

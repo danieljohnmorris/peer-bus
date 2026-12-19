@@ -34,6 +34,14 @@ import {
 	syncLocalReservationCache,
 } from "./reservations.ts";
 import {
+	analyzeThreadChatter,
+	formatWatchdogReport,
+	inspectSwarmHealth,
+	isHandoffV1Data,
+	PIN_LABEL_KEY,
+	validateHandoffV1,
+} from "./swarm.ts";
+import {
 	BusError,
 	createStore,
 	localHost,
@@ -174,6 +182,10 @@ const TOOLS = [
 					description: "Filter by exact key-value labels",
 				},
 				search: { type: "string", description: "Case-insensitive substring search on message text" },
+				pinned_only: {
+					type: "boolean",
+					description: "Return only pinned blackboard messages (survive prune; cannot combine with unread_only)",
+				},
 				limit: { type: "number", description: "Max messages to return (default 15)" },
 			},
 		},
@@ -220,6 +232,10 @@ const TOOLS = [
 					additionalProperties: { type: ["string", "null"] },
 					description: "Compare-and-swap preconditions on message_id ('' or null asserts key absence)",
 				},
+				pin: {
+					type: ["boolean", "string"],
+					description: "Shorthand with message_id to pin/unpin a blackboard decision (true or category string pins; false unpins)",
+				},
 			},
 		},
 	},
@@ -247,8 +263,9 @@ const TOOLS = [
 						"approve",
 						"reject",
 						"cancel",
+						"stalled",
 					],
-					description: "Task operation to perform ('reserve' atomically checks path overlap and claims a leased file reservation)",
+					description: "Task operation to perform ('reserve' claims leased path locks; 'stalled' runs swarm stall watchdog & decisions-needed brief)",
 				},
 				id: { type: "number", description: "Task id (for get/claim/renew/complete/fail/release/hold/approve/reject/cancel)" },
 				title: { type: "string", description: "Short task title (for create/reserve)" },
@@ -556,7 +573,10 @@ export function runMcpServer(argv: string[]): Promise<number> {
 						args.labels && typeof args.labels === "object" && !Array.isArray(args.labels)
 							? (args.labels as Record<string, string>)
 							: undefined;
-					const data = args.data !== undefined ? (args.data as Record<string, unknown>) : undefined;
+					let data = args.data !== undefined ? (args.data as Record<string, unknown>) : undefined;
+					if (data && isHandoffV1Data(data)) {
+						data = validateHandoffV1(data) as unknown as Record<string, unknown>;
+					}
 					const deliverInSeconds = typeof args.deliver_in_seconds === "number" ? args.deliver_in_seconds : undefined;
 					const deliverAt = typeof args.deliver_at === "string" ? args.deliver_at : undefined;
 					const preparedAttachments =
@@ -616,17 +636,46 @@ export function runMcpServer(argv: string[]): Promise<number> {
 							],
 						};
 					}
+					let loopGuardMeta: Record<string, unknown> | undefined;
+					let loopHint: string | null = null;
+					if (replyTo !== null && deliverInSeconds === undefined && deliverAt === undefined) {
+						try {
+							const thread = await store.getThread(replyTo);
+							const chatter = analyzeThreadChatter({
+								thread,
+								senderId: sender.id,
+								kind,
+								text,
+							});
+							if (chatter.tripped) {
+								loopGuardMeta = {
+									tripped: true,
+									reason: chatter.reason,
+									suppressWake: chatter.suppressWake,
+									hint: chatter.hint,
+									pairTurns: chatter.pairTurns,
+									threadCount: chatter.threadCount,
+								};
+								loopHint = chatter.hint;
+								if (kind === "ask") kind = "note";
+							}
+						} catch {
+							// best effort
+						}
+					}
 					const res = await store.send(sender, to, kind, text, {
 						replyTo,
 						channel,
 						labels,
 						data,
 						attachments: preparedAttachments,
+						meta: loopGuardMeta ? { loop_guard: loopGuardMeta } : undefined,
 					});
 					const destLabel =
 						res.recipients.map((r) => r.name).join(", ") ||
 						(channel ? `#${channel.replace(/^#/, "")}` : "(broadcast)");
-					return { content: [{ type: "text", text: `#${res.id} ${kind} -> ${destLabel}` }] };
+					const suffix = loopHint ? `\n[loop-guard: ${loopHint}]` : "";
+					return { content: [{ type: "text", text: `#${res.id} ${kind} -> ${destLabel}${suffix}` }] };
 				}
 				case "peer_ask": {
 					const to = String(args.to ?? "").trim();
@@ -691,9 +740,11 @@ export function runMcpServer(argv: string[]): Promise<number> {
 							? (args.labels as Record<string, string>)
 							: undefined;
 					const search = typeof args.search === "string" ? args.search : undefined;
+					const pinnedOnly = Boolean(args.pinned_only);
 					const hasAdHocFilter = Boolean(
 						channel ||
 							threadId !== undefined ||
+							pinnedOnly ||
 							(labels && Object.keys(labels).length > 0) ||
 							(search && search.trim()),
 					);
@@ -701,7 +752,7 @@ export function runMcpServer(argv: string[]): Promise<number> {
 					if (args.unread_only && hasAdHocFilter) {
 						throw new BusError(
 							"validation_error",
-							"unread_only cannot be combined with ad-hoc filters (channel/thread_id/labels/search) because advancing the shared cursor would skip unread DMs; omit unread_only for filtered reads or set persistent channels via peer_label",
+							"unread_only cannot be combined with ad-hoc filters (channel/thread_id/labels/search/pinned_only) because advancing the shared cursor would skip unread DMs; omit unread_only for filtered reads or set persistent channels via peer_label",
 						);
 					}
 
@@ -740,7 +791,7 @@ export function runMcpServer(argv: string[]): Promise<number> {
 							: "(no unread messages)";
 						return { content: [{ type: "text", text }] };
 					}
-					const rows = await store.recent(me.id, limit, { channel, labels, search });
+					const rows = await store.recent(me.id, limit, { channel, labels, search, pinnedOnly: pinnedOnly || undefined });
 					const ordered = rows.reverse();
 					const rxMap = await store.listReactions(ordered.map((r) => r.id));
 					const text = ordered.length
@@ -767,11 +818,24 @@ export function runMcpServer(argv: string[]): Promise<number> {
 						if (!Number.isInteger(messageId) || messageId <= 0) {
 							throw new BusError("validation_error", "message_id must be a positive integer");
 						}
-						const set =
+						const set: Record<string, string> | undefined =
 							args.set && typeof args.set === "object" && !Array.isArray(args.set)
-								? (args.set as Record<string, string>)
+								? { ...(args.set as Record<string, string>) }
+								: args.pin !== undefined && args.pin !== false
+									? {}
+									: undefined;
+						const unset: string[] | undefined = Array.isArray(args.unset)
+							? args.unset.map(String)
+							: args.pin === false
+								? []
 								: undefined;
-						const unset = Array.isArray(args.unset) ? args.unset.map(String) : undefined;
+						if (args.pin !== undefined) {
+							if (args.pin === false) {
+								if (unset && !unset.includes(PIN_LABEL_KEY)) unset.push(PIN_LABEL_KEY);
+							} else if (set) {
+								set[PIN_LABEL_KEY] = typeof args.pin === "string" && args.pin.trim() ? args.pin.trim() : "true";
+							}
+						}
 						const ifMatch =
 							args.if_match && typeof args.if_match === "object" && !Array.isArray(args.if_match)
 								? (args.if_match as Record<string, string | null>)
@@ -1034,7 +1098,16 @@ export function runMcpServer(argv: string[]): Promise<number> {
 							if (id === undefined) throw new BusError("validation_error", "cancel requires id");
 							const task = await store.cancelTask(id, me);
 							leaseKeeper.untrack(task.id);
+							await refreshLocalCache();
 							return { content: [{ type: "text", text: `cancelled #${task.id}: ${task.title}` }] };
+						}
+						case "stalled": {
+							const [sessions, tasks] = await Promise.all([
+								store.listSessions(200),
+								store.listTasks({ status: "all", limit: 500 }),
+							]);
+							const report = inspectSwarmHealth(sessions, tasks);
+							return { content: [{ type: "text", text: formatWatchdogReport(report) }] };
 						}
 						default:
 							throw new BusError("validation_error", `unknown peer_tasks action '${action}'`);

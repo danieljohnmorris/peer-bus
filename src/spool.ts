@@ -31,6 +31,10 @@ export interface SpoolMessage {
 	channel?: string | null;
 	direct?: boolean;
 	reply_to?: number | null;
+	suppress_wake?: boolean;
+	trust?: string;
+	sig?: string;
+	injection_warning?: boolean;
 	text: string;
 }
 

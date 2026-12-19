@@ -722,6 +722,8 @@ export function shouldPushAgyMessage(
 	pushBroadcasts = false,
 ): boolean {
 	if (row.from_id === sessionId) return false;
+	const loopGuard = row.meta?.loop_guard as { suppressWake?: boolean } | undefined;
+	if (loopGuard?.suppressWake === true) return false;
 	if (row.to_id === sessionId) return true;
 	if (row.kind === "ask" || row.kind === "steer") return true;
 	if (

@@ -34,6 +34,12 @@ import {
 	normalizeRepoKey,
 	syncLocalReservationCache,
 } from "../src/reservations.ts";
+import {
+	formatWatchdogReport,
+	inspectSwarmHealth,
+	isHandoffV1Data,
+	validateHandoffV1,
+} from "../src/swarm.ts";
 import { runMcpServer } from "../src/mcp.ts";
 import { startUiServer } from "../src/ui.ts";
 import {
@@ -122,7 +128,11 @@ function parseJsonDataFlag(raw?: string): Record<string, unknown> | undefined {
 	} catch {
 		throw new BusError("validation_error", "--data must be valid JSON");
 	}
-	return validateMessageData(parsed);
+	const validated = validateMessageData(parsed);
+	if (validated && isHandoffV1Data(validated)) {
+		return validateHandoffV1(validated) as unknown as Record<string, unknown>;
+	}
+	return validated;
 }
 
 async function runTasksCommand(bus: BusStore, args: ParsedCliArgs): Promise<number> {
@@ -328,6 +338,19 @@ async function runTasksCommand(bus: BusStore, args: ParsedCliArgs): Promise<numb
 			else console.log(`cancelled task #${task.id}: ${task.title}`);
 			return 0;
 		}
+		case "stalled": {
+			const staleReadyMinutes = Number(flagString(args, "stale-ready") ?? 10);
+			const [sessions, tasks] = await Promise.all([
+				bus.listSessions(200),
+				bus.listTasks({ status: "all", limit: 500 }),
+			]);
+			const report = inspectSwarmHealth(sessions, tasks, {
+				staleReadyMinutes: Number.isFinite(staleReadyMinutes) ? staleReadyMinutes : 10,
+			});
+			if (args.flags.json) console.log(JSON.stringify(report, null, 2));
+			else console.log(formatWatchdogReport(report));
+			return 0;
+		}
 		case "run": {
 			const cmd = args.afterDash;
 			if (cmd.length === 0) {
@@ -476,7 +499,10 @@ const USAGE = [
 	"  agy-watch | agy-sidecar  push incoming peer messages into Antigravity via agentapi",
 	"  claude-watch             spool incoming peer messages for a Claude Code session",
 	"",
-	"  roster [--limit n] [--json]",
+	"  roster [--limit n] [--role <role>] [--repo <substr>] [--json]",
+	"  profile [--role <r>] [--seat <s>] [--cap a,b] --as <session>",
+	"  pins [--channel <ch>] [--limit n] [--json]  read pinned blackboard notes (survive prune)",
+	"  watchdog [--stale-ready <mins>] [--json]    swarm stall & decisions-needed report",
 	"  send <to|#ch|all|last> <text|-> [--kind note|ask|steer] [--channel <ch>] [--label k=v] [--data '{...}'] [--attach <file>] [--allow-sensitive] [--in <dur>|--at <iso>] [--reply-to n] [--as <session>]",
 	"  attach <message-id> <index> --out <dest>",
 	"  schedule <to|#ch|all|last> <text|-> (--in <dur>|--at <iso>) [--kind note|ask|steer] [--channel <ch>] [--label k=v] [--data '{...}']",
@@ -499,6 +525,8 @@ const USAGE = [
 	"  tasks claim [<id>] [--channel <ch>] [--label k=v] [--lease 15m] [--wait 10m]",
 	"  tasks renew|complete|fail|release <id> --epoch <n> [<text|->]",
 	"  tasks hold <id> --epoch <n> --reason <text> | tasks approve|reject <id> [--note <text>] [--reopen] [--force]",
+	"  tasks reserve <path...> [--repo <r>] [--shared] [--lease 15m]  claim advisory file reservation",
+	"  tasks stalled [--stale-ready <mins>] [--json]                  run swarm stall watchdog",
 	"  tasks run [<id>] [--channel <ch>] [--label k=v] [--lease 15m] -- <command...>",
 	"  ui [--port 4173] [--host 127.0.0.1] [--supervisor] [--trust-tailscale] [--allow-user <login>] [--token <secret>] [--allow-remote] [--open]",
 	"  migrate | stats",
@@ -754,6 +782,7 @@ async function main(argv: string[]): Promise<number> {
 				channel: flagString(args, "channel"),
 				labels: rawLabels.length > 0 ? parseLabelPairs(rawLabels) : undefined,
 				search: flagString(args, "search"),
+				pinnedOnly: Boolean(args.flags.pinned),
 			};
 			const rows = (await bus.recent(me.id, Number(flagString(args, "limit") ?? 20), filter)).reverse();
 			const rxMap = await bus.listReactions(rows.map((r) => r.id));
@@ -763,6 +792,37 @@ async function main(argv: string[]): Promise<number> {
 					rows.map((row) => formatMessage(row, me.id, { reactions: rxMap[row.id] })).join("\n\n") || "(no traffic)",
 				);
 			}
+			return 0;
+		}
+		case "pins": {
+			const me = await resolveIdentity(bus, args);
+			const filter: MessageFilter = {
+				channel: flagString(args, "channel"),
+				search: flagString(args, "search"),
+				pinnedOnly: true,
+			};
+			const rows = (await bus.recent(me.id, Number(flagString(args, "limit") ?? 50), filter)).reverse();
+			const rxMap = await bus.listReactions(rows.map((r) => r.id));
+			if (args.flags.json) console.log(JSON.stringify(rows, null, 2));
+			else {
+				console.log(
+					rows.map((row) => formatMessage(row, me.id, { reactions: rxMap[row.id] })).join("\n\n") ||
+						"(no pinned blackboard notes)",
+				);
+			}
+			return 0;
+		}
+		case "watchdog": {
+			const staleReadyMinutes = Number(flagString(args, "stale-ready") ?? 10);
+			const [sessions, tasks] = await Promise.all([
+				bus.listSessions(200),
+				bus.listTasks({ status: "all", limit: 500 }),
+			]);
+			const report = inspectSwarmHealth(sessions, tasks, {
+				staleReadyMinutes: Number.isFinite(staleReadyMinutes) ? staleReadyMinutes : 10,
+			});
+			if (args.flags.json) console.log(JSON.stringify(report, null, 2));
+			else console.log(formatWatchdogReport(report));
 			return 0;
 		}
 		case "react": {
