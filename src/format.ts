@@ -3,6 +3,7 @@
  * MCP server, and omp extension.
  */
 import { extractAttachmentsFromMeta, formatAttachmentSummary } from "./attachments.ts";
+import { extractNodeTelemetry } from "./node-spec.ts";
 import { extractTaskReservation } from "./reservations.ts";
 import { isHandoffV1Data, renderHandoffV1Compact } from "./swarm.ts";
 import {
@@ -43,7 +44,17 @@ export function formatRoster(rows: SessionRow[], meId?: string, options?: Format
 	const header = ["name", "harness", "host", "model", "state", "seen", "doing"];
 	const table = rows.map((row) => {
 		const tags: string[] = [];
-		if (row.role) tags.push(`role:${row.role}`);
+		const nodeTel = extractNodeTelemetry(row);
+		if (nodeTel) {
+			const ramFreeGb = Math.round(nodeTel.mem_free_mb / 1024);
+			const ramTotGb = Math.max(1, Math.round(nodeTel.mem_total_mb / 1024));
+			tags.push(`slots:${nodeTel.slots_busy}/${nodeTel.slots_max}`);
+			tags.push(`load:${nodeTel.load_ratio.toFixed(2)}`);
+			tags.push(`ram:${ramFreeGb}/${ramTotGb}G`);
+			if (nodeTel.draining) tags.push("draining");
+		} else if (row.role) {
+			tags.push(`role:${row.role}`);
+		}
 		if (row.seat) tags.push(`seat:${row.seat}`);
 		if (row.capabilities && row.capabilities.length > 0) tags.push(`caps:${row.capabilities.join(",")}`);
 		if (row.repo) tags.push(row.branch ? `${row.repo}@${row.branch}` : row.repo);

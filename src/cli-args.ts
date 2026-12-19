@@ -33,9 +33,37 @@ export const CLI_BOOLEAN_FLAGS = new Set([
 	"reopen",
 	"force",
 	"once",
+	"board-compat",
+	"shared",
+	"auto-caps",
+	"no-auto-caps",
+	"systemd-scope",
+	"dangerously-allow-any-cmd",
+	"allow-local-unsigned",
+	"allow-git-push",
+	"allow-default-branch",
+	"allow-tailscale-rsync",
+	"fallback-local",
+	"no-fallback",
+	"async",
+	"return-diff",
+	"ed25519",
 ]);
 
-export const CLI_MULTI_FLAGS = new Set(["label", "attach", "unset", "if-label", "allow-user"]);
+export const CLI_MULTI_FLAGS = new Set([
+	"label",
+	"attach",
+	"unset",
+	"if-label",
+	"allow-user",
+	"allow-repo",
+	"allow-cmd",
+	"allow-agents",
+	"allow-tailscale-host",
+	"cap",
+	"caps",
+	"repo-seed",
+]);
 
 export function parseCliArgs(argv: string[]): ParsedCliArgs {
 	const positional: string[] = [];

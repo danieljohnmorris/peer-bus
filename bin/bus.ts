@@ -22,6 +22,22 @@ import { startBoardCompatServer } from "../src/board-compat.ts";
 import { runAgyHook, runAgySidecar, runAgyWatch } from "../src/agy.ts";
 import { runClaudeFastPreToolUse, runClaudeHook, runClaudeWatch } from "../src/claude.ts";
 import { runCodexHook } from "../src/codex.ts";
+import {
+	initNodeSecret,
+	installNodeLaunchd,
+	installNodeSystemd,
+	runNodeDaemon,
+	sendNodeControl,
+} from "../src/node.ts";
+import { normalizeRepoSlug } from "../src/node-policy.ts";
+import {
+	VALID_AGENT_HARNESSES,
+	VALID_SYNC_MODES,
+	type OffloadAgentHarness,
+	type OffloadMode,
+	type OffloadSyncMode,
+} from "../src/node-spec.ts";
+import { runOffload } from "../src/offload.ts";
 import { deliverViaRexDoorbell } from "../src/rex.ts";
 import { waitForUrgentWake } from "../src/wake.ts";
 import { formatByteSize, prepareAttachments } from "../src/attachments.ts";
@@ -567,6 +583,10 @@ const USAGE = [
 	"  tasks reserve <path...> [--repo <r>] [--shared] [--lease 15m]  claim advisory file reservation",
 	"  tasks stalled [--stale-ready <mins>] [--json]                  run swarm stall watchdog",
 	"  tasks run [<id>] [--channel <ch>] [--label k=v] [--lease 15m] -- <command...>",
+	"  node [start|drain|resume|init-secret|install-systemd|install-launchd] [options]",
+	"                           run a pull-only multi-machine compute/agent worker node (`peer-bus node --help`)",
+	"  offload [options] -- <command...> | offload --agent <harness> [options] <prompt>",
+	"                           offload a build/test or headless agent task to an idle node (`peer-bus offload --help`)",
 	"  ui [--port 4173] [--host 127.0.0.1] [--supervisor] [--trust-tailscale] [--allow-user <login>] [--token <secret>] [--allow-remote] [--open]",
 	"  serve --board-compat [--port 4100] [--host 127.0.0.1] [--token <secret>] [--connect-secret <secret>] [--allow-remote]",
 	"                           run vercel/board wire-compatible loopback HTTP + SSE + HMAC /connect adapter",
@@ -575,6 +595,105 @@ const USAGE = [
 	"",
 	"backend flags: --backend sqlite|md|postgres  --path <file-or-dir>  --url <pg-url>",
 ].join("\n");
+
+const NODE_USAGE = [
+	"peer-bus node — pull-only multi-machine compute & agent worker daemon",
+	"",
+	"  peer-bus node [start] [options]          run the worker daemon in the foreground",
+	"  peer-bus node init-secret [--dry-run]    generate PEER_BUS_NODE_SECRET in ~/.config/peer-bus/postgres.env",
+	"  peer-bus node drain <host|id>            gracefully drain a node (finishes active slots, stops new claims)",
+	"  peer-bus node resume <host|id>           resume claiming on a drained node",
+	"  peer-bus node install-systemd [--dry-run] [node options...]",
+	"                                           install ~/.config/systemd/user/peer-bus-node.service (Omarchy/Linux)",
+	"  peer-bus node install-launchd [--dry-run] [node options...]",
+	"                                           install ~/Library/LaunchAgents/io.peer-bus.node.plist (macOS)",
+	"",
+	"node options:",
+	"  --slots <n>                max concurrent slots (default 2)",
+	"  --caps <a,b>               extra capabilities to advertise (auto-detected unless --no-auto-caps)",
+	"  --max-load <ratio>         max load_1m/cpus ratio to claim (default 0.85)",
+	"  --min-mem <mb>             min free RAM in MB to claim (default 1024)",
+	"  --channel <ch>             task channel to watch (default offload)",
+	"  --allow-cmd <a,b>          allowlisted compute binaries (deny-by-default; shells always blocked)",
+	"  --allow-agents <a,b>       allowlisted agent harnesses (claude,codex,agy,omp)",
+	"  --allow-repo <glob>        allowlisted repo slug glob (repeatable, e.g. owner/*)",
+	"  --repo-seed <slug=path>    local repo directory to seed bare mirror without network clone",
+	"  --systemd-scope            wrap Linux jobs in systemd-run --user --scope (--cpu-quota, --mem-max)",
+	"  --allow-git-push           allow agent mode to push feature branches to origin",
+	"  --allow-default-branch     allow agent push_branch to target main/master",
+	"  --allow-local-unsigned     allow unsigned local-host tasks (single-host dev/test only)",
+	"  --allow-tailscale-rsync    enable opt-in tailscale-rsync workspace sync (--allow-tailscale-host)",
+	"  --dangerously-allow-any-cmd  disable command allowlist (isolated throwaway VMs only)",
+].join("\n");
+
+const OFFLOAD_USAGE = [
+	"peer-bus offload — offload heavy compute or headless agent tasks to idle peer-bus nodes",
+	"",
+	"  peer-bus offload [options] -- <command...>",
+	"  peer-bus offload --agent <claude|codex|agy|omp> [options] <prompt|->",
+	"",
+	"options:",
+	"  --cap <a,b>                required node capabilities (repeatable/CSV, e.g. rust,linux)",
+	"  --os <linux|darwin>        required node OS",
+	"  --arch <x64|arm64>         required node CPU architecture",
+	"  --host <hostname>          pin job to a specific node host",
+	"  --min-mem <mb>             minimum free RAM on worker node",
+	"  --timeout <dur>            execution timeout (default 15m)",
+	"  --queue-timeout <dur>      max wait before --fallback-local (default 8s)",
+	"  --fallback-local           run locally if no idle node claims in time (default for compute)",
+	"  --no-fallback              wait strictly for a remote node",
+	"  --async                    enqueue task and exit immediately with task ID",
+	"  --sync <mode>              git-bundle (default) | git-ref | none | tailscale-rsync",
+	"  --tailscale-source <src>   '[user@]host:/abs/path' when --sync tailscale-rsync",
+	"  --repo <owner/repo>        override detected repo slug",
+	"  --base-ref <ref>           override remote base ref for git bundle",
+	"  --clone-url <url>          override remote clone URL",
+	"  --branch <name>            target feature branch for --agent mode",
+	"  --model <model>            model override for --agent mode",
+	"  --return-diff              attach resulting git diff back to the bus",
+	"  --channel <ch>             task channel (default offload)",
+	"  --reply-to <session>       session ID/name to wake on completion",
+	"  --ed25519                  sign offload spec with local Ed25519 node identity key",
+	"  --allow-local-unsigned     submit unsigned task for single-host local dev",
+	"  --json                     print structured JSON result",
+].join("\n");
+
+function splitCsvFlags(args: ParsedCliArgs, ...names: string[]): string[] {
+	const out: string[] = [];
+	for (const name of names) {
+		for (const raw of flagList(args, name)) {
+			for (const part of raw.split(",")) {
+				const clean = part.trim();
+				if (clean) out.push(clean);
+			}
+		}
+	}
+	return out;
+}
+
+function parseRepoSeeds(args: ParsedCliArgs): Record<string, string> {
+	const seeds: Record<string, string> = {};
+	for (const raw of flagList(args, "repo-seed")) {
+		const eq = raw.indexOf("=");
+		if (eq <= 0) continue;
+		const slug = normalizeRepoSlug(raw.slice(0, eq));
+		const dir = raw.slice(eq + 1).trim();
+		if (slug && dir) seeds[slug] = dir;
+	}
+	return seeds;
+}
+
+function collectNodeForwardArgs(rawArgv: string[]): string[] {
+	const skipSub = new Set(["install-systemd", "install-launchd"]);
+	const out: string[] = [];
+	for (let i = 0; i < rawArgv.length; i++) {
+		const tok = rawArgv[i]!;
+		if (i === 0 && tok === "node") continue;
+		if (skipSub.has(tok) || tok === "--dry-run") continue;
+		out.push(tok);
+	}
+	return out;
+}
 
 async function main(argv: string[]): Promise<number> {
 	// Route Claude PreToolUse fast-path BEFORE maybeReexecUnderBun and BEFORE opening any store!
@@ -593,9 +712,59 @@ async function main(argv: string[]): Promise<number> {
 		return await runMcpServer(argv.slice(1));
 	}
 	const args = parseCliArgs(argv);
+	if (args.command === "node" && args.flags.help) {
+		console.log(NODE_USAGE);
+		return 0;
+	}
+	if (args.command === "offload" && args.flags.help) {
+		console.log(OFFLOAD_USAGE);
+		return 0;
+	}
 	if (args.command === "help" || args.command === "--help" || args.command === "-h" || args.flags.help) {
 		console.log(USAGE);
 		return 0;
+	}
+	if (args.command === "node") {
+		const sub = (args.positional[0] ?? "").toLowerCase();
+		if (sub === "init-secret") {
+			const res = initNodeSecret({
+				envFile: flagString(args, "env-file"),
+				dryRun: Boolean(args.flags["dry-run"]),
+			});
+			if (args.flags.json) console.log(JSON.stringify(res, null, 2));
+			else {
+				console.log(
+					res.created
+						? `${args.flags["dry-run"] ? "[dry-run] would write" : "wrote"} PEER_BUS_NODE_SECRET (${res.secretPreview}) to ${res.envFile}`
+						: `PEER_BUS_NODE_SECRET already present (${res.secretPreview}) in ${res.envFile}`,
+				);
+			}
+			return 0;
+		}
+		if (sub === "install-systemd") {
+			const res = installNodeSystemd({
+				nodeArgs: collectNodeForwardArgs(argv),
+				dryRun: Boolean(args.flags["dry-run"]),
+			});
+			if (args.flags.json) console.log(JSON.stringify(res, null, 2));
+			else if (args.flags["dry-run"]) console.log(res.content);
+			else {
+				console.log(`installed ${res.path}\nEnable with: systemctl --user daemon-reload && systemctl --user enable --now peer-bus-node`);
+			}
+			return 0;
+		}
+		if (sub === "install-launchd") {
+			const res = installNodeLaunchd({
+				nodeArgs: collectNodeForwardArgs(argv),
+				dryRun: Boolean(args.flags["dry-run"]),
+			});
+			if (args.flags.json) console.log(JSON.stringify(res, null, 2));
+			else if (args.flags["dry-run"]) console.log(res.content);
+			else {
+				console.log(`installed ${res.path}\nLoad with: launchctl load -w ${res.path}`);
+			}
+			return 0;
+		}
 	}
 	if (args.command === "setup" || args.command === "init") {
 		const mode: InstallMode = args.flags.npx
@@ -1189,6 +1358,172 @@ async function main(argv: string[]): Promise<number> {
 		case "tasks":
 		case "task": {
 			return await runTasksCommand(bus, args);
+		}
+		case "node": {
+			const sub = (args.positional[0] ?? "start").toLowerCase();
+			if (sub === "drain" || sub === "resume") {
+				const target = args.positional[1]?.trim();
+				if (!target) throw new Error(`peer-bus node ${sub} requires a target node host or id`);
+				const me = await resolveIdentity(bus, args);
+				const sent = await sendNodeControl(bus, me, target, sub);
+				if (args.flags.json) console.log(JSON.stringify(sent, null, 2));
+				else console.log(`sent node ${sub} (#${sent.messageId}) -> ${sent.targetName}`);
+				return 0;
+			}
+			if (sub !== "start" && !sub.startsWith("-")) {
+				throw new Error(`unknown node subcommand '${sub}' (use start, drain, resume, init-secret, install-systemd, install-launchd)`);
+			}
+			const slotsRaw = Number(flagString(args, "slots") ?? "2");
+			const slotsMax = Number.isInteger(slotsRaw) && slotsRaw >= 1 && slotsRaw <= 64 ? slotsRaw : 2;
+			const maxLoadRaw = Number(flagString(args, "max-load") ?? "0.85");
+			const maxLoadRatio = Number.isFinite(maxLoadRaw) && maxLoadRaw > 0 ? maxLoadRaw : 0.85;
+			const minMemRaw = Number(flagString(args, "min-mem") ?? "1024");
+			const minFreeMemMb = Number.isFinite(minMemRaw) && minMemRaw >= 0 ? minMemRaw : 1024;
+			const pollRaw = Number(flagString(args, "poll-ms") ?? "2500");
+			const pollMs = Number.isFinite(pollRaw) && pollRaw >= 100 ? pollRaw : 2500;
+			const leaseFlag = flagString(args, "lease");
+			const leaseSeconds = leaseFlag ? clampLeaseSeconds(leaseFlag) : 900;
+			const allowCmd = splitCsvFlags(args, "allow-cmd");
+			const rawAgents = splitCsvFlags(args, "allow-agents");
+			const allowAgents = rawAgents.filter((a): a is OffloadAgentHarness =>
+				VALID_AGENT_HARNESSES.includes(a as OffloadAgentHarness),
+			);
+			const allowRepos = splitCsvFlags(args, "allow-repo");
+			const caps = splitCsvFlags(args, "caps", "cap");
+			const allowTailscaleHosts = splitCsvFlags(args, "allow-tailscale-host");
+			const dangerouslyAllowAnyCmd = Boolean(args.flags["dangerously-allow-any-cmd"]);
+			const allowModes: OffloadMode[] = [];
+			if (allowCmd.length > 0 || dangerouslyAllowAnyCmd) allowModes.push("compute");
+			if (allowAgents.length > 0) allowModes.push("agent");
+			if (dangerouslyAllowAnyCmd) {
+				console.error("peer-bus node: WARNING — --dangerously-allow-any-cmd disables command allowlist (use only in isolated VMs)");
+			}
+			const channel = flagString(args, "channel") ?? "offload";
+			console.log(
+				`peer-bus node starting (host=${flagString(args, "host") ?? localHost()}, slots=${slotsMax}, channel=#${channel}, modes=${allowModes.join("+") || "none"}; ctrl-c to drain)`,
+			);
+			return await runNodeDaemon(bus, {
+				host: flagString(args, "host"),
+				name: flagString(args, "name"),
+				channel,
+				slotsMax,
+				maxLoadRatio,
+				minFreeMemMb,
+				pollMs,
+				leaseSeconds,
+				capabilities: caps,
+				autoCaps: !args.flags["no-auto-caps"],
+				policy: {
+					allowModes,
+					allowCmd,
+					allowAgents,
+					allowRepos,
+					dangerouslyAllowAnyCmd,
+					allowDefaultBranch: Boolean(args.flags["allow-default-branch"]),
+					allowTailscaleRsync: Boolean(args.flags["allow-tailscale-rsync"]),
+					allowTailscaleHosts,
+				},
+				allowLocalUnsigned: Boolean(args.flags["allow-local-unsigned"]),
+				allowGitPush: Boolean(args.flags["allow-git-push"]),
+				systemdScope: Boolean(args.flags["systemd-scope"]),
+				systemdCpuQuota: flagString(args, "cpu-quota"),
+				systemdMemoryMax: flagString(args, "mem-max"),
+				localRepoSeeds: parseRepoSeeds(args),
+				log: (line) => console.error(`[peer-bus node] ${line}`),
+			});
+		}
+		case "offload": {
+			const me = await resolveIdentity(bus, args);
+			const agentFlag = flagString(args, "agent")?.toLowerCase();
+			let mode: OffloadMode = "compute";
+			let harness: OffloadAgentHarness | undefined;
+			let argvCmd: string[] | undefined;
+			let promptText: string | undefined;
+
+			if (agentFlag) {
+				if (!VALID_AGENT_HARNESSES.includes(agentFlag as OffloadAgentHarness)) {
+					throw new BusError(
+						"validation_error",
+						`unknown --agent '${agentFlag}' (use ${VALID_AGENT_HARNESSES.join(", ")})`,
+					);
+				}
+				mode = "agent";
+				harness = agentFlag as OffloadAgentHarness;
+				const rawPrompt =
+					args.afterDash.length > 0 ? args.afterDash.join(" ").trim() : args.positional.join(" ").trim();
+				promptText = rawPrompt === "-" ? (await readStdin()).trim() : rawPrompt;
+				if (!promptText) {
+					throw new BusError("validation_error", "offload --agent requires a prompt (positional, after `--`, or `-` for stdin)");
+				}
+			} else {
+				argvCmd = args.afterDash.length > 0 ? args.afterDash : args.positional;
+				if (argvCmd.length === 0) {
+					throw new BusError("validation_error", "offload requires a command after `--` (or `--agent <harness> <prompt>`)");
+				}
+			}
+
+			const syncFlag = flagString(args, "sync")?.toLowerCase() as OffloadSyncMode | undefined;
+			if (syncFlag && !VALID_SYNC_MODES.includes(syncFlag)) {
+				throw new BusError("validation_error", `invalid --sync '${syncFlag}' (use ${VALID_SYNC_MODES.join(", ")})`);
+			}
+			const timeoutFlag = flagString(args, "timeout");
+			const timeoutSeconds = timeoutFlag ? parseDurationSeconds(timeoutFlag) : undefined;
+			const queueTimeoutFlag = flagString(args, "queue-timeout");
+			const queueTimeoutMs = queueTimeoutFlag ? parseDurationSeconds(queueTimeoutFlag) * 1000 : 8_000;
+			const minMemFlag = flagString(args, "min-mem");
+			const minFreeMemMb = minMemFlag !== undefined ? Number(minMemFlag) : undefined;
+			const fallbackLocal = args.flags["no-fallback"]
+				? false
+				: args.flags["fallback-local"]
+					? true
+					: mode === "compute";
+
+			let replyToSession = flagString(args, "reply-to");
+			if (!replyToSession && flagString(args, "as")) {
+				replyToSession = me.id;
+			}
+
+			const outcome = await runOffload(bus, {
+				me,
+				cwd: process.cwd(),
+				mode,
+				argv: argvCmd,
+				harness,
+				prompt: promptText,
+				model: flagString(args, "model"),
+				pushBranch: flagString(args, "branch"),
+				returnDiff: Boolean(args.flags["return-diff"]),
+				channel: flagString(args, "channel") ?? "offload",
+				syncMode: syncFlag,
+				repoOverride: flagString(args, "repo"),
+				baseRefOverride: flagString(args, "base-ref"),
+				cloneUrlOverride: flagString(args, "clone-url"),
+				tailscaleSource: flagString(args, "tailscale-source"),
+				requireCaps: splitCsvFlags(args, "cap", "caps"),
+				requireOs: flagString(args, "os"),
+				requireArch: flagString(args, "arch"),
+				requireHost: flagString(args, "host"),
+				minFreeMemMb: minFreeMemMb !== undefined && Number.isFinite(minFreeMemMb) ? minFreeMemMb : undefined,
+				timeoutSeconds,
+				queueTimeoutMs,
+				fallbackLocal,
+				async: Boolean(args.flags.async),
+				replyToSession,
+				allowSensitive: Boolean(args.flags["allow-sensitive"]),
+				useEd25519: Boolean(args.flags.ed25519),
+				allowLocalUnsigned: Boolean(args.flags["allow-local-unsigned"]),
+				onStdout: args.flags.json ? undefined : (s) => process.stdout.write(s),
+				onStderr: args.flags.json ? undefined : (s) => process.stderr.write(s),
+			});
+
+			if (args.flags.json) {
+				console.log(JSON.stringify(outcome, null, 2));
+			} else if (outcome.async) {
+				console.log(`offloaded task #${outcome.taskId} (async)`);
+			} else if (outcome.fallbackLocal) {
+				console.error(`[peer-bus offload] no idle node claimed #${outcome.taskId} — ran locally (exit=${outcome.exitCode})`);
+			}
+			return outcome.exitCode;
 		}
 		case "ui":
 		case "inspect": {
