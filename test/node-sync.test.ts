@@ -22,7 +22,10 @@ function makeTempDir(prefix = "peer-bus-node-sync-"): string {
 }
 
 function git(args: string[], cwd: string): string {
-	const res = spawnSync("git", args, { cwd, encoding: "utf8" });
+	const res = spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "gc.auto=0", ...args], {
+		cwd,
+		encoding: "utf8",
+	});
 	if (res.status !== 0) {
 		throw new Error(`git ${args.join(" ")} failed: ${res.stderr || res.stdout}`);
 	}

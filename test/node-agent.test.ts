@@ -18,7 +18,7 @@ function mkTmp(prefix: string): string {
 }
 
 function git(cwd: string, args: string[]): string {
-	const res = spawnSync("git", ["-c", "core.fsmonitor=false", "-c", "gc.auto=0", ...args], {
+	const res = spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "gc.auto=0", ...args], {
 		cwd,
 		encoding: "utf8",
 	});

@@ -220,10 +220,22 @@ export function detectLocalCapabilities(extraCaps: readonly string[] = []): stri
 	return [...caps];
 }
 
+function readLinuxAvailableMemMb(): number | null {
+	if (process.platform !== "linux") return null;
+	try {
+		const raw = readFileSync("/proc/meminfo", "utf8");
+		const m = /^MemAvailable:\s+(\d+)\s+kB$/m.exec(raw);
+		if (m?.[1]) return Math.round(Number(m[1]) / 1024);
+	} catch {
+		// fall back to os.freemem()
+	}
+	return null;
+}
+
 export function defaultHostMetrics(): NodeHostMetrics {
 	const cpuCount = Math.max(1, osCpus().length);
 	const load1m = loadavg()[0] ?? 0;
-	const memFreeMb = Math.round(freemem() / (1024 * 1024));
+	const memFreeMb = readLinuxAvailableMemMb() ?? Math.round(freemem() / (1024 * 1024));
 	const memTotalMb = Math.max(1, Math.round(totalmem() / (1024 * 1024)));
 	return {
 		cpuCount,
