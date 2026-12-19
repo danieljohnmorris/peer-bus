@@ -290,9 +290,32 @@ export function isHumanActor(actor: { id: string; agent?: string | null }): bool
 	return (
 		actor.id.startsWith("cli:") ||
 		actor.id === "ui:supervisor" ||
+		actor.id.startsWith("supervisor:") ||
 		actor.agent === "cli" ||
-		actor.agent === "human"
+		actor.agent === "human" ||
+		actor.agent === "supervisor-ui"
 	);
+}
+
+/**
+ * Check whether a peer-bus message should suppress active wakeups/interrupts across all harnesses.
+ * Honors BOTH:
+ *   1. Anti-chatter circuit-breaker (`meta.loop_guard.suppressWake === true`)
+ *   2. Author-locked wake suppression labels (`board.author.wake=none` or `author.wake=none`)
+ */
+export function isWakeSuppressed(row: {
+	labels?: Record<string, string> | null;
+	meta?: Record<string, unknown> | null;
+}): boolean {
+	const loopGuard = row.meta?.loop_guard as { suppressWake?: boolean } | undefined;
+	if (loopGuard?.suppressWake === true) return true;
+	const labels = row.labels;
+	if (labels && typeof labels === "object") {
+		const boardWake = labels["board.author.wake"]?.trim().toLowerCase();
+		const authorWake = labels["author.wake"]?.trim().toLowerCase();
+		if (boardWake === "none" || authorWake === "none") return true;
+	}
+	return false;
 }
 
 export function inferTrustZone(

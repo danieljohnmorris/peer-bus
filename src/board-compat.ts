@@ -182,8 +182,8 @@ function extractActor(
 
 	// Prevent anonymous unauthenticated HTTP callers from spoofing human_supervisor privilege
 	if (!authenticatedToken) {
-		if (id.startsWith("cli:") || id === "ui:supervisor") id = `board:${id}`;
-		if (agent === "cli" || agent === "human") agent = "board-client";
+		if (id.startsWith("cli:") || id === "ui:supervisor" || id.startsWith("supervisor:")) id = `board:${id}`;
+		if (agent === "cli" || agent === "human" || agent === "supervisor-ui") agent = "board-client";
 	}
 	const trust = inferTrustZone({ id, host, agent }, host);
 	return { id, name, host, agent, trust };
