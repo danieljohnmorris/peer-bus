@@ -34,6 +34,13 @@ import {
 	syncLocalReservationCache,
 } from "./reservations.ts";
 import {
+	assertNoInlineSecrets,
+	createSessionSigner,
+	enforceSteerTrust,
+	inferTrustZone,
+	scanValueForInjection,
+} from "./security.ts";
+import {
 	analyzeThreadChatter,
 	formatWatchdogReport,
 	inspectSwarmHealth,
@@ -251,6 +258,7 @@ const TOOLS = [
 					type: "string",
 					enum: [
 						"create",
+						"update",
 						"reserve",
 						"list",
 						"get",
@@ -265,7 +273,7 @@ const TOOLS = [
 						"cancel",
 						"stalled",
 					],
-					description: "Task operation to perform ('reserve' claims leased path locks; 'stalled' runs swarm stall watchdog & decisions-needed brief)",
+					description: "Task operation to perform ('reserve' claims leased path locks; 'update' edits title/body with BRIEF-EDIT-AUTOBLOCK; 'stalled' runs swarm stall watchdog)",
 				},
 				id: { type: "number", description: "Task id (for get/claim/renew/complete/fail/release/hold/approve/reject/cancel)" },
 				title: { type: "string", description: "Short task title (for create/reserve)" },
@@ -434,6 +442,7 @@ export function runMcpServer(argv: string[]): Promise<number> {
 	let beatTimer: ReturnType<typeof setInterval> | null = null;
 	let closing: Promise<void> | null = null;
 	const leaseKeeper = new LeaseKeeper(store, { autoTimer: true });
+	const sessionSigner = createSessionSigner();
 
 	async function ensureMigrated(): Promise<void> {
 		if (migrated) return;
@@ -446,12 +455,14 @@ export function runMcpServer(argv: string[]): Promise<number> {
 		if (registerPromise) return registerPromise;
 		registerPromise = (async () => {
 			await ensureMigrated();
-			const envMeta = detectEnvironmentMeta(cwd);
+			const envMeta = { ...detectEnvironmentMeta(cwd), pubkey: sessionSigner.pubkeyB64 };
 			await store.heartbeat(defaultIdentity, { status: "idle", label: currentLabel, meta: envMeta });
 			await store.initCursor("mcp", defaultIdentity.id);
 			registered = true;
 			beatTimer = setInterval(() => {
-				void store.heartbeat(defaultIdentity, { label: currentLabel, meta: detectEnvironmentMeta(cwd) }).catch(() => {});
+				void store
+					.heartbeat(defaultIdentity, { label: currentLabel, meta: { ...detectEnvironmentMeta(cwd), pubkey: sessionSigner.pubkeyB64 } })
+					.catch(() => {});
 			}, 20_000);
 			beatTimer.unref?.();
 		})().catch((error) => {
@@ -577,6 +588,7 @@ export function runMcpServer(argv: string[]): Promise<number> {
 					if (data && isHandoffV1Data(data)) {
 						data = validateHandoffV1(data) as unknown as Record<string, unknown>;
 					}
+					assertNoInlineSecrets({ text, data, labels }, "peer_send");
 					const deliverInSeconds = typeof args.deliver_in_seconds === "number" ? args.deliver_in_seconds : undefined;
 					const deliverAt = typeof args.deliver_at === "string" ? args.deliver_at : undefined;
 					const preparedAttachments =
@@ -663,13 +675,29 @@ export function runMcpServer(argv: string[]): Promise<number> {
 							// best effort
 						}
 					}
+					const senderTrust = inferTrustZone(sender, host);
+					kind = enforceSteerTrust(kind, senderTrust);
+					const injScan = scanValueForInjection({ text, data });
+					const provenance = {
+						trust: senderTrust,
+						origin_kind: sender.agent ?? agent,
+						origin_host: host,
+						pubkey: sessionSigner.pubkeyB64,
+						sig: sessionSigner.signMessage({ fromId: sender.id, toRef: to, kind, channel, text, data }),
+						sig_verified: true,
+					};
+					const extraMeta: Record<string, unknown> = {
+						provenance,
+						...(loopGuardMeta ? { loop_guard: loopGuardMeta } : {}),
+						...(injScan.flagged ? { security: { injection_flagged: true, findings: injScan.findings } } : {}),
+					};
 					const res = await store.send(sender, to, kind, text, {
 						replyTo,
 						channel,
 						labels,
 						data,
 						attachments: preparedAttachments,
-						meta: loopGuardMeta ? { loop_guard: loopGuardMeta } : undefined,
+						meta: extraMeta,
 					});
 					const destLabel =
 						res.recipients.map((r) => r.name).join(", ") ||
@@ -687,7 +715,22 @@ export function runMcpServer(argv: string[]): Promise<number> {
 								? args.timeout_seconds
 								: 60;
 					const waitSec = Math.min(300, Math.max(1, rawWait));
-					const res = await store.send(me, to, "ask", text);
+					assertNoInlineSecrets(text, "peer_ask");
+					const senderTrust = inferTrustZone(me, host);
+					const injScan = scanValueForInjection(text);
+					const res = await store.send(me, to, "ask", text, {
+						meta: {
+							provenance: {
+								trust: senderTrust,
+								origin_kind: me.agent ?? agent,
+								origin_host: host,
+								pubkey: sessionSigner.pubkeyB64,
+								sig: sessionSigner.signMessage({ fromId: me.id, toRef: to, kind: "ask", text }),
+								sig_verified: true,
+							},
+							...(injScan.flagged ? { security: { injection_flagged: true, findings: injScan.findings } } : {}),
+						},
+					});
 					const reply = await store.awaitReply(reader, me.id, res.id, waitSec * 1000, 1000);
 					if (!reply) {
 						return {
@@ -905,9 +948,12 @@ export function runMcpServer(argv: string[]): Promise<number> {
 					switch (action) {
 						case "create": {
 							const needs = Array.isArray(args.needs) ? args.needs.map(Number) : undefined;
+							const titleStr = String(args.title ?? "");
+							const bodyStr = typeof args.body === "string" ? args.body : undefined;
+							assertNoInlineSecrets({ title: titleStr, body: bodyStr, labels }, "peer_tasks create");
 							const task = await store.createTask(me, {
-								title: String(args.title ?? ""),
-								body: typeof args.body === "string" ? args.body : undefined,
+								title: titleStr,
+								body: bodyStr,
 								channel,
 								labels,
 								needs,
@@ -917,10 +963,29 @@ export function runMcpServer(argv: string[]): Promise<number> {
 							});
 							return { content: [{ type: "text", text: `created #${task.id}: ${task.title}` }] };
 						}
+						case "update": {
+							if (id === undefined) throw new BusError("validation_error", "update requires id");
+							const titleStr = typeof args.title === "string" ? args.title : undefined;
+							const bodyStr = typeof args.body === "string" ? args.body : undefined;
+							assertNoInlineSecrets({ title: titleStr, body: bodyStr }, "peer_tasks update");
+							const task = await store.updateTask(id, me, { title: titleStr, body: bodyStr });
+							if (task.status === "waiting_human") {
+								return {
+									content: [
+										{
+											type: "text",
+											text: `held #${task.id} (waiting_human — brief edit auto-blocked for human_only review, epoch ${task.epoch}): ${task.title}`,
+										},
+									],
+								};
+							}
+							return { content: [{ type: "text", text: `updated #${task.id}: ${task.title}` }] };
+						}
 						case "reserve": {
 							if (!paths || paths.length === 0) {
 								throw new BusError("validation_error", "reserve requires non-empty paths[]");
 							}
+							assertNoInlineSecrets({ title: args.title, body: args.body, labels }, "peer_tasks reserve");
 							const task = await store.reserveTask(me, {
 								paths,
 								repo: normalizeRepoKey(typeof args.repo === "string" ? args.repo : null, me.cwd ?? cwd),
@@ -997,6 +1062,7 @@ export function runMcpServer(argv: string[]): Promise<number> {
 								throw new BusError("validation_error", "complete requires id and epoch");
 							}
 							const result = typeof args.result === "string" ? args.result : undefined;
+							assertNoInlineSecrets(result, "peer_tasks complete");
 							const task = await store.completeTask(id, epoch, me, result);
 							leaseKeeper.untrack(task.id);
 							await refreshLocalCache();
@@ -1007,6 +1073,7 @@ export function runMcpServer(argv: string[]): Promise<number> {
 								throw new BusError("validation_error", "fail requires id and epoch");
 							}
 							const result = typeof args.result === "string" ? args.result : undefined;
+							assertNoInlineSecrets(result, "peer_tasks fail");
 							const task = await store.failTask(id, epoch, me, result);
 							leaseKeeper.untrack(task.id);
 							await refreshLocalCache();
@@ -1154,10 +1221,12 @@ export function runMcpServer(argv: string[]): Promise<number> {
 								kind = "reply";
 							}
 							const data = args.data !== undefined ? (args.data as Record<string, unknown>) : undefined;
+							const schedText = String(args.text ?? "");
+							assertNoInlineSecrets({ text: schedText, data, labels }, "peer_schedule create");
 							const sched = await store.scheduleMessage(sender, {
 								to,
 								kind,
-								text: String(args.text ?? ""),
+								text: schedText,
 								replyTo,
 								channel,
 								labels,

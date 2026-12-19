@@ -59,6 +59,7 @@ function normalizeApprovalPolicy(value?: string): ApprovalPolicy | undefined {
 	if (!v) return undefined;
 	if (v === "any_peer" || v === "any-peer" || v === "allow") return "any_peer";
 	if (v === "human_only" || v === "human-only" || v === "cli_only" || v === "cli-only") return "human_only";
+	if (v === "no_collusion" || v === "no-collusion" || v === "anti_collusion") return "no_collusion";
 	return undefined;
 }
 

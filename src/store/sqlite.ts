@@ -20,6 +20,16 @@ import {
 	type TaskReservationMeta,
 } from "../reservations.ts";
 import {
+	computeBriefHash,
+	enforceTaskApprovalGuards,
+	evaluateBriefEdit,
+	extractPendingBriefEdit,
+	extractTaskBrief,
+	inferTrustZone,
+	type PendingBriefEdit,
+	type TaskBriefMeta,
+} from "../security.ts";
+import {
 	BusError,
 	KINDS,
 	alive,
@@ -36,6 +46,7 @@ import {
 	extractTaskApproval,
 	isLeaseActive,
 	labelsMatch,
+	localHost,
 	messageMatchesFilter,
 	normalizeChannel,
 	normalizeChannelList,
@@ -89,6 +100,7 @@ import {
 	type TaskRow,
 	type TaskStatus,
 	type UpdateMessageLabelsOptions,
+	type UpdateTaskOptions,
 } from "./types.ts";
 
 interface SqliteStatement<T = Record<string, unknown>> {
@@ -1351,6 +1363,11 @@ export class SqliteBusStore implements BusStore {
 		const needs = validateNeedsInput(options.needs);
 		const meta: Record<string, unknown> =
 			options.meta && typeof options.meta === "object" && !Array.isArray(options.meta) ? { ...options.meta } : {};
+		meta.brief = {
+			sha256: computeBriefHash(title, body),
+			rev: 1,
+			original_author_id: me.id,
+		} satisfies TaskBriefMeta;
 		if (options.paths && options.paths.length > 0) {
 			meta.reservation = {
 				repo: normalizeRepoKey(options.repo),
@@ -1398,6 +1415,94 @@ export class SqliteBusStore implements BusStore {
 				payload: { id, title: created.title, status: created.status, epoch: created.epoch, needs: created.needs },
 			});
 			return created;
+		});
+	}
+
+	async updateTask(
+		id: number,
+		me: { id: string; name: string; host?: string | null; agent?: string | null },
+		options: UpdateTaskOptions,
+	): Promise<TaskRow> {
+		const nowMs = options.nowMs ?? Date.now();
+		const nowIso = canonicalIso(nowMs);
+		const trust = inferTrustZone(me, localHost(), options.trust);
+		return this.runImmediateSync(() => {
+			const task = this.getTaskSync(id);
+			if (!task) throw new BusError("task_not_found", `task #${id} not found`);
+			if (task.status === "completed" || task.status === "failed" || task.status === "cancelled" || task.status === "waiting_human") {
+				throw new BusError("invalid_state", `task #${id} cannot be edited while ${task.status}`);
+			}
+			const nextTitle =
+				options.title !== undefined && options.title !== null ? validateTaskTitle(options.title) : task.title;
+			const nextBody = options.body !== undefined && options.body !== null ? options.body.trim() : task.body;
+			const evaluation = evaluateBriefEdit(task, me, nextTitle, nextBody, trust);
+
+			if (evaluation.mustHold) {
+				const pending: PendingBriefEdit = {
+					title: nextTitle,
+					body: nextBody,
+					sha256: computeBriefHash(nextTitle, nextBody),
+					editor_id: me.id,
+					editor_name: me.name,
+					editor_trust: trust,
+					edited_at: nowIso,
+					prev_status: task.status === "claimed" ? "claimed" : "open",
+					reasons: evaluation.reasons,
+					...(evaluation.injectionFindings.length > 0 ? { injection_findings: evaluation.injectionFindings } : {}),
+				};
+				const prompt = `Brief edit by ${me.name} auto-blocked (${evaluation.reasons.join("; ")}) — approve to apply or reject to keep original brief`;
+				const approval: TaskApprovalMeta = {
+					prompt,
+					requested_at: nowIso,
+					requested_by_id: me.id,
+					requested_by_name: me.name,
+					required_policy: "human_only",
+				};
+				const nextMeta = { ...task.meta, pending_brief_edit: pending, approval };
+				this.db
+					.prepare(
+						`UPDATE tasks
+						    SET status = 'waiting_human', lease_expires_at = NULL,
+						        epoch = epoch + 1, meta = ?2, updated_at = ?3
+						  WHERE id = ?1`,
+					)
+					.run(id, JSON.stringify(nextMeta), nowIso);
+				const held = this.getTaskSync(id)!;
+				this.emitEventSync({
+					ts: nowIso,
+					type: "task.held",
+					entityId: id,
+					channel: held.channel,
+					actor: me,
+					payload: { id, title: held.title, status: "waiting_human", epoch: held.epoch, prompt, reasons: evaluation.reasons },
+				});
+				return held;
+			}
+
+			const prevBrief = extractTaskBrief(task.meta);
+			const nextBrief: TaskBriefMeta = {
+				sha256: computeBriefHash(nextTitle, nextBody),
+				rev: (prevBrief?.rev ?? 1) + 1,
+				original_author_id: prevBrief?.original_author_id || task.created_by_id,
+			};
+			const nextMeta = { ...task.meta, brief: nextBrief };
+			this.db
+				.prepare(
+					`UPDATE tasks
+					    SET title = ?2, body = ?3, meta = ?4, updated_at = ?5
+					  WHERE id = ?1`,
+				)
+				.run(id, nextTitle, nextBody, JSON.stringify(nextMeta), nowIso);
+			const updated = this.getTaskSync(id)!;
+			this.emitEventSync({
+				ts: nowIso,
+				type: "task.updated",
+				entityId: id,
+				channel: updated.channel,
+				actor: me,
+				payload: { id, title: updated.title, status: updated.status, rev: nextBrief.rev },
+			});
+			return updated;
 		});
 	}
 
@@ -1731,16 +1836,37 @@ export class SqliteBusStore implements BusStore {
 				throw new BusError("invalid_state", `task #${id} is ${task.status}, not waiting_human`);
 			}
 			const prev = extractTaskApproval(task.meta);
+			const pendingEdit = extractPendingBriefEdit(task.meta);
 			const ownerId = task.claimed_by_id ?? prev?.requested_by_id ?? null;
 			const ownerName = task.claimed_by_name ?? prev?.requested_by_name ?? null;
 			if (ownerId && me.id === ownerId && !options.force) {
 				throw new BusError("permission_denied", `task #${id} cannot be self-approved by ${me.name}`);
 			}
+			const allTasks = this.db
+				.prepare<RawTaskRow>(
+					`SELECT id, ts, updated_at, title, body, channel, labels, status,
+					        created_by_id, created_by_name, claimed_by_id, claimed_by_name,
+					        lease_expires_at, epoch, needs, result, meta
+					   FROM tasks`,
+				)
+				.all()
+				.map(toTaskRow);
+			enforceTaskApprovalGuards({
+				task,
+				prevApproval: prev,
+				actor: me,
+				ownerId,
+				allTasks,
+				force: options.force,
+				nowMs,
+				action: "approve",
+			});
 			const approval: TaskApprovalMeta = {
 				prompt: prev?.prompt ?? "",
 				requested_at: prev?.requested_at ?? task.updated_at,
 				requested_by_id: prev?.requested_by_id ?? ownerId ?? "",
 				requested_by_name: prev?.requested_by_name ?? ownerName ?? "",
+				...(prev?.required_policy ? { required_policy: prev.required_policy } : {}),
 				decision: "approved",
 				decided_at: nowIso,
 				decided_by_id: me.id,
@@ -1748,15 +1874,38 @@ export class SqliteBusStore implements BusStore {
 				decided_by_agent: me.agent ?? null,
 				note,
 			};
-			const nextMeta = { ...task.meta, approval };
+			const nextMeta: Record<string, unknown> = { ...task.meta, approval };
+			let nextTitle = task.title;
+			let nextBody = task.body;
+			let nextStatus: TaskStatus = "claimed";
+			let nextOwnerId = ownerId;
+			let nextOwnerName = ownerName;
+			let nextLease: string | null = expiresIso;
+			if (pendingEdit) {
+				const prevBrief = extractTaskBrief(task.meta);
+				nextTitle = pendingEdit.title;
+				nextBody = pendingEdit.body;
+				nextMeta.brief = {
+					sha256: pendingEdit.sha256,
+					rev: (prevBrief?.rev ?? 1) + 1,
+					original_author_id: prevBrief?.original_author_id || task.created_by_id,
+				} satisfies TaskBriefMeta;
+				delete nextMeta.pending_brief_edit;
+				if (pendingEdit.prev_status === "open" && !task.claimed_by_id) {
+					nextStatus = "open";
+					nextOwnerId = null;
+					nextOwnerName = null;
+					nextLease = null;
+				}
+			}
 			this.db
 				.prepare(
 					`UPDATE tasks
-					    SET status = 'claimed', claimed_by_id = ?2, claimed_by_name = ?3,
-					        lease_expires_at = ?4, epoch = epoch + 1, meta = ?5, updated_at = ?6
+					    SET title = ?2, body = ?3, status = ?4, claimed_by_id = ?5, claimed_by_name = ?6,
+					        lease_expires_at = ?7, epoch = epoch + 1, meta = ?8, updated_at = ?9
 					  WHERE id = ?1 AND status = 'waiting_human'`,
 				)
-				.run(id, ownerId, ownerName, expiresIso, JSON.stringify(nextMeta), nowIso);
+				.run(id, nextTitle, nextBody, nextStatus, nextOwnerId, nextOwnerName, nextLease, JSON.stringify(nextMeta), nowIso);
 			const updated = this.getTaskSync(id)!;
 			this.emitEventSync({
 				ts: nowIso,
@@ -1786,16 +1935,28 @@ export class SqliteBusStore implements BusStore {
 				throw new BusError("invalid_state", `task #${id} is ${task.status}, not waiting_human`);
 			}
 			const prev = extractTaskApproval(task.meta);
+			const pendingEdit = extractPendingBriefEdit(task.meta);
 			const ownerId = task.claimed_by_id ?? prev?.requested_by_id ?? null;
 			const ownerName = task.claimed_by_name ?? prev?.requested_by_name ?? null;
 			if (ownerId && me.id === ownerId && !options.force) {
 				throw new BusError("permission_denied", `task #${id} cannot be self-rejected by ${me.name}`);
 			}
+			enforceTaskApprovalGuards({
+				task,
+				prevApproval: prev,
+				actor: me,
+				ownerId,
+				allTasks: [],
+				force: options.force,
+				nowMs,
+				action: "reject",
+			});
 			const approval: TaskApprovalMeta = {
 				prompt: prev?.prompt ?? "",
 				requested_at: prev?.requested_at ?? task.updated_at,
 				requested_by_id: prev?.requested_by_id ?? ownerId ?? "",
 				requested_by_name: prev?.requested_by_name ?? ownerName ?? "",
+				...(prev?.required_policy ? { required_policy: prev.required_policy } : {}),
 				decision: "rejected",
 				decided_at: nowIso,
 				decided_by_id: me.id,
@@ -1803,8 +1964,10 @@ export class SqliteBusStore implements BusStore {
 				decided_by_agent: me.agent ?? null,
 				note,
 			};
-			const nextMeta = { ...task.meta, approval };
-			if (reopen) {
+			const nextMeta: Record<string, unknown> = { ...task.meta, approval };
+			delete nextMeta.pending_brief_edit;
+			const restoreOpen = reopen || Boolean(pendingEdit && pendingEdit.prev_status === "open" && !task.claimed_by_id);
+			if (restoreOpen) {
 				this.db
 					.prepare(
 						`UPDATE tasks

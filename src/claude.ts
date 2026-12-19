@@ -33,6 +33,7 @@ import {
 	checkLocalReservationCollision,
 	extractEditedPathsFromToolInput,
 } from "./reservations.ts";
+import { scanTextForInjection, wrapUntrustedPeerEnvelope } from "./security.ts";
 import {
 	drainSpoolMessages,
 	enqueueSpoolMessages,
@@ -423,6 +424,8 @@ function toSpoolMessage(row: MessageRow, sessionId: string): SpoolMessage {
 	const request = row.kind === "ask" || row.kind === "steer";
 	const clipped = excerpt(row.text, request ? REQUEST_CHARS : EXCERPT_CHARS);
 	const loopGuard = row.meta?.loop_guard as { suppressWake?: boolean } | undefined;
+	const prov = row.meta?.provenance as { trust?: string; sig_verified?: boolean } | undefined;
+	const sec = row.meta?.security as { injection_flagged?: boolean } | undefined;
 	return {
 		id: row.id,
 		ts: row.ts,
@@ -432,6 +435,9 @@ function toSpoolMessage(row: MessageRow, sessionId: string): SpoolMessage {
 		direct: row.to_id === sessionId,
 		reply_to: row.reply_to ?? null,
 		...(loopGuard?.suppressWake ? { suppress_wake: true } : {}),
+		...(prov?.trust ? { trust: prov.trust } : {}),
+		...(prov?.sig_verified ? { sig: "verified" } : {}),
+		...(sec?.injection_flagged ? { injection_warning: true } : {}),
 		text: clipped.more ? `${clipped.text} …` : clipped.text,
 	};
 }
@@ -440,8 +446,23 @@ function formatSpoolLines(items: readonly SpoolMessage[]): string {
 	return items
 		.map((m) => {
 			const scope = m.direct ? "direct" : m.channel ? `#${m.channel}` : "broadcast";
-			const reply = m.reply_to ? ` (reply to #${m.reply_to})` : "";
-			return `#${m.id} ${m.kind} from ${m.from_name} (${scope}${reply}): ${m.text}`;
+			const scan = scanTextForInjection(m.text);
+			const findings = scan.flagged
+				? scan.findings
+				: m.injection_warning
+					? ["flagged_by_sender_scan"]
+					: null;
+			return wrapUntrustedPeerEnvelope({
+				id: m.id,
+				from: m.from_name,
+				kind: m.kind,
+				scope,
+				replyTo: m.reply_to,
+				trust: m.trust ?? "untrusted",
+				sig: m.sig ?? null,
+				injectionFindings: findings,
+				text: m.text,
+			});
 		})
 		.join("\n");
 }

@@ -35,6 +35,7 @@ import {
 } from "./claude.ts";
 import { detectEnvironmentMeta } from "./context.ts";
 import { formatMessage } from "./format.ts";
+import { scanTextForInjection, wrapUntrustedPeerEnvelope } from "./security.ts";
 import { EXCERPT_CHARS, REQUEST_CHARS, STATE_DIR, excerpt } from "./protocol.ts";
 import {
 	drainSpoolMessages,
@@ -610,6 +611,7 @@ function pendingBroadcastsPath(conversationId: string, stateDir = STATE_DIR): st
 function toSpoolMessage(row: MessageRow, recipientSessionId?: string): PendingMessage {
 	const isDirect = Boolean(recipientSessionId && row.to_id === recipientSessionId);
 	const maxLen = isDirect || row.kind === "ask" || row.kind === "steer" ? REQUEST_CHARS : EXCERPT_CHARS;
+	const prov = row.meta?.provenance as { trust?: string; sig_verified?: boolean } | undefined;
 	return {
 		id: row.id,
 		ts: row.ts,
@@ -618,6 +620,8 @@ function toSpoolMessage(row: MessageRow, recipientSessionId?: string): PendingMe
 		channel: row.channel ?? null,
 		direct: isDirect,
 		reply_to: row.reply_to ?? null,
+		...(prov?.trust ? { trust: prov.trust } : {}),
+		...(prov?.sig_verified ? { sig: "verified" } : {}),
 		text: excerpt(row.text, maxLen).text,
 	};
 }
@@ -695,20 +699,22 @@ function isUrgentPending(item: PendingMessage): boolean {
 }
 
 function formatPendingItem(item: PendingMessage): string {
-	const chTag = item.channel ? ` [#${item.channel}]` : "";
-	if (item.direct) {
-		const isRequest = item.kind === "ask" || item.kind === "steer";
-		const lines = [`[peer-bus #${item.id} ${item.kind}${chTag} from ${item.from_name} (direct)]`, item.text];
-		if (isRequest) {
-			lines.push(`Reply via peer-bus MCP tool \`peer_send\` with \`reply_to: ${item.id}\`.`);
-		}
-		return lines.join("\n");
-	}
-	const suffix =
-		item.kind === "ask" || item.kind === "steer"
-			? ` (reply via peer_send with reply_to=${item.id})`
-			: "";
-	return `#${item.id} ${item.kind}${chTag} from ${item.from_name} (broadcast): ${item.text}${suffix}`;
+	const scope = item.direct ? "direct" : item.channel ? `#${item.channel}` : "broadcast";
+	const scan = scanTextForInjection(item.text);
+	const body =
+		item.direct && (item.kind === "ask" || item.kind === "steer")
+			? `${item.text}\nReply via peer-bus MCP tool \`peer_send\` with \`reply_to: ${item.id}\`.`
+			: item.text;
+	return wrapUntrustedPeerEnvelope({
+		id: item.id,
+		from: item.from_name,
+		kind: item.kind,
+		scope,
+		trust: item.trust ?? "untrusted",
+		sig: item.sig ?? null,
+		injectionFindings: scan.flagged ? scan.findings : null,
+		text: body,
+	});
 }
 
 /**
@@ -740,19 +746,38 @@ export function shouldPushAgyMessage(
 export function formatPushMessage(row: MessageRow): { title: string; content: string } {
 	const isRequest = row.kind === "ask" || row.kind === "steer";
 	const body = excerpt(row.text, isRequest ? REQUEST_CHARS : Math.max(EXCERPT_CHARS, 400));
-	const chTag = row.channel ? ` [#${row.channel}]` : "";
+	const scope = row.to_id
+		? row.channel
+			? `direct [#${row.channel}]`
+			: "direct"
+		: row.channel
+			? `[#${row.channel}]`
+			: "broadcast";
 	const title = `peer-bus: ${row.from_name} (${row.kind})`;
-	const lines = [
-		`[peer-bus #${row.id} ${row.kind}${chTag} from ${row.from_name}]`,
-		body.text,
-	];
+	const prov = row.meta?.provenance as { trust?: string; sig_verified?: boolean } | undefined;
+	const sec = row.meta?.security as { findings?: string[] } | undefined;
+	const liveScan = sec?.findings?.length ? sec.findings : scanTextForInjection(row.text).findings;
+	const lines = [body.text];
 	if (body.more) {
 		lines.push(`(clipped — call peer_receive with id=${row.id} for the full text)`);
 	}
 	if (isRequest) {
 		lines.push(`Reply via peer-bus MCP tool \`peer_send\` with \`reply_to: ${row.id}\`.`);
 	}
-	return { title, content: lines.join("\n") };
+	return {
+		title,
+		content: wrapUntrustedPeerEnvelope({
+			id: row.id,
+			from: row.from_name,
+			kind: row.kind,
+			scope,
+			replyTo: row.reply_to,
+			trust: prov?.trust ?? "untrusted",
+			sig: prov?.sig_verified ? "verified" : null,
+			injectionFindings: liveScan.length > 0 ? liveScan : null,
+			text: lines.join("\n"),
+		}),
+	};
 }
 
 function deliverViaAgentApiWithResult(

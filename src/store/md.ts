@@ -37,6 +37,16 @@ import {
 	type TaskReservationMeta,
 } from "../reservations.ts";
 import {
+	computeBriefHash,
+	enforceTaskApprovalGuards,
+	evaluateBriefEdit,
+	extractPendingBriefEdit,
+	extractTaskBrief,
+	inferTrustZone,
+	type PendingBriefEdit,
+	type TaskBriefMeta,
+} from "../security.ts";
+import {
 	BusError,
 	KINDS,
 	alive,
@@ -53,6 +63,7 @@ import {
 	extractTaskApproval,
 	isLeaseActive,
 	labelsMatch,
+	localHost,
 	messageMatchesFilter,
 	normalizeChannel,
 	normalizeChannelList,
@@ -108,6 +119,7 @@ import {
 	type TaskRow,
 	type TaskStatus,
 	type UpdateMessageLabelsOptions,
+	type UpdateTaskOptions,
 } from "./types.ts";
 
 interface StoredSession {
@@ -1479,6 +1491,11 @@ export class MarkdownBusStore implements BusStore {
 		const needs = validateNeedsInput(options.needs);
 		const meta: Record<string, unknown> =
 			options.meta && typeof options.meta === "object" && !Array.isArray(options.meta) ? { ...options.meta } : {};
+		meta.brief = {
+			sha256: computeBriefHash(title, body),
+			rev: 1,
+			original_author_id: me.id,
+		} satisfies TaskBriefMeta;
 		if (options.paths && options.paths.length > 0) {
 			meta.reservation = {
 				repo: normalizeRepoKey(options.repo),
@@ -1529,6 +1546,103 @@ export class MarkdownBusStore implements BusStore {
 			payload: { id: created.id, title: created.title, status: created.status, epoch: created.epoch, needs: created.needs },
 		});
 		return created;
+	}
+
+	async updateTask(
+		id: number,
+		me: { id: string; name: string; host?: string | null; agent?: string | null },
+		options: UpdateTaskOptions,
+	): Promise<TaskRow> {
+		const nowMs = options.nowMs ?? Date.now();
+		const nowIso = canonicalIso(nowMs);
+		const trust = inferTrustZone(me, localHost(), options.trust);
+		let heldReasons: string[] | null = null;
+		let heldPrompt: string | null = null;
+		let nextRev = 1;
+		const updated = await withFileLock(this.tasksFile, () => {
+			const tasks = this.readTasks();
+			const task = tasks.find((t) => t.id === id);
+			if (!task) throw new BusError("task_not_found", `task #${id} not found`);
+			if (task.status === "completed" || task.status === "failed" || task.status === "cancelled" || task.status === "waiting_human") {
+				throw new BusError("invalid_state", `task #${id} cannot be edited while ${task.status}`);
+			}
+			const nextTitle =
+				options.title !== undefined && options.title !== null ? validateTaskTitle(options.title) : task.title;
+			const nextBody = options.body !== undefined && options.body !== null ? options.body.trim() : task.body;
+			const evaluation = evaluateBriefEdit(task, me, nextTitle, nextBody, trust);
+
+			if (evaluation.mustHold) {
+				const pending: PendingBriefEdit = {
+					title: nextTitle,
+					body: nextBody,
+					sha256: computeBriefHash(nextTitle, nextBody),
+					editor_id: me.id,
+					editor_name: me.name,
+					editor_trust: trust,
+					edited_at: nowIso,
+					prev_status: task.status === "claimed" ? "claimed" : "open",
+					reasons: evaluation.reasons,
+					...(evaluation.injectionFindings.length > 0 ? { injection_findings: evaluation.injectionFindings } : {}),
+				};
+				heldReasons = evaluation.reasons;
+				heldPrompt = `Brief edit by ${me.name} auto-blocked (${evaluation.reasons.join("; ")}) — approve to apply or reject to keep original brief`;
+				const approval: TaskApprovalMeta = {
+					prompt: heldPrompt,
+					requested_at: nowIso,
+					requested_by_id: me.id,
+					requested_by_name: me.name,
+					required_policy: "human_only",
+				};
+				task.status = "waiting_human";
+				task.lease_expires_at = null;
+				task.epoch += 1;
+				task.meta = { ...task.meta, pending_brief_edit: pending, approval };
+				task.updated_at = nowIso;
+				this.writeTasks(tasks);
+				return { ...task };
+			}
+
+			const prevBrief = extractTaskBrief(task.meta);
+			nextRev = (prevBrief?.rev ?? 1) + 1;
+			const nextBrief: TaskBriefMeta = {
+				sha256: computeBriefHash(nextTitle, nextBody),
+				rev: nextRev,
+				original_author_id: prevBrief?.original_author_id || task.created_by_id,
+			};
+			task.title = nextTitle;
+			task.body = nextBody;
+			task.meta = { ...task.meta, brief: nextBrief };
+			task.updated_at = nowIso;
+			this.writeTasks(tasks);
+			return { ...task };
+		});
+		if (heldReasons) {
+			await this.appendEvent({
+				ts: nowIso,
+				type: "task.held",
+				entityId: updated.id,
+				channel: updated.channel,
+				actor: me,
+				payload: {
+					id: updated.id,
+					title: updated.title,
+					status: "waiting_human",
+					epoch: updated.epoch,
+					prompt: heldPrompt,
+					reasons: heldReasons,
+				},
+			});
+		} else {
+			await this.appendEvent({
+				ts: nowIso,
+				type: "task.updated",
+				entityId: updated.id,
+				channel: updated.channel,
+				actor: me,
+				payload: { id: updated.id, title: updated.title, status: updated.status, rev: nextRev },
+			});
+		}
+		return updated;
 	}
 
 	async reserveTask(me: { id: string; name: string }, options: ReserveTaskOptions): Promise<TaskRow> {
@@ -1863,16 +1977,28 @@ export class MarkdownBusStore implements BusStore {
 				throw new BusError("invalid_state", `task #${id} is ${task.status}, not waiting_human`);
 			}
 			const prev = extractTaskApproval(task.meta);
+			const pendingEdit = extractPendingBriefEdit(task.meta);
 			const ownerId = task.claimed_by_id ?? prev?.requested_by_id ?? null;
 			const ownerName = task.claimed_by_name ?? prev?.requested_by_name ?? null;
 			if (ownerId && me.id === ownerId && !options.force) {
 				throw new BusError("permission_denied", `task #${id} cannot be self-approved by ${me.name}`);
 			}
+			enforceTaskApprovalGuards({
+				task,
+				prevApproval: prev,
+				actor: me,
+				ownerId,
+				allTasks: tasks,
+				force: options.force,
+				nowMs,
+				action: "approve",
+			});
 			const approval: TaskApprovalMeta = {
 				prompt: prev?.prompt ?? "",
 				requested_at: prev?.requested_at ?? task.updated_at,
 				requested_by_id: prev?.requested_by_id ?? ownerId ?? "",
 				requested_by_name: prev?.requested_by_name ?? ownerName ?? "",
+				...(prev?.required_policy ? { required_policy: prev.required_policy } : {}),
 				decision: "approved",
 				decided_at: nowIso,
 				decided_by_id: me.id,
@@ -1880,12 +2006,36 @@ export class MarkdownBusStore implements BusStore {
 				decided_by_agent: me.agent ?? null,
 				note,
 			};
-			task.status = "claimed";
-			task.claimed_by_id = ownerId;
-			task.claimed_by_name = ownerName;
-			task.lease_expires_at = expiresIso;
+			const nextMeta: Record<string, unknown> = { ...task.meta, approval };
+			if (pendingEdit) {
+				const prevBrief = extractTaskBrief(task.meta);
+				task.title = pendingEdit.title;
+				task.body = pendingEdit.body;
+				nextMeta.brief = {
+					sha256: pendingEdit.sha256,
+					rev: (prevBrief?.rev ?? 1) + 1,
+					original_author_id: prevBrief?.original_author_id || task.created_by_id,
+				} satisfies TaskBriefMeta;
+				delete nextMeta.pending_brief_edit;
+				if (pendingEdit.prev_status === "open" && !task.claimed_by_id) {
+					task.status = "open";
+					task.claimed_by_id = null;
+					task.claimed_by_name = null;
+					task.lease_expires_at = null;
+				} else {
+					task.status = "claimed";
+					task.claimed_by_id = ownerId;
+					task.claimed_by_name = ownerName;
+					task.lease_expires_at = expiresIso;
+				}
+			} else {
+				task.status = "claimed";
+				task.claimed_by_id = ownerId;
+				task.claimed_by_name = ownerName;
+				task.lease_expires_at = expiresIso;
+			}
 			task.epoch += 1;
-			task.meta = { ...task.meta, approval };
+			task.meta = nextMeta;
 			task.updated_at = nowIso;
 			this.writeTasks(tasks);
 			return { ...task };
@@ -1918,16 +2068,28 @@ export class MarkdownBusStore implements BusStore {
 				throw new BusError("invalid_state", `task #${id} is ${task.status}, not waiting_human`);
 			}
 			const prev = extractTaskApproval(task.meta);
+			const pendingEdit = extractPendingBriefEdit(task.meta);
 			const ownerId = task.claimed_by_id ?? prev?.requested_by_id ?? null;
 			const ownerName = task.claimed_by_name ?? prev?.requested_by_name ?? null;
 			if (ownerId && me.id === ownerId && !options.force) {
 				throw new BusError("permission_denied", `task #${id} cannot be self-rejected by ${me.name}`);
 			}
+			enforceTaskApprovalGuards({
+				task,
+				prevApproval: prev,
+				actor: me,
+				ownerId,
+				allTasks: tasks,
+				force: options.force,
+				nowMs,
+				action: "reject",
+			});
 			const approval: TaskApprovalMeta = {
 				prompt: prev?.prompt ?? "",
 				requested_at: prev?.requested_at ?? task.updated_at,
 				requested_by_id: prev?.requested_by_id ?? ownerId ?? "",
 				requested_by_name: prev?.requested_by_name ?? ownerName ?? "",
+				...(prev?.required_policy ? { required_policy: prev.required_policy } : {}),
 				decision: "rejected",
 				decided_at: nowIso,
 				decided_by_id: me.id,
@@ -1935,10 +2097,13 @@ export class MarkdownBusStore implements BusStore {
 				decided_by_agent: me.agent ?? null,
 				note,
 			};
+			const nextMeta: Record<string, unknown> = { ...task.meta, approval };
+			delete nextMeta.pending_brief_edit;
 			task.epoch += 1;
-			task.meta = { ...task.meta, approval };
+			task.meta = nextMeta;
 			task.updated_at = nowIso;
-			if (reopen) {
+			const restoreOpen = reopen || Boolean(pendingEdit && pendingEdit.prev_status === "open" && !task.claimed_by_id);
+			if (restoreOpen) {
 				task.status = "open";
 				task.claimed_by_id = null;
 				task.claimed_by_name = null;

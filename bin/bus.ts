@@ -35,6 +35,11 @@ import {
 	syncLocalReservationCache,
 } from "../src/reservations.ts";
 import {
+	assertNoInlineSecrets,
+	inferTrustZone,
+	scanValueForInjection,
+} from "../src/security.ts";
+import {
 	formatWatchdogReport,
 	inspectSwarmHealth,
 	isHandoffV1Data,
@@ -58,6 +63,7 @@ import {
 	clampLeaseSeconds,
 	cliIdentity,
 	createStore,
+	localHost,
 	messageMatchesFilter,
 	normalizeChannelList,
 	notifyTaskApprovalDecision,
@@ -148,6 +154,9 @@ async function runTasksCommand(bus: BusStore, args: ParsedCliArgs): Promise<numb
 			const title = args.positional.join(" ").trim();
 			let body = flagString(args, "body");
 			if (body === "-") body = (await readStdin()).trim();
+			if (!args.flags["allow-sensitive"]) {
+				assertNoInlineSecrets({ title, body, labels }, "tasks create");
+			}
 			const me = await resolveIdentity(bus, args);
 			const task = await bus.createTask(me, {
 				title,
@@ -158,6 +167,29 @@ async function runTasksCommand(bus: BusStore, args: ParsedCliArgs): Promise<numb
 			});
 			if (args.flags.json) console.log(JSON.stringify(task, null, 2));
 			else console.log(`created task #${task.id}: ${task.title}`);
+			return 0;
+		}
+		case "edit":
+		case "update": {
+			const id = Number(args.positional.shift() ?? 0);
+			if (!id) throw new Error("tasks edit needs a task id: `peer-bus tasks edit <id> [--title ...] [--body ...]`");
+			const title = flagString(args, "title");
+			let body = flagString(args, "body");
+			if (body === "-") body = (await readStdin()).trim();
+			if (title === undefined && body === undefined) {
+				throw new Error("tasks edit requires --title and/or --body");
+			}
+			if (!args.flags["allow-sensitive"]) {
+				assertNoInlineSecrets({ title, body }, "tasks edit");
+			}
+			const me = await resolveIdentity(bus, args);
+			const task = await bus.updateTask(id, me, { title, body });
+			if (args.flags.json) console.log(JSON.stringify(task, null, 2));
+			else if (task.status === "waiting_human") {
+				console.log(`held task #${task.id} (waiting_human — brief edit auto-blocked, epoch ${task.epoch}): ${task.title}`);
+			} else {
+				console.log(`updated task #${task.id}: ${task.title}`);
+			}
 			return 0;
 		}
 		case "list":
@@ -698,29 +730,46 @@ async function main(argv: string[]): Promise<number> {
 					: undefined;
 			const inFlag = flagString(args, "in");
 			const atFlag = flagString(args, "at");
+			const bodyText = await messageText(args);
+			if (!args.flags["allow-sensitive"]) {
+				assertNoInlineSecrets({ text: bodyText, data, labels }, `peer-bus ${args.command}`);
+			}
+			const injScan = scanValueForInjection({ text: bodyText, data });
+			const provMeta: Record<string, unknown> = {
+				provenance: {
+					trust: inferTrustZone(me, localHost()),
+					origin_kind: me.agent ?? "cli",
+					origin_host: localHost(),
+				},
+				...(injScan.flagged ? { security: { injection_flagged: true, findings: injScan.findings } } : {}),
+			};
 			if ((args.command === "send" || args.command === "steer") && (inFlag !== undefined || atFlag !== undefined)) {
 				const sched = await bus.scheduleMessage(me, {
 					to,
 					kind,
-					text: await messageText(args),
+					text: bodyText,
 					replyTo: replyTo ? Number(replyTo) : null,
 					channel,
 					labels,
 					data,
 					deliverInSeconds: inFlag ? parseDurationSeconds(inFlag) : undefined,
 					deliverAt: atFlag,
-					meta: attachments && attachments.length > 0 ? { attachments } : undefined,
+					meta: {
+						...provMeta,
+						...(attachments && attachments.length > 0 ? { attachments } : {}),
+					},
 				});
 				if (args.flags.json) console.log(JSON.stringify(sched, null, 2));
 				else console.log(`scheduled #${sched.id} ${sched.kind} -> ${sched.to_ref} at ${sched.deliver_at}`);
 				return 0;
 			}
-			const result = await bus.send(me, to, kind, await messageText(args), {
+			const result = await bus.send(me, to, kind, bodyText, {
 				replyTo: replyTo ? Number(replyTo) : null,
 				channel,
 				labels,
 				data,
 				attachments,
+				meta: provMeta,
 			});
 			const who = result.broadcast
 				? `broadcast to ${result.recipients.length} live session(s)`

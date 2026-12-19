@@ -22,8 +22,14 @@ export type BusErrorCode =
 	| "sensitive_attachment_blocked"
 	| "validation_error";
 
-export type ApprovalPolicy = "any_peer" | "human_only";
+export type ApprovalPolicy = "any_peer" | "human_only" | "no_collusion";
 export type ClaudeSteerMode = "context" | "deny";
+export type TrustZone =
+	| "human_supervisor"
+	| "local_verified_peer"
+	| "remote_peer"
+	| "external_bridge"
+	| "untrusted";
 
 export class BusError extends Error {
 	readonly code: BusErrorCode;
@@ -139,6 +145,7 @@ export type EventType =
 	| "message.created"
 	| "message.labels_updated"
 	| "task.created"
+	| "task.updated"
 	| "task.claimed"
 	| "task.held"
 	| "task.approved"
@@ -266,12 +273,20 @@ export interface TaskApprovalMeta {
 	requested_at: string;
 	requested_by_id: string;
 	requested_by_name: string;
+	required_policy?: "human_only" | "any_peer";
 	decision?: "approved" | "rejected";
 	decided_at?: string;
 	decided_by_id?: string;
 	decided_by_name?: string;
 	decided_by_agent?: string | null;
 	note?: string | null;
+}
+
+export interface UpdateTaskOptions {
+	title?: string | null;
+	body?: string | null;
+	trust?: TrustZone;
+	nowMs?: number;
 }
 
 export interface ApproveTaskOptions {
@@ -431,6 +446,11 @@ export interface BusStore {
 		intervalMs?: number,
 	): Promise<MessageRow | null>;
 	createTask(me: { id: string; name: string }, options: CreateTaskOptions): Promise<TaskRow>;
+	updateTask(
+		id: number,
+		me: { id: string; name: string; host?: string | null; agent?: string | null },
+		options: UpdateTaskOptions,
+	): Promise<TaskRow>;
 	reserveTask(me: { id: string; name: string }, options: ReserveTaskOptions): Promise<TaskRow>;
 	getTask(id: number): Promise<TaskRow | null>;
 	listTasks(options?: ListTasksOptions): Promise<TaskRow[]>;
@@ -1095,6 +1115,8 @@ export function extractTaskApproval(meta: unknown): TaskApprovalMeta | null {
 		requested_at: typeof obj.requested_at === "string" ? obj.requested_at : "",
 		requested_by_id: typeof obj.requested_by_id === "string" ? obj.requested_by_id : "",
 		requested_by_name: typeof obj.requested_by_name === "string" ? obj.requested_by_name : "",
+		required_policy:
+			obj.required_policy === "human_only" || obj.required_policy === "any_peer" ? obj.required_policy : undefined,
 		decision: obj.decision === "approved" || obj.decision === "rejected" ? obj.decision : undefined,
 		decided_at: typeof obj.decided_at === "string" ? obj.decided_at : undefined,
 		decided_by_id: typeof obj.decided_by_id === "string" ? obj.decided_by_id : undefined,
