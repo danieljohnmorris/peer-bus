@@ -335,6 +335,32 @@ export class PostgresBusStore implements BusStore {
 	}
 
 	async migrate(): Promise<void> {
+		// Fast read-only schema check: if all required tables and evolved columns already exist,
+		// skip executing schema.sql completely so concurrent sessions never contend on Postgres DDL locks.
+		const requiredColumns: ReadonlyArray<readonly [string, string]> = [
+			["sessions", "agent"],
+			["messages", "channel"],
+			["messages", "thread_id"],
+			["messages", "labels"],
+			["cursors", "last_id"],
+			["tasks", "epoch"],
+			["scheduled_messages", "deliver_at"],
+			["reactions", "reaction"],
+			["events", "seq"],
+		];
+		try {
+			const cols = await this.query<{ table_name: string; column_name: string }>(
+				`select table_name, column_name
+				   from information_schema.columns
+				  where table_schema = 'bus'`,
+			);
+			const present = new Set(cols.map((c) => `${String(c.table_name)}.${String(c.column_name)}`));
+			if (requiredColumns.every(([t, c]) => present.has(`${t}.${c}`))) {
+				return;
+			}
+		} catch {
+			// Fall through to full DDL apply on fresh DBs or mock DbClients
+		}
 		const candidates = [
 			fileURLToPath(new URL("../../schema.sql", import.meta.url)),
 			fileURLToPath(new URL("../schema.sql", import.meta.url)),
@@ -342,7 +368,7 @@ export class PostgresBusStore implements BusStore {
 		const file = candidates.find((candidate) => existsSync(candidate));
 		if (!file) throw new Error(`peer-bus: could not locate schema.sql (checked ${candidates.join(", ")})`);
 		const ddl = readFileSync(file, "utf8");
-		await this.db().unsafe(ddl);
+		await this.withTimeout(this.db().unsafe(ddl));
 	}
 
 	private async emitEventTx(
@@ -768,27 +794,38 @@ export class PostgresBusStore implements BusStore {
 		if (options.materialize !== false) {
 			await this.materializeDue(options.nowMs);
 		}
-		const cursor = await this.query<{ last_id: string }>(
-			"select last_id from bus.cursors where reader = $1 and session_id = $2",
-			[reader, sessionId],
-		);
-		const last = Number(cursor[0]?.last_id ?? 0);
-		const rows = (
-			await this.query<MessageRow>(
-				`select id, ts, from_id, from_name, to_id, kind, text, reply_to, channel, thread_id, labels, meta
-				   from bus.messages where id > $1 order by id asc limit $2`,
-				[last, limit],
-			)
-		).map(numeric);
-		const newest = rows.length ? Number(rows[rows.length - 1]!.id) : last;
-		if (newest > last) {
-			await this.query(
+		const rows = await this.withTx(async (tx) => {
+			await tx.unsafe(
 				`insert into bus.cursors (reader, session_id, last_id, updated_at)
-				 values ($1, $2, $3, now())
-				 on conflict (reader, session_id) do update set last_id = $3, updated_at = now()`,
-				[reader, sessionId, newest],
+				 values ($1, $2, 0, now())
+				 on conflict (reader, session_id) do nothing`,
+				[reader, sessionId],
 			);
-		}
+			const cursor = await tx.unsafe<{ last_id: string }>(
+				"select last_id from bus.cursors where reader = $1 and session_id = $2 for update",
+				[reader, sessionId],
+			);
+			const last = Number(cursor[0]?.last_id ?? 0);
+			const fetched = (
+				await tx.unsafe<MessageRow>(
+					`select id, ts, from_id, from_name, to_id, kind, text, reply_to, channel, thread_id, labels, meta
+					   from bus.messages where id > $1 order by id asc limit $2`,
+					[last, limit],
+				)
+			).map(numeric);
+			const newest = fetched.length ? Number(fetched[fetched.length - 1]!.id) : last;
+			if (newest > last) {
+				await tx.unsafe(
+					`insert into bus.cursors (reader, session_id, last_id, updated_at)
+					 values ($1, $2, $3, now())
+					 on conflict (reader, session_id) do update
+					   set last_id = greatest(bus.cursors.last_id, excluded.last_id),
+					       updated_at = now()`,
+					[reader, sessionId, newest],
+				);
+			}
+			return fetched;
+		});
 		if (options.all) return rows;
 		const subs = await this.getSessionChannels(sessionId);
 		return rows.filter(
@@ -1780,10 +1817,22 @@ export class PostgresBusStore implements BusStore {
 	}
 
 	async pruneAll(days = 14): Promise<PruneReport> {
-		const msgRows = await this.query<{ id: string }>(
-			`delete from bus.messages where ts < now() - ($1 || ' days')::interval returning id`,
+		const msgReactRows = await this.query<{ messages: string | number; reactions: string | number }>(
+			`with doomed as (
+			   select id from bus.messages where ts < now() - ($1 || ' days')::interval
+			 ),
+			 del_r as (
+			   delete from bus.reactions where message_id in (select id from doomed) returning 1
+			 ),
+			 del_m as (
+			   delete from bus.messages where id in (select id from doomed) returning id
+			 )
+			 select (select count(*) from del_m)::int as messages,
+			        (select count(*) from del_r)::int as reactions`,
 			[String(days)],
 		);
+		const removedMessages = Number(msgReactRows[0]?.messages ?? 0);
+		const removedReactions = Number(msgReactRows[0]?.reactions ?? 0);
 		const taskRows = await this.query<{ id: string }>(
 			`delete from bus.tasks
 			  where status in ('completed', 'failed', 'cancelled')
@@ -1807,10 +1856,10 @@ export class PostgresBusStore implements BusStore {
 			[String(days)],
 		);
 		return {
-			messages: msgRows.length,
+			messages: removedMessages,
 			tasks: taskRows.length,
 			scheduled: schedRows.length,
-			reactions: 0,
+			reactions: removedReactions,
 			blobs: 0,
 			events: evRows.length,
 		};

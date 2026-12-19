@@ -14,11 +14,8 @@
  *      conversation as an internal message, so the agent sees the peer and can
  *      answer without the human relaying anything;
  *   3. exposes `peer_sessions`, `peer_send`, `peer_ask`, `peer_receive`,
- *      `peer_label`, `peer_watch`;
- *   4. exposes the knowledge base as tools too — `kb_search`, `kb_show`,
- *      `kb_write` and `kb_delete` from `./kb.ts` — so reading and writing a note
- *      is a tool call, not a shell pipeline;
- *   5. adds `/peers` for the human.
+ *      `peer_label`, `peer_tasks`, `peer_schedule`, `peer_react`, `peer_watch`;
+ *   4. adds `/peers` and `/tasks` for the human.
  *
  * Delivery is deliberately non-interrupting: an inbound message is injected as
  * an internal message, never as a user prompt, so it does not look like you

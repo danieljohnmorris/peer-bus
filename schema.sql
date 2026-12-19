@@ -22,8 +22,15 @@ create table if not exists bus.sessions (
   meta        jsonb not null default '{}'::jsonb
 );
 
-alter table if exists bus.sessions
-  add column if not exists agent text;
+do $$
+begin
+  if not exists (
+    select 1 from information_schema.columns
+     where table_schema = 'bus' and table_name = 'sessions' and column_name = 'agent'
+  ) then
+    alter table bus.sessions add column agent text;
+  end if;
+end $$;
 
 create index if not exists sessions_seen_idx on bus.sessions (last_seen desc);
 create index if not exists sessions_name_idx on bus.sessions (lower(name));
@@ -43,14 +50,27 @@ create table if not exists bus.messages (
   meta       jsonb not null default '{}'::jsonb
 );
 
-alter table if exists bus.messages
-  add column if not exists channel text;
-
-alter table if exists bus.messages
-  add column if not exists thread_id bigint;
-
-alter table if exists bus.messages
-  add column if not exists labels jsonb not null default '{}'::jsonb;
+do $$
+begin
+  if not exists (
+    select 1 from information_schema.columns
+     where table_schema = 'bus' and table_name = 'messages' and column_name = 'channel'
+  ) then
+    alter table bus.messages add column channel text;
+  end if;
+  if not exists (
+    select 1 from information_schema.columns
+     where table_schema = 'bus' and table_name = 'messages' and column_name = 'thread_id'
+  ) then
+    alter table bus.messages add column thread_id bigint;
+  end if;
+  if not exists (
+    select 1 from information_schema.columns
+     where table_schema = 'bus' and table_name = 'messages' and column_name = 'labels'
+  ) then
+    alter table bus.messages add column labels jsonb not null default '{}'::jsonb;
+  end if;
+end $$;
 
 create index if not exists messages_to_idx on bus.messages (to_id, id);
 create index if not exists messages_ts_idx on bus.messages (ts desc);

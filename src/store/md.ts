@@ -1036,16 +1036,15 @@ export class MarkdownBusStore implements BusStore {
 		if (cleanData !== undefined) meta.data = cleanData;
 		else delete meta.data;
 		const rawAtts = options.attachments && options.attachments.length > 0 ? options.attachments : meta.attachments;
-		if (rawAtts !== undefined) {
-			const validated = validateAttachmentMetaList(rawAtts);
-			if (validated.length > 0) {
-				meta.attachments = this.persistAttachmentBlobs(validated);
-			} else {
-				delete meta.attachments;
-			}
+		const validatedAtts = rawAtts !== undefined ? validateAttachmentMetaList(rawAtts) : undefined;
+		if (validatedAtts !== undefined && validatedAtts.length === 0) {
+			delete meta.attachments;
 		}
 
 		const created = await withFileLock(this.messagesFile, () => {
+			if (validatedAtts && validatedAtts.length > 0) {
+				meta.attachments = this.persistAttachmentBlobs(validatedAtts);
+			}
 			const messages = this.readMessages();
 			const nextId = messages.reduce((max, m) => Math.max(max, m.id), 0) + 1;
 			const row: MessageRow = {
@@ -1886,13 +1885,16 @@ export class MarkdownBusStore implements BusStore {
 		const cleanData = validateMessageData(options.data !== undefined ? options.data : schedMeta.data);
 		if (cleanData !== undefined) schedMeta.data = cleanData;
 		else delete schedMeta.data;
-		if (schedMeta.attachments !== undefined) {
-			const validated = validateAttachmentMetaList(schedMeta.attachments);
-			if (validated.length > 0) schedMeta.attachments = this.persistAttachmentBlobs(validated);
-			else delete schedMeta.attachments;
+		const validatedSchedAtts =
+			schedMeta.attachments !== undefined ? validateAttachmentMetaList(schedMeta.attachments) : undefined;
+		if (validatedSchedAtts !== undefined && validatedSchedAtts.length === 0) {
+			delete schedMeta.attachments;
 		}
 
 		return await withFileLock(this.scheduledFile, () => {
+			if (validatedSchedAtts && validatedSchedAtts.length > 0) {
+				schedMeta.attachments = this.persistAttachmentBlobs(validatedSchedAtts);
+			}
 			const items = this.readScheduled();
 			const nextId = items.reduce((max, s) => Math.max(max, s.id), 0) + 1;
 			const row: ScheduledMessageRow = {
@@ -2072,24 +2074,65 @@ export class MarkdownBusStore implements BusStore {
 
 	async pruneAll(days = 14): Promise<PruneReport> {
 		const cutoffMs = Date.now() - days * 86400 * 1000;
-		const { removedMessages, keptMessageIds, referencedBlobs } = await withFileLock(this.messagesFile, () => {
-			const messages = this.readMessages();
-			const kept = messages.filter((m) => Date.parse(m.ts) >= cutoffMs);
-			const removed = messages.length - kept.length;
-			if (removed > 0) this.writeMessages(kept);
-			const refs = new Set<string>();
-			for (const m of kept) {
-				for (const att of extractAttachmentsFromMeta(m.meta)) {
-					if (att.blob_ref) refs.add(att.blob_ref);
-					if (att.sha256) refs.add(att.sha256);
-				}
-			}
-			return {
-				removedMessages: removed,
-				keptMessageIds: new Set(kept.map((m) => m.id)),
-				referencedBlobs: refs,
-			};
-		});
+		// Follow the strict lock hierarchy (scheduledFile -> messagesFile) so attachment blob GC
+		// cannot race against concurrent send() or scheduleMessage() writes.
+		const { removedMessages, removedScheduled, removedBlobs, keptMessageIds } = await withFileLock(
+			this.scheduledFile,
+			async () =>
+				await withFileLock(this.messagesFile, () => {
+					const messages = this.readMessages();
+					const keptMsgs = messages.filter((m) => Date.parse(m.ts) >= cutoffMs);
+					const rmMsgs = messages.length - keptMsgs.length;
+					if (rmMsgs > 0) this.writeMessages(keptMsgs);
+
+					const refs = new Set<string>();
+					for (const m of keptMsgs) {
+						for (const att of extractAttachmentsFromMeta(m.meta)) {
+							if (att.blob_ref) refs.add(att.blob_ref);
+							if (att.sha256) refs.add(att.sha256);
+						}
+					}
+
+					const items = this.readScheduled();
+					const keptSched = items.filter(
+						(s) =>
+							!(
+								(s.status === "delivered" || s.status === "cancelled" || s.status === "failed") &&
+								Date.parse(s.deliver_at) < cutoffMs
+							),
+					);
+					const rmSched = items.length - keptSched.length;
+					if (rmSched > 0) this.writeScheduled(keptSched);
+					for (const s of keptSched) {
+						for (const att of extractAttachmentsFromMeta(s.meta)) {
+							if (att.blob_ref) refs.add(att.blob_ref);
+							if (att.sha256) refs.add(att.sha256);
+						}
+					}
+
+					let rmBlobs = 0;
+					if (existsSync(this.attachmentsDir)) {
+						for (const entry of readdirSync(this.attachmentsDir)) {
+							if (!SHA256_HEX_RE.test(entry)) continue;
+							if (!refs.has(entry)) {
+								try {
+									rmSync(join(this.attachmentsDir, entry), { force: true });
+									rmBlobs++;
+								} catch {
+									// best effort
+								}
+							}
+						}
+					}
+
+					return {
+						removedMessages: rmMsgs,
+						removedScheduled: rmSched,
+						removedBlobs: rmBlobs,
+						keptMessageIds: new Set(keptMsgs.map((m) => m.id)),
+					};
+				}),
+		);
 		const removedReactions = await withFileLock(this.reactionsFile, () => {
 			const reactions = this.readReactions();
 			const kept = reactions.filter((r) => keptMessageIds.has(r.message_id));
@@ -2115,39 +2158,6 @@ export class MarkdownBusStore implements BusStore {
 			if (removed > 0) this.writeTasks(kept);
 			return removed;
 		});
-		const removedScheduled = await withFileLock(this.scheduledFile, () => {
-			const items = this.readScheduled();
-			const kept = items.filter(
-				(s) =>
-					!(
-						(s.status === "delivered" || s.status === "cancelled" || s.status === "failed") &&
-						Date.parse(s.deliver_at) < cutoffMs
-					),
-			);
-			const removed = items.length - kept.length;
-			if (removed > 0) this.writeScheduled(kept);
-			for (const s of kept) {
-				for (const att of extractAttachmentsFromMeta(s.meta)) {
-					if (att.blob_ref) referencedBlobs.add(att.blob_ref);
-					if (att.sha256) referencedBlobs.add(att.sha256);
-				}
-			}
-			return removed;
-		});
-		let removedBlobs = 0;
-		if (existsSync(this.attachmentsDir)) {
-			for (const entry of readdirSync(this.attachmentsDir)) {
-				if (!SHA256_HEX_RE.test(entry)) continue;
-				if (!referencedBlobs.has(entry)) {
-					try {
-						rmSync(join(this.attachmentsDir, entry), { force: true });
-						removedBlobs++;
-					} catch {
-						// best effort
-					}
-				}
-			}
-		}
 		const removedEvents = await withFileLock(this.eventsFile, () => {
 			if (!existsSync(this.eventsFile)) return 0;
 			const lines = readFileSync(this.eventsFile, "utf8")

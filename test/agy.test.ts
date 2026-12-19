@@ -1,12 +1,14 @@
 import { afterEach, describe, expect, test } from "vitest";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	agySessionIdentity,
+	cleanupStaleAgyState,
 	deriveLabelFromPrompt,
+	findAgyAncestorPid,
 	formatPushMessage,
 	handleAgyHookPayload,
 	parseHostPort,
@@ -623,5 +625,102 @@ describe("Antigravity (agy) hooks & push helpers", () => {
 		} finally {
 			await store.close();
 		}
+	});
+
+	test("byPid ancestor binding prevents same-cwd multi-session hijacking and sidecar CLI fallback + state GC work", async () => {
+		const dir = makeTempDir();
+		const stateDir = join(dir, "state");
+		const dbPath = join(dir, "bus.sqlite");
+		const workDir = join(dir, "shared-workspace");
+		mkdirSync(workDir, { recursive: true });
+		const storeCfg = { backend: "sqlite", path: dbPath };
+
+		// Mock two live enclosing `agy` processes sharing the exact same workspace cwd
+		// Use current process PID and parent PID (both guaranteed alive) as synthetic enclosing agy PIDs
+		const livePidA = process.pid;
+		const livePidB = process.ppid > 1 ? process.ppid : process.pid;
+		const hookChildA = 900_001;
+		const hookChildB = 900_002;
+		const mcpChildA = 900_011;
+		const mcpChildB = 900_012;
+		const unrelatedChild = 900_099;
+		const procTable = new Map([
+			[livePidA, { pid: livePidA, ppid: 1, comm: "agy" }],
+			[livePidB, { pid: livePidB, ppid: 1, comm: "agy" }],
+			[hookChildA, { pid: hookChildA, ppid: livePidA, comm: "bun" }],
+			[hookChildB, { pid: hookChildB, ppid: livePidB, comm: "bun" }],
+			[mcpChildA, { pid: mcpChildA, ppid: livePidA, comm: "bun" }],
+			[mcpChildB, { pid: mcpChildB, ppid: livePidB, comm: "bun" }],
+			[unrelatedChild, { pid: unrelatedChild, ppid: 1, comm: "bun" }],
+		]);
+
+		expect(findAgyAncestorPid(hookChildA, procTable)).toBe(livePidA);
+
+		const convA = "aaaa1111-0000-4000-8000-000000000001";
+		const convB = "bbbb2222-0000-4000-8000-000000000002";
+
+		await handleAgyHookPayload(
+			{ hookEventName: "SessionStart", conversationId: convA, cwd: workDir },
+			storeCfg,
+			{ stateDir, spawnWatcher: false, startPid: hookChildA, processTable: procTable },
+		);
+		await handleAgyHookPayload(
+			{ hookEventName: "SessionStart", conversationId: convB, cwd: workDir },
+			storeCfg,
+			{ stateDir, spawnWatcher: false, startPid: hookChildB, processTable: procTable },
+		);
+
+		// Session A resolves to convA even though convB ran second in the exact same cwd!
+		const resolvedA = resolveActiveAgySession(workDir, stateDir, {}, { startPid: mcpChildA, processTable: procTable });
+		expect(resolvedA?.id).toBe(`agy:${convA}`);
+
+		if (livePidA !== livePidB) {
+			const resolvedB = resolveActiveAgySession(workDir, stateDir, {}, { startPid: mcpChildB, processTable: procTable });
+			expect(resolvedB?.id).toBe(`agy:${convB}`);
+
+			// Unrelated caller in same cwd must NOT hijack either live session
+			const ambiguous = resolveActiveAgySession(workDir, stateDir, {}, { startPid: unrelatedChild, processTable: procTable });
+			expect(ambiguous).toBeNull();
+		}
+
+		// Consolidated sidecar delivers via `agy --resume` CLI fallback when agentApi is null
+		const cliLog = join(dir, "agy-cli.log");
+		const mockAgyBin = join(dir, "mock-agy");
+		writeFileSync(mockAgyBin, `#!/bin/sh\necho "$@" >> "${cliLog}"\nexit 0\n`, { mode: 0o755 });
+		const store = createStore(storeCfg);
+		try {
+			await store.migrate();
+			const sender = { id: "codex:1", name: "codex@h#1", host: localHost(), agent: "codex", cwd: workDir };
+			await store.heartbeat(sender, { status: "working" });
+			await store.send(sender, `agy:${convA}`, "ask", "Wake via consolidated sidecar CLI fallback");
+
+			const activeCount = await runAgySidecarTick(store, null, localHost(), stateDir, false, () => false, {
+				agyBin: mockAgyBin,
+			});
+			expect(activeCount).toBeGreaterThanOrEqual(1);
+			expect(existsSync(cliLog)).toBe(true);
+			expect(readFileSync(cliLog, "utf8")).toContain("Wake via consolidated sidecar CLI fallback");
+		} finally {
+			await store.close();
+		}
+
+		// State GC prunes old session-*.json, legacy pending-*.json, and dead watch-*.pid while keeping fresh files
+		const agyDir = join(stateDir, "agy");
+		const staleSession = join(agyDir, "session-stale-old.json");
+		const stalePending = join(agyDir, "pending-stale-old.json");
+		const deadWatchPid = join(agyDir, "watch-dead-old.pid");
+		writeFileSync(staleSession, "{}");
+		writeFileSync(stalePending, "[]");
+		writeFileSync(deadWatchPid, "999999\n");
+		const twoDaysAgo = new Date(Date.now() - 48 * 60 * 60 * 1000);
+		utimesSync(staleSession, twoDaysAgo, twoDaysAgo);
+		utimesSync(stalePending, twoDaysAgo, twoDaysAgo);
+
+		const removed = cleanupStaleAgyState(stateDir);
+		expect(removed).toBe(3);
+		expect(existsSync(staleSession)).toBe(false);
+		expect(existsSync(stalePending)).toBe(false);
+		expect(existsSync(deadWatchPid)).toBe(false);
+		expect(existsSync(join(agyDir, `session-${convA}.json`))).toBe(true);
 	});
 });

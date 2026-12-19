@@ -28,6 +28,11 @@ import {
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import {
+	collectAncestorPids,
+	readUnixProcessTable,
+	type ProcessEntry,
+} from "./claude.ts";
 import { formatMessage } from "./format.ts";
 import { EXCERPT_CHARS, REQUEST_CHARS, STATE_DIR, excerpt } from "./protocol.ts";
 import {
@@ -68,7 +73,13 @@ export interface AgyActiveBinding {
 	sessionName: string;
 	cwd: string;
 	model: string | null;
+	agyPid?: number | null;
 	updatedAt: number;
+}
+
+interface AgyActiveRegistry {
+	byPid: Record<string, AgyActiveBinding>;
+	byCwd: Record<string, AgyActiveBinding>;
 }
 
 interface AgySessionState {
@@ -77,6 +88,8 @@ interface AgySessionState {
 	sessionName: string;
 	cwd: string;
 	model: string | null;
+	agyPid?: number | null;
+	lsAddress?: string | null;
 	lastPrompt?: string;
 	label?: string | null;
 	updatedAt: number;
@@ -94,10 +107,14 @@ const NON_CONTINUABLE_STOP_REASONS = new Set([
 ]);
 
 const AGY_READER = "agy";
+const AGY_ANCESTOR_RE = /^(?:agy|antigravity|language_server(?:_[A-Za-z0-9_.-]+)?)(?:\.exe)?$/i;
 const WATCH_POLL_MS = clamp(Number(process.env.PEER_BUS_POLL_MS ?? 2500), 500, 30_000);
 const WATCH_BEAT_MS = clamp(Number(process.env.PEER_BUS_BEAT_MS ?? 20_000), 5000, 300_000);
 const WATCH_LIVENESS_MS = 15_000;
 const WATCH_CLI_IDLE_MS = clamp(Number(process.env.PEER_BUS_AGY_IDLE_MS ?? 2 * 60 * 60 * 1000), 60_000, 24 * 60 * 60 * 1000);
+const SIDECAR_IDLE_EXIT_MS = clamp(Number(process.env.PEER_BUS_AGY_SIDECAR_IDLE_MS ?? 30 * 60 * 1000), 60_000, 24 * 60 * 60 * 1000);
+const AGY_STATE_GC_MS = 60 * 60 * 1000;
+const AGY_STATE_TTL_MS = 24 * 60 * 60 * 1000;
 const ACTIVE_BINDING_TTL_MS = 10 * 60 * 1000;
 const ACTIVE_FALLBACK_TTL_MS = 60 * 1000;
 
@@ -294,55 +311,203 @@ function isSidecarRunning(stateDir = STATE_DIR): boolean {
 }
 
 /**
- * Record the active agy conversation for a workspace so `peer-bus mcp --agent agy --hook-managed`
- * automatically sends/receives under the exact same `agy:<conversationId>` identity.
+ * Atomically claim a PID file (`flag: "wx"` with stale-PID reclamation) so rapid concurrent
+ * hook invocations cannot spawn duplicate sidecars or watchers.
+ */
+function acquirePidFile(pidFile: string): boolean {
+	mkdirSync(dirname(pidFile), { recursive: true, mode: 0o700 });
+	for (let attempt = 0; attempt < 2; attempt++) {
+		try {
+			writeFileSync(pidFile, `${process.pid}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" });
+			return true;
+		} catch {
+			const owner = readPidFile(pidFile);
+			if (owner !== null && owner !== process.pid && pidAlive(owner)) return false;
+			try {
+				rmSync(pidFile, { force: true });
+			} catch {
+				// ignore race
+			}
+		}
+	}
+	return false;
+}
+
+/**
+ * Walk process ancestry upward from `startPid` to find the enclosing `agy` / Antigravity
+ * process PID so concurrent `agy` sessions in the same workspace bind distinctly.
+ */
+export function findAgyAncestorPid(
+	startPid = process.pid,
+	table?: Map<number, ProcessEntry>,
+): number | null {
+	if (process.platform === "win32" && !table) return null;
+	const procs = table ?? readUnixProcessTable();
+	let cur = startPid;
+	const visited = new Set<number>();
+	for (let depth = 0; depth < 24 && cur > 1; depth++) {
+		if (visited.has(cur)) break;
+		visited.add(cur);
+		const entry = procs.get(cur);
+		if (!entry) break;
+		const commBase = basename(entry.comm.trim());
+		if (cur !== startPid && AGY_ANCESTOR_RE.test(commBase)) {
+			return entry.pid;
+		}
+		if (entry.ppid === cur || entry.ppid <= 1) break;
+		cur = entry.ppid;
+	}
+	return null;
+}
+
+function readActiveAgyRegistry(stateDir = STATE_DIR): AgyActiveRegistry {
+	const filePath = join(agyStateDir(stateDir), "active.json");
+	const raw = readJsonSafe<Record<string, unknown>>(filePath);
+	if (!raw || typeof raw !== "object") return { byPid: {}, byCwd: {} };
+	if (
+		raw.byPid &&
+		typeof raw.byPid === "object" &&
+		raw.byCwd &&
+		typeof raw.byCwd === "object"
+	) {
+		return {
+			byPid: raw.byPid as Record<string, AgyActiveBinding>,
+			byCwd: raw.byCwd as Record<string, AgyActiveBinding>,
+		};
+	}
+	// Backward-compatible upgrade for legacy flat `{ [cwd]: AgyActiveBinding }` files
+	const byCwd: Record<string, AgyActiveBinding> = {};
+	for (const [k, v] of Object.entries(raw)) {
+		if (v && typeof v === "object" && typeof (v as AgyActiveBinding).sessionId === "string") {
+			byCwd[k] = v as AgyActiveBinding;
+		}
+	}
+	return { byPid: {}, byCwd };
+}
+
+/**
+ * Record the active agy conversation by enclosing `agyPid` AND workspace `cwd` so
+ * `peer-bus mcp --agent agy --hook-managed` binds to its exact conversation without
+ * cross-session hijacking when multiple `agy` sessions share the same directory.
  */
 export function writeActiveAgyBinding(binding: AgyActiveBinding, stateDir = STATE_DIR): void {
 	const dir = agyStateDir(stateDir);
 	const filePath = join(dir, "active.json");
-	const existing = readJsonSafe<Record<string, AgyActiveBinding>>(filePath) ?? {};
+	const existing = readActiveAgyRegistry(stateDir);
 	const normalizedCwd = resolve(binding.cwd);
 	const now = Date.now();
-	const next: Record<string, AgyActiveBinding> = {};
-	// Prune stale entries older than 24h while preserving recent workspaces
-	for (const [key, entry] of Object.entries(existing)) {
-		if (entry && typeof entry.updatedAt === "number" && now - entry.updatedAt < 24 * 60 * 60 * 1000) {
-			next[key] = entry;
+
+	const nextByPid: Record<string, AgyActiveBinding> = {};
+	for (const [k, entry] of Object.entries(existing.byPid)) {
+		if (!entry || typeof entry.updatedAt !== "number") continue;
+		if (now - entry.updatedAt >= AGY_STATE_TTL_MS) continue;
+		const p = Number(k);
+		if (Number.isInteger(p) && p > 0 && !pidAlive(p)) continue;
+		nextByPid[k] = entry;
+	}
+
+	const nextByCwd: Record<string, AgyActiveBinding> = {};
+	for (const [key, entry] of Object.entries(existing.byCwd)) {
+		if (entry && typeof entry.updatedAt === "number" && now - entry.updatedAt < AGY_STATE_TTL_MS) {
+			nextByCwd[key] = entry;
 		}
 	}
-	next[normalizedCwd] = { ...binding, cwd: normalizedCwd };
-	writeJsonAtomic(filePath, next);
+
+	const clean: AgyActiveBinding = { ...binding, cwd: normalizedCwd };
+	if (clean.agyPid && Number.isInteger(clean.agyPid) && clean.agyPid > 0) {
+		nextByPid[String(clean.agyPid)] = clean;
+	}
+	nextByCwd[normalizedCwd] = clean;
+	writeJsonAtomic(filePath, { byPid: nextByPid, byCwd: nextByCwd } satisfies AgyActiveRegistry);
 }
 
 export function resolveActiveAgySession(
 	cwd: string,
 	stateDir = STATE_DIR,
 	env: NodeJS.ProcessEnv = process.env,
+	options: {
+		startPid?: number;
+		processTable?: Map<number, ProcessEntry>;
+		host?: string;
+	} = {},
 ): Identity | null {
+	const host = options.host ?? localHost();
 	const envConvId = env.ANTIGRAVITY_CONVERSATION_ID?.trim();
 	if (envConvId) {
-		return agySessionIdentity(envConvId, cwd, env.PEER_BUS_MODEL ?? null);
+		return agySessionIdentity(envConvId, cwd, env.PEER_BUS_MODEL ?? null, host);
 	}
-	const filePath = join(agyStateDir(stateDir), "active.json");
-	const map = readJsonSafe<Record<string, AgyActiveBinding>>(filePath);
-	if (!map) return null;
-	const normalizedCwd = resolve(cwd);
-	const direct = map[normalizedCwd];
+	const registry = readActiveAgyRegistry(stateDir);
 	const now = Date.now();
+
+	// 1. Primary: exact ancestor PID binding (prevents same-cwd multi-session hijacking)
+	const ancestors = collectAncestorPids(options.startPid ?? process.pid, options.processTable);
+	for (const ancPid of ancestors) {
+		const hit = registry.byPid[String(ancPid)];
+		if (hit && now - hit.updatedAt <= ACTIVE_BINDING_TTL_MS) {
+			return {
+				id: hit.sessionId,
+				name: hit.sessionName,
+				host,
+				agent: "agy",
+				cwd: hit.cwd,
+				model: hit.model,
+				pid: hit.agyPid ?? ancPid,
+			};
+		}
+	}
+
+	const normalizedCwd = resolve(cwd);
+	const liveSameCwd = Object.values(registry.byPid).filter(
+		(b) =>
+			b &&
+			b.cwd === normalizedCwd &&
+			now - b.updatedAt <= ACTIVE_BINDING_TTL_MS &&
+			b.agyPid !== null &&
+			b.agyPid !== undefined &&
+			pidAlive(b.agyPid),
+	);
+	// Multiple live agy processes share this workspace and caller has no matching ancestor PID — do not hijack!
+	if (liveSameCwd.length > 1) return null;
+	if (liveSameCwd.length === 1) {
+		const hit = liveSameCwd[0]!;
+		return {
+			id: hit.sessionId,
+			name: hit.sessionName,
+			host,
+			agent: "agy",
+			cwd: hit.cwd,
+			model: hit.model,
+			pid: hit.agyPid ?? null,
+		};
+	}
+
+	// 2. Unambiguous cwd match
+	const direct = registry.byCwd[normalizedCwd];
 	if (direct && now - direct.updatedAt <= ACTIVE_BINDING_TTL_MS) {
 		return {
 			id: direct.sessionId,
 			name: direct.sessionName,
-			host: localHost(),
+			host,
 			agent: "agy",
 			cwd: direct.cwd,
 			model: direct.model,
-			pid: null,
+			pid: direct.agyPid ?? null,
 		};
 	}
-	// Fallback: if another workspace/no-workspace agy conversation ran PreInvocation within 60s, use the freshest one.
+
+	// 3. Short fallback if a single non-workspace conversation ran PreInvocation within 60s
+	const liveByPid = Object.values(registry.byPid).filter(
+		(b) =>
+			b &&
+			now - b.updatedAt <= ACTIVE_FALLBACK_TTL_MS &&
+			b.agyPid !== null &&
+			b.agyPid !== undefined &&
+			pidAlive(b.agyPid),
+	);
+	if (liveByPid.length > 1) return null;
+
 	let freshest: AgyActiveBinding | null = null;
-	for (const entry of Object.values(map)) {
+	for (const entry of Object.values(registry.byCwd)) {
 		if (!entry || typeof entry.updatedAt !== "number") continue;
 		if (now - entry.updatedAt > ACTIVE_FALLBACK_TTL_MS) continue;
 		if (!freshest || entry.updatedAt > freshest.updatedAt) freshest = entry;
@@ -351,14 +516,55 @@ export function resolveActiveAgySession(
 		return {
 			id: freshest.sessionId,
 			name: freshest.sessionName,
-			host: localHost(),
+			host,
 			agent: "agy",
 			cwd: freshest.cwd,
 			model: freshest.model,
-			pid: null,
+			pid: freshest.agyPid ?? null,
 		};
 	}
 	return null;
+}
+
+/**
+ * Garbage-collect stale `~/.peer-bus/agy/` files (`session-*.json`, legacy `pending-*.json`,
+ * and dead `watch-*.pid`) older than `maxAgeMs` (default 24h).
+ */
+export function cleanupStaleAgyState(stateDir = STATE_DIR, maxAgeMs = AGY_STATE_TTL_MS): number {
+	const dir = agyStateDir(stateDir);
+	if (!existsSync(dir)) return 0;
+	let removed = 0;
+	const cutoff = Date.now() - maxAgeMs;
+	try {
+		for (const name of readdirSync(dir)) {
+			const full = join(dir, name);
+			if (name.startsWith("watch-") && name.endsWith(".pid")) {
+				const pid = readPidFile(full);
+				if (pid === null || !pidAlive(pid)) {
+					rmSync(full, { force: true });
+					removed++;
+				}
+				continue;
+			}
+			if (
+				(name.startsWith("session-") && name.endsWith(".json")) ||
+				(name.startsWith("pending-") && name.endsWith(".json"))
+			) {
+				try {
+					const st = statSync(full);
+					if (st.isFile() && st.mtimeMs < cutoff) {
+						rmSync(full, { force: true });
+						removed++;
+					}
+				} catch {
+					// ignore
+				}
+			}
+		}
+	} catch {
+		// best effort
+	}
+	return removed;
 }
 
 export function resolveLocalAgySessionById(
@@ -642,53 +848,45 @@ function logAgyDebug(stateDir: string, message: string): void {
 	}
 }
 
-function spawnDetachedWatcher(
-	conversationId: string,
-	cwd: string,
-	model: string | null,
+/**
+ * Ensure a SINGLE per-machine `agy-sidecar --idle-exit` process is running for all local
+ * `agy` CLI conversations (instead of spawning one Bun process + Postgres pool per conversation).
+ */
+function spawnDetachedSidecar(
 	storeConfig: StoreConfig,
 	stateDir = STATE_DIR,
 ): void {
-	const pidFile = join(agyStateDir(stateDir), `watch-${safeId(conversationId)}.pid`);
-	const existingPid = readPidFile(pidFile);
-	if (existingPid !== null && pidAlive(existingPid)) return;
-	const hasLs = Boolean(process.env.ANTIGRAVITY_LS_ADDRESS?.trim());
+	if (isSidecarRunning(stateDir)) return;
 	const agentApi = findAgentApiBinary();
 	const agyBin = findAgyBinary();
-	if ((!hasLs || !agentApi) && !agyBin) {
-		logAgyDebug(
-			stateDir,
-			`skip-watch conv=${conversationId.slice(0, 8)} hasLs=${hasLs} agentApi=${agentApi ?? "none"} agyBin=none`,
-		);
+	if (!agentApi && !agyBin) {
+		logAgyDebug(stateDir, "skip-sidecar agentApi=none agyBin=none");
 		return;
 	}
 
 	const entry = process.argv[1];
 	if (!entry) return;
 
-	const args = [entry, "agy-watch", "--conversation", conversationId, "--cwd", cwd];
-	if (model && model !== "auto") args.push("--model", model);
+	const args = [entry, "agy-sidecar", "--idle-exit"];
 	if (storeConfig.backend) args.push("--backend", storeConfig.backend);
 	if (storeConfig.path) args.push("--path", storeConfig.path);
 	if (storeConfig.envFile) args.push("--env-file", storeConfig.envFile);
 
 	try {
-		const validCwd = cwd && existsSync(cwd) ? cwd : undefined;
 		const child = spawn(process.execPath, args, {
 			detached: true,
 			stdio: "ignore",
-			...(validCwd ? { cwd: validCwd } : {}),
-			env: { ...process.env },
+			env: { ...process.env, PEER_BUS_STATE_DIR: stateDir },
 		});
 		child.unref();
 		logAgyDebug(
 			stateDir,
-			`spawned-watch conv=${conversationId.slice(0, 8)} pid=${child.pid ?? "?"} transport=${hasLs && agentApi ? "agentapi" : "agy-cli"}`,
+			`spawned-sidecar pid=${child.pid ?? "?"} agentApi=${Boolean(agentApi)} agyBin=${Boolean(agyBin)}`,
 		);
 	} catch (error) {
 		logAgyDebug(
 			stateDir,
-			`spawn-error conv=${conversationId.slice(0, 8)} err=${error instanceof Error ? error.message : String(error)}`,
+			`spawn-sidecar-error err=${error instanceof Error ? error.message : String(error)}`,
 		);
 	}
 }
@@ -709,7 +907,12 @@ async function readStdinText(): Promise<string> {
 export async function handleAgyHookPayload(
 	payload: AgyHookInput,
 	storeConfig: StoreConfig = {},
-	options: { stateDir?: string; spawnWatcher?: boolean } = {},
+	options: {
+		stateDir?: string;
+		spawnWatcher?: boolean;
+		startPid?: number;
+		processTable?: Map<number, ProcessEntry>;
+	} = {},
 ): Promise<Record<string, unknown>> {
 	if (isDisabled()) return {};
 	const conversationId = payload.conversationId?.trim();
@@ -737,7 +940,9 @@ export async function handleAgyHookPayload(
 	const cwd = rawCwd || homedir();
 	const model = payload.modelName?.trim() || prevState?.model || null;
 	const event = payload.hookEventName?.trim() || "";
-	const me = agySessionIdentity(conversationId, rawCwd || "agy", model);
+	const agyPid = findAgyAncestorPid(options.startPid ?? process.pid, options.processTable) ?? prevState?.agyPid ?? null;
+	const lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS?.trim() || prevState?.lsAddress || null;
+	const me = agySessionIdentity(conversationId, rawCwd || "agy", model, localHost(), agyPid);
 	me.cwd = cwd;
 
 	let label: string | null = prevState?.label ?? null;
@@ -752,6 +957,7 @@ export async function handleAgyHookPayload(
 			sessionName: me.name,
 			cwd,
 			model: me.model ?? null,
+			agyPid,
 			updatedAt: Date.now(),
 		},
 		stateDir,
@@ -762,6 +968,8 @@ export async function handleAgyHookPayload(
 		sessionName: me.name,
 		cwd,
 		model: me.model ?? null,
+		agyPid,
+		lsAddress,
 		lastPrompt: payload.lastUserInput ?? prevState?.lastPrompt,
 		label,
 		updatedAt: Date.now(),
@@ -769,7 +977,11 @@ export async function handleAgyHookPayload(
 
 	const store = createStore(storeConfig);
 	try {
-		await store.migrate();
+		// On Postgres, avoid running schema checks/DDL on every PreInvocation/Stop turn;
+		// SessionStart (and local sqlite/md) ensures schema readiness without DDL lock contention.
+		if (store.kind !== "postgres" || event === "SessionStart") {
+			await store.migrate();
+		}
 
 		if (event === "Stop") {
 			const stopReason = payload.terminationReason?.trim() ?? "";
@@ -816,7 +1028,7 @@ export async function handleAgyHookPayload(
 			await store.heartbeat(me, label !== null ? { status: "idle", label } : { status: "idle" });
 			await store.initCursor(AGY_READER, me.id);
 			if (options.spawnWatcher !== false && !isQuiet() && !isSidecarRunning(stateDir)) {
-				spawnDetachedWatcher(conversationId, cwd, model, storeConfig, stateDir);
+				spawnDetachedSidecar(storeConfig, stateDir);
 			}
 			return {
 				injectSteps: [
@@ -832,7 +1044,7 @@ export async function handleAgyHookPayload(
 		// PreInvocation (or fallback event)
 		await store.heartbeat(me, label !== null ? { status: "working", label } : { status: "working" });
 		if (options.spawnWatcher !== false && !isQuiet() && !isSidecarRunning(stateDir)) {
-			spawnDetachedWatcher(conversationId, cwd, model, storeConfig, stateDir);
+			spawnDetachedSidecar(storeConfig, stateDir);
 		}
 
 		const injectLines: string[] = [];
@@ -916,12 +1128,9 @@ export async function runAgyWatch(
 	}
 
 	const pidFile = join(agyStateDir(stateDir), `watch-${safeId(conversationId)}.pid`);
-	const existingPid = readPidFile(pidFile);
-	if (existingPid !== null && existingPid !== process.pid && pidAlive(existingPid)) {
+	if (!acquirePidFile(pidFile)) {
 		return 0;
 	}
-	mkdirSync(agyStateDir(stateDir), { recursive: true, mode: 0o700 });
-	writeFileSync(pidFile, `${process.pid}\n`, { encoding: "utf8", mode: 0o600 });
 
 	const me = agySessionIdentity(conversationId, options.cwd, options.model ?? null, localHost(), process.pid);
 	const sessionStatePath = join(agyStateDir(stateDir), `session-${safeId(conversationId)}.json`);
@@ -942,13 +1151,14 @@ export async function runAgyWatch(
 
 		let lastBeat = 0;
 		let lastLiveness = 0;
+		let lastMaterialize = 0;
 		let consecutiveLsFailures = 0;
 		let subscribedChannels: string[] | null = null;
 
 		while (!stopping) {
 			const now = Date.now();
 
-			// If Antigravity App's global sidecar starts up, hand off cleanly to avoid duplicate polling
+			// If the consolidated per-machine sidecar is running, hand off cleanly to avoid duplicate polling
 			if (isSidecarRunning(stateDir)) break;
 
 			// Liveness check: probe parent agy LS when available, else auto-exit after prolonged inactivity
@@ -988,7 +1198,9 @@ export async function runAgyWatch(
 			// Poll unread messages and push direct / request / subscribed-channel messages immediately
 			if (!isQuiet()) {
 				try {
-					const rows = await store.poll(AGY_READER, me.id, 10);
+					const shouldMat = now - lastMaterialize >= 10_000;
+					if (shouldMat) lastMaterialize = now;
+					const rows = await store.poll(AGY_READER, me.id, 10, { materialize: shouldMat });
 					if (rows.length > 0 && subscribedChannels === null) {
 						try {
 							const mine = (await store.findSessions(me.id)).find((s) => s.id === me.id);
@@ -1068,16 +1280,18 @@ export async function runAgyWatch(
 
 export async function runAgySidecarTick(
 	store: ReturnType<typeof createStore>,
-	agentApi: string,
+	agentApi: string | null,
 	host: string,
 	stateDir: string,
 	pushBroadcasts: boolean,
 	shouldStop: () => boolean = () => false,
-): Promise<void> {
+	options: { agyBin?: string | null } = {},
+): Promise<number> {
 	const sessions = await store.listSessions(100);
 	const localAgy = sessions.filter((s) => s.agent === "agy" && s.host === host && s.id.startsWith("agy:"));
 	const known = new Map<string, string>();
 	const channelsBySession = new Map<string, string[] | null>();
+	const stateBySession = new Map<string, AgySessionState>();
 	for (const s of localAgy) {
 		known.set(s.id, s.id.slice("agy:".length));
 		channelsBySession.set(s.id, s.channels ?? null);
@@ -1087,7 +1301,11 @@ export async function runAgySidecarTick(
 		for (const file of files) {
 			if (!file.startsWith("session-") || !file.endsWith(".json")) continue;
 			const st = readJsonSafe<AgySessionState>(join(agyStateDir(stateDir), file));
-			if (st && Date.now() - st.updatedAt < 6 * 60 * 60 * 1000) {
+			if (!st) continue;
+			stateBySession.set(st.sessionId, st);
+			// Skip dead CLI processes so exited subagents do not keep polling forever
+			if (st.agyPid && !pidAlive(st.agyPid)) continue;
+			if (Date.now() - st.updatedAt < WATCH_CLI_IDLE_MS) {
 				known.set(st.sessionId, st.conversationId);
 			}
 		}
@@ -1095,12 +1313,14 @@ export async function runAgySidecarTick(
 		// ignore missing dir
 	}
 
-	if (known.size === 0) return;
+	if (known.size === 0) return 0;
 	// Materialize due scheduled messages ONCE per sidecar tick, not once per session.
 	await store.materializeDue();
 
+	const agyBin = options.agyBin ?? null;
 	for (const [sessionId, conversationId] of known.entries()) {
 		if (shouldStop()) break;
+		const st = stateBySession.get(sessionId);
 		await store.initCursor(AGY_READER, sessionId);
 		const rows = await store.poll(AGY_READER, sessionId, 10, { materialize: false });
 		const toQueue: MessageRow[] = [];
@@ -1112,19 +1332,33 @@ export async function runAgySidecarTick(
 				if (isSteer) {
 					queuePendingMessages(conversationId, [row], stateDir, sessionId, "steer");
 				}
-				const res = deliverViaAgentApiWithResult(agentApi, conversationId, row);
+				const lsAddr = st?.lsAddress?.trim() || process.env.ANTIGRAVITY_LS_ADDRESS?.trim() || "";
+				const pushEnv = lsAddr ? { ...process.env, ANTIGRAVITY_LS_ADDRESS: lsAddr } : process.env;
+				// Use agentapi when we have an LS address (or when no agyBin fallback was supplied, e.g. App sidecar / tests).
+				const preferAgentApi = Boolean(agentApi && (lsAddr || !agyBin));
+				let transport = preferAgentApi ? "agentapi-sidecar" : "agy-cli-sidecar";
+				let res = preferAgentApi
+					? deliverViaAgentApiWithResult(agentApi!, conversationId, row, pushEnv)
+					: agyBin
+						? await deliverViaAgyCliWithResult(agyBin, conversationId, row, process.env, st?.cwd)
+						: { ok: false, error: "no push transport available" };
+				if (!res.ok && preferAgentApi && agyBin) {
+					// Fall back to `agy --resume` if agentapi LS closed/unavailable
+					transport = "agy-cli-sidecar";
+					res = await deliverViaAgyCliWithResult(agyBin, conversationId, row, process.env, st?.cwd);
+				}
 				if (res.ok) {
 					if (isSteer) {
 						removeSpoolMessage(agyStateDir(stateDir), "steer", conversationId, row.id);
 					}
 					logAgyDebug(
 						stateDir,
-						`delivered msg=#${row.id} conv=${conversationId.slice(0, 8)} transport=agentapi-sidecar`,
+						`delivered msg=#${row.id} conv=${conversationId.slice(0, 8)} transport=${transport}`,
 					);
 				} else {
 					logAgyDebug(
 						stateDir,
-						`deliver-failed msg=#${row.id} conv=${conversationId.slice(0, 8)} transport=agentapi-sidecar err=${res.error ?? "unknown"}`,
+						`deliver-failed msg=#${row.id} conv=${conversationId.slice(0, 8)} transport=${transport} err=${res.error ?? "unknown"}`,
 					);
 					if (!isSteer) toQueue.push(row);
 				}
@@ -1136,28 +1370,37 @@ export async function runAgySidecarTick(
 			queuePendingMessages(conversationId, toQueue, stateDir, sessionId);
 		}
 	}
+	return known.size;
 }
 
 /**
- * Antigravity App global sidecar (`~/.gemini/config/sidecars/peer-bus/sidecar.json`).
+ * Single per-machine push sidecar for both Antigravity App (`sidecar.json`) AND
+ * `agy` CLI sessions (`--idle-exit`).
  *
- * Uses a single store connection to watch every live local `agy:<conversationId>`
- * session on this host and push direct messages immediately via `agentapi send-message`.
+ * Uses ONE store connection / Postgres pool to watch every live local `agy:<conversationId>`
+ * session on this host, calling `materializeDue()` once per tick and delivering via
+ * `agentapi send-message` or `agy --resume`.
  */
 export async function runAgySidecar(
 	storeConfig: StoreConfig = {},
 	stateDir = STATE_DIR,
+	options: { idleExitMs?: number } = {},
 ): Promise<number> {
 	const agentApi = findAgentApiBinary();
-	if (!agentApi) throw new Error("agy-sidecar: agentapi binary not found on PATH");
+	const agyBin = findAgyBinary();
+	if (!agentApi && !agyBin) {
+		throw new Error("agy-sidecar: neither agentapi nor agy binary found on PATH");
+	}
 
 	const pidFile = join(agyStateDir(stateDir), "sidecar.pid");
-	mkdirSync(agyStateDir(stateDir), { recursive: true, mode: 0o700 });
-	writeFileSync(pidFile, `${process.pid}\n`, { encoding: "utf8", mode: 0o600 });
+	if (!acquirePidFile(pidFile)) {
+		return 0;
+	}
 
 	const host = localHost();
 	const store = createStore(storeConfig);
 	const pushBroadcasts = pushBroadcastsEnabled();
+	const idleExitMs = options.idleExitMs ?? 0;
 
 	let stopping = false;
 	const stop = () => {
@@ -1169,12 +1412,37 @@ export async function runAgySidecar(
 	try {
 		await store.migrate();
 
+		let lastActiveAt = Date.now();
+		let lastGcAt = 0;
+
 		while (!stopping) {
+			const now = Date.now();
+			if (now - lastGcAt >= AGY_STATE_GC_MS) {
+				lastGcAt = now;
+				cleanupStaleAgyState(stateDir);
+			}
 			if (!isQuiet()) {
 				try {
-					await runAgySidecarTick(store, agentApi, host, stateDir, pushBroadcasts, () => stopping);
-				} catch {
-					// transient store error; retry next poll
+					const activeCount = await runAgySidecarTick(
+						store,
+						agentApi,
+						host,
+						stateDir,
+						pushBroadcasts,
+						() => stopping,
+						{ agyBin },
+					);
+					if (activeCount > 0) {
+						lastActiveAt = Date.now();
+					} else if (idleExitMs > 0 && Date.now() - lastActiveAt >= idleExitMs) {
+						logAgyDebug(stateDir, `sidecar-idle-exit after=${Math.round(idleExitMs / 1000)}s`);
+						break;
+					}
+				} catch (error) {
+					logAgyDebug(
+						stateDir,
+						`sidecar-tick-error err=${error instanceof Error ? error.message : String(error)}`,
+					);
 				}
 			}
 			await sleep(WATCH_POLL_MS);

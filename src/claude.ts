@@ -576,7 +576,10 @@ export async function handleClaudeHookEvent(
 	const ownsStore = !options.store;
 	const store = options.store ?? createStore(options.storeConfig ?? {});
 	try {
-		await store.migrate();
+		// On Postgres, avoid running schema checks/DDL on hot-path hooks; SessionStart (and local sqlite/md) still ensures readiness.
+		if (store.kind !== "postgres" || eventName === "SessionStart") {
+			await store.migrate();
+		}
 
 		const existingState = readJsonSafe<ClaudeSessionState>(sessionStatePath(sessionId, stateDir));
 		const currentLabel = existingState?.label ?? null;

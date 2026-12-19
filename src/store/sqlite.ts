@@ -527,66 +527,70 @@ export class SqliteBusStore implements BusStore {
 	}
 
 	async heartbeat(me: Identity, options: HeartbeatOptions = {}): Promise<void> {
-		const now = new Date().toISOString();
-		const prev = this.db.prepare<{ status: string }>("SELECT status FROM sessions WHERE id = ?1").get(me.id);
-		const nextStatus = options.status ?? prev?.status ?? "idle";
-		this.db
-			.prepare(
-				`INSERT INTO sessions (id, name, host, agent, cwd, model, pid, label, activity, status, version, started_at, last_seen)
-				 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, COALESCE(?10, 'idle'), ?11, ?12, ?12)
-				 ON CONFLICT (id) DO UPDATE SET
-				   name      = excluded.name,
-				   host      = excluded.host,
-				   agent     = COALESCE(?4, sessions.agent),
-				   cwd       = excluded.cwd,
-				   model     = excluded.model,
-				   pid       = excluded.pid,
-				   label     = COALESCE(?8, sessions.label),
-				   activity  = COALESCE(?9, sessions.activity),
-				   status    = COALESCE(?10, sessions.status),
-				   version   = COALESCE(?11, sessions.version),
-				   last_seen = ?12`,
-			)
-			.run(
-				me.id,
-				me.name,
-				me.host,
-				me.agent ?? null,
-				me.cwd ?? null,
-				me.model ?? null,
-				me.pid ?? null,
-				options.label ?? null,
-				options.activity ?? null,
-				options.status ?? null,
-				options.version ?? null,
-				now,
-			);
-		if (!prev || prev.status !== nextStatus) {
-			this.emitEventSync({
-				ts: now,
-				type: "session.status_changed",
-				entityId: me.id,
-				actor: { id: me.id, name: me.name },
-				payload: { previous_status: prev?.status ?? null, status: nextStatus, agent: me.agent ?? null },
-			});
-		}
+		this.runImmediateSync(() => {
+			const now = new Date().toISOString();
+			const prev = this.db.prepare<{ status: string }>("SELECT status FROM sessions WHERE id = ?1").get(me.id);
+			const nextStatus = options.status ?? prev?.status ?? "idle";
+			this.db
+				.prepare(
+					`INSERT INTO sessions (id, name, host, agent, cwd, model, pid, label, activity, status, version, started_at, last_seen)
+					 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, COALESCE(?10, 'idle'), ?11, ?12, ?12)
+					 ON CONFLICT (id) DO UPDATE SET
+					   name      = excluded.name,
+					   host      = excluded.host,
+					   agent     = COALESCE(?4, sessions.agent),
+					   cwd       = excluded.cwd,
+					   model     = excluded.model,
+					   pid       = excluded.pid,
+					   label     = COALESCE(?8, sessions.label),
+					   activity  = COALESCE(?9, sessions.activity),
+					   status    = COALESCE(?10, sessions.status),
+					   version   = COALESCE(?11, sessions.version),
+					   last_seen = ?12`,
+				)
+				.run(
+					me.id,
+					me.name,
+					me.host,
+					me.agent ?? null,
+					me.cwd ?? null,
+					me.model ?? null,
+					me.pid ?? null,
+					options.label ?? null,
+					options.activity ?? null,
+					options.status ?? null,
+					options.version ?? null,
+					now,
+				);
+			if (!prev || prev.status !== nextStatus) {
+				this.emitEventSync({
+					ts: now,
+					type: "session.status_changed",
+					entityId: me.id,
+					actor: { id: me.id, name: me.name },
+					payload: { previous_status: prev?.status ?? null, status: nextStatus, agent: me.agent ?? null },
+				});
+			}
+		});
 	}
 
 	async setStatus(id: string, status: string): Promise<void> {
-		const now = new Date().toISOString();
-		const prev = this.db.prepare<{ status: string; name: string }>("SELECT status, name FROM sessions WHERE id = ?1").get(id);
-		this.db
-			.prepare("UPDATE sessions SET status = ?2, last_seen = ?3 WHERE id = ?1")
-			.run(id, status, now);
-		if (prev && prev.status !== status) {
-			this.emitEventSync({
-				ts: now,
-				type: "session.status_changed",
-				entityId: id,
-				actor: { id, name: prev.name },
-				payload: { previous_status: prev.status, status },
-			});
-		}
+		this.runImmediateSync(() => {
+			const now = new Date().toISOString();
+			const prev = this.db.prepare<{ status: string; name: string }>("SELECT status, name FROM sessions WHERE id = ?1").get(id);
+			this.db
+				.prepare("UPDATE sessions SET status = ?2, last_seen = ?3 WHERE id = ?1")
+				.run(id, status, now);
+			if (prev && prev.status !== status) {
+				this.emitEventSync({
+					ts: now,
+					type: "session.status_changed",
+					entityId: id,
+					actor: { id, name: prev.name },
+					payload: { previous_status: prev.status, status },
+				});
+			}
+		});
 	}
 
 	async setSessionChannels(sessionId: string, channels: string[] | null): Promise<void> {
@@ -898,29 +902,36 @@ export class SqliteBusStore implements BusStore {
 		if (options.materialize !== false) {
 			await this.materializeDue(options.nowMs);
 		}
-		const cursor = this.db
-			.prepare<{ last_id: number }>("SELECT last_id FROM cursors WHERE reader = ?1 AND session_id = ?2")
-			.get(reader, sessionId);
-		const last = Number(cursor?.last_id ?? 0);
-		const rows = this.db
-			.prepare<RawMessageRow>(
-				`SELECT id, ts, from_id, from_name, to_id, kind, text, reply_to, channel, thread_id, labels, meta
-				   FROM messages WHERE id > ?1 ORDER BY id ASC LIMIT ?2`,
-			)
-			.all(last, limit)
-			.map(toMessageRow);
-		const newest = rows.length ? rows[rows.length - 1]!.id : last;
-		if (newest > last) {
-			this.db
-				.prepare(
-					`INSERT INTO cursors (reader, session_id, last_id, updated_at)
-					 VALUES (?1, ?2, ?3, ?4)
-					 ON CONFLICT (reader, session_id) DO UPDATE SET last_id = ?3, updated_at = ?4`,
+		const { rows, subs } = this.runImmediateSync(() => {
+			const cursor = this.db
+				.prepare<{ last_id: number }>("SELECT last_id FROM cursors WHERE reader = ?1 AND session_id = ?2")
+				.get(reader, sessionId);
+			const last = Number(cursor?.last_id ?? 0);
+			const fetched = this.db
+				.prepare<RawMessageRow>(
+					`SELECT id, ts, from_id, from_name, to_id, kind, text, reply_to, channel, thread_id, labels, meta
+					   FROM messages WHERE id > ?1 ORDER BY id ASC LIMIT ?2`,
 				)
-				.run(reader, sessionId, newest, canonicalIso());
-		}
+				.all(last, limit)
+				.map(toMessageRow);
+			const newest = fetched.length ? fetched[fetched.length - 1]!.id : last;
+			if (newest > last) {
+				this.db
+					.prepare(
+						`INSERT INTO cursors (reader, session_id, last_id, updated_at)
+						 VALUES (?1, ?2, ?3, ?4)
+						 ON CONFLICT (reader, session_id) DO UPDATE
+						   SET last_id = MAX(cursors.last_id, excluded.last_id),
+						       updated_at = excluded.updated_at`,
+					)
+					.run(reader, sessionId, newest, canonicalIso());
+			}
+			return {
+				rows: fetched,
+				subs: options.all ? null : this.getSessionChannelsSync(sessionId),
+			};
+		});
 		if (options.all) return rows;
-		const subs = this.getSessionChannelsSync(sessionId);
 		return rows.filter(
 			(row) =>
 				row.from_id !== sessionId &&
@@ -1970,28 +1981,23 @@ export class SqliteBusStore implements BusStore {
 	}
 
 	async sweepSessions(): Promise<number> {
-		const rows = this.db
-			.prepare<RawSessionRow>(
-				`SELECT id, name, host, agent, cwd, model, label, activity, status, pid, version, started_at, last_seen
-				   FROM sessions`,
-			)
-			.all();
-		const now = Date.now();
-		const gone = rows.map((row) => toSessionRow(row, now)).filter((row) => !alive(row));
-		if (gone.length === 0) return 0;
-		const del = this.db.prepare("DELETE FROM sessions WHERE id = ?1");
-		this.db.exec("BEGIN");
-		try {
+		return this.runImmediateSync(() => {
+			const rows = this.db
+				.prepare<RawSessionRow>(
+					`SELECT id, name, host, agent, cwd, model, label, activity, status, pid, version, started_at, last_seen, meta
+					   FROM sessions`,
+				)
+				.all();
+			const now = Date.now();
+			const gone = rows.map((row) => toSessionRow(row, now)).filter((row) => !alive(row));
+			if (gone.length === 0) return 0;
+			const del = this.db.prepare("DELETE FROM sessions WHERE id = ?1");
 			let removed = 0;
 			for (const row of gone) {
 				removed += Number(del.run(row.id).changes ?? 0);
 			}
-			this.db.exec("COMMIT");
 			return removed;
-		} catch (error) {
-			this.db.exec("ROLLBACK");
-			throw error;
-		}
+		});
 	}
 
 	async stats(): Promise<BusStats> {

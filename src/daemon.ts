@@ -111,23 +111,40 @@ async function cycles(): Promise<void> {
 
 function attach(socket: Socket): void {
 	let conn: AttachedSession | null = null;
+	let closed = false;
+	// Serialize frames per socket so pipelined `hello` + follow-up frames never race
+	let frameQueue: Promise<void> = Promise.resolve();
 	socket.on(
 		"data",
 		lineSplitter((line) => {
-			void (async () => {
-				let message: ToDaemon;
-				try {
-					message = JSON.parse(line) as ToDaemon;
-				} catch {
-					return;
-				}
-				const res = await engine.dispatchFrame(socket, conn, message);
-				conn = res.conn;
-			})();
+			frameQueue = frameQueue
+				.then(async () => {
+					if (closed) return;
+					let message: ToDaemon;
+					try {
+						message = JSON.parse(line) as ToDaemon;
+					} catch {
+						return;
+					}
+					const res = await engine.dispatchFrame(socket, conn, message);
+					conn = res.conn;
+					if (res.close) closed = true;
+				})
+				.catch((error) => {
+					log(`socket frame error: ${error instanceof Error ? error.message : String(error)}`);
+				});
 		}),
 	);
-	socket.on("error", () => socket.destroy());
-	socket.on("close", () => engine.detach(conn, socket));
+	socket.on("error", () => {
+		closed = true;
+		socket.destroy();
+	});
+	socket.on("close", () => {
+		closed = true;
+		frameQueue = frameQueue.finally(() => {
+			engine.detach(conn, socket);
+		});
+	});
 }
 
 function alive(pid: number): boolean {

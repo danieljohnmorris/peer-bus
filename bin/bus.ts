@@ -560,7 +560,11 @@ async function main(argv: string[]): Promise<number> {
 		});
 	}
 	if (args.command === "agy-sidecar") {
-		return await runAgySidecar(storeConfig);
+		const idleExit = Boolean(args.flags["idle-exit"]);
+		const idleExitMs = idleExit
+			? Number(process.env.PEER_BUS_AGY_SIDECAR_IDLE_MS ?? 30 * 60 * 1000)
+			: 0;
+		return await runAgySidecar(storeConfig, undefined, { idleExitMs });
 	}
 	if (args.command === "claude-watch") {
 		const sessionId = flagString(args, "session") ?? process.env.CLAUDE_SESSION_ID ?? "";
