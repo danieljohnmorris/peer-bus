@@ -50,6 +50,7 @@ import {
 	sleep,
 	type Identity,
 	type MessageRow,
+	type SessionRow,
 	type StoreConfig,
 } from "./store/index.ts";
 
@@ -92,9 +93,49 @@ interface AgySessionState {
 	model: string | null;
 	agyPid?: number | null;
 	lsAddress?: string | null;
+	csrfToken?: string | null;
 	lastPrompt?: string;
 	label?: string | null;
 	updatedAt: number;
+}
+
+export interface AgyDaemonEndpoint {
+	pid: number;
+	address: string;
+	csrfToken: string;
+	subclientType?: string;
+	filePath: string;
+}
+
+export interface ResolvedAgyEndpoint {
+	address: string;
+	csrfToken?: string;
+	pid?: number;
+	source: "env" | "state" | "daemon-by-pid" | "daemon-active" | "daemon-presence" | "daemon-shared";
+}
+
+export interface AgySidecarTickState {
+	initializedSessions: Set<string>;
+	lastMessageId: number | null;
+	lastSessionsRefreshAt: number;
+	cachedSessions: SessionRow[];
+	lastMaterializeAt: number;
+	lastPresenceScanAt: number;
+	cachedPresenceByConv: Map<string, number>;
+	lastHeartbeatBySession: Map<string, number>;
+}
+
+export function createAgySidecarTickState(): AgySidecarTickState {
+	return {
+		initializedSessions: new Set<string>(),
+		lastMessageId: null,
+		lastSessionsRefreshAt: 0,
+		cachedSessions: [],
+		lastMaterializeAt: 0,
+		lastPresenceScanAt: 0,
+		cachedPresenceByConv: new Map<string, number>(),
+		lastHeartbeatBySession: new Map<string, number>(),
+	};
 }
 
 type PendingMessage = SpoolMessage;
@@ -115,8 +156,14 @@ const WATCH_BEAT_MS = clamp(Number(process.env.PEER_BUS_BEAT_MS ?? 20_000), 5000
 const WATCH_LIVENESS_MS = 15_000;
 const WATCH_CLI_IDLE_MS = clamp(Number(process.env.PEER_BUS_AGY_IDLE_MS ?? 2 * 60 * 60 * 1000), 60_000, 24 * 60 * 60 * 1000);
 const SIDECAR_IDLE_EXIT_MS = clamp(Number(process.env.PEER_BUS_AGY_SIDECAR_IDLE_MS ?? 30 * 60 * 1000), 60_000, 24 * 60 * 60 * 1000);
+const SIDECAR_SESSIONS_REFRESH_MS = 10_000;
+const SIDECAR_MATERIALIZE_MS = 10_000;
+const SIDECAR_BEAT_MS = 120_000;
+const SIDECAR_SUBAGENT_IDLE_MS = 5 * 60 * 1000;
+const SIDECAR_REBUILD_CHECK_MS = 30_000;
 const AGY_STATE_GC_MS = 60 * 60 * 1000;
 const AGY_STATE_TTL_MS = 24 * 60 * 60 * 1000;
+const ACTIVE_PID_BINDING_TTL_MS = 24 * 60 * 60 * 1000;
 const ACTIVE_BINDING_TTL_MS = 10 * 60 * 1000;
 const ACTIVE_FALLBACK_TTL_MS = 60 * 1000;
 
@@ -387,24 +434,268 @@ function readActiveAgyRegistry(stateDir = STATE_DIR): AgyActiveRegistry {
 	return { byPid: {}, byCwd };
 }
 
+export function isValidAgyConversationId(conversationId: string): boolean {
+	const trimmed = conversationId.trim();
+	return Boolean(trimmed && !trimmed.includes(":") && !/\s/.test(trimmed));
+}
+
+export function agyAppDataDirs(
+	homeDir = homedir(),
+	env: NodeJS.ProcessEnv = process.env,
+): string[] {
+	const dirs: string[] = [];
+	const pushUnique = (dir?: string | null) => {
+		const trimmed = dir?.trim();
+		if (!trimmed) return;
+		const resolved = resolve(trimmed);
+		if (!dirs.includes(resolved)) dirs.push(resolved);
+	};
+	pushUnique(env.ANTIGRAVITY_APP_DATA_DIR);
+	pushUnique(join(homeDir, ".gemini", "antigravity-cli"));
+	pushUnique(join(homeDir, ".gemini", "antigravity"));
+	return dirs;
+}
+
+export function hasPresenceLock(
+	conversationId: string,
+	homeDir = homedir(),
+	env: NodeJS.ProcessEnv = process.env,
+): boolean {
+	if (!isValidAgyConversationId(conversationId)) return false;
+	const lockName = `${conversationId.trim()}.lock`;
+	for (const appDir of agyAppDataDirs(homeDir, env)) {
+		if (existsSync(join(appDir, "presence", lockName))) return true;
+	}
+	return false;
+}
+
+/**
+ * Discover live Antigravity CLI / shared server embedded language servers from
+ * `~/.gemini/antigravity-cli/daemon/*.json` (`{ pid, httpPort, csrfToken }`).
+ */
+export function discoverAgyDaemons(
+	homeDir = homedir(),
+	env: NodeJS.ProcessEnv = process.env,
+	isPidAlive: (pid: number) => boolean = pidAlive,
+): Map<number, AgyDaemonEndpoint> {
+	const found = new Map<number, AgyDaemonEndpoint>();
+	for (const appDir of agyAppDataDirs(homeDir, env)) {
+		const daemonDir = join(appDir, "daemon");
+		if (!existsSync(daemonDir)) continue;
+		let files: string[];
+		try {
+			files = readdirSync(daemonDir);
+		} catch {
+			continue;
+		}
+		for (const file of files) {
+			if (!file.endsWith(".json")) continue;
+			const fullPath = join(daemonDir, file);
+			const raw = readJsonSafe<Record<string, unknown>>(fullPath);
+			if (!raw) continue;
+			const pid = Number(raw.pid);
+			const httpPort = Number(raw.httpPort);
+			const csrfToken = typeof raw.csrfToken === "string" ? raw.csrfToken.trim() : "";
+			if (!Number.isInteger(pid) || pid <= 0 || !isPidAlive(pid)) continue;
+			if (!Number.isInteger(httpPort) || httpPort <= 0 || httpPort > 65535) continue;
+			if (!csrfToken) continue;
+			found.set(pid, {
+				pid,
+				address: `127.0.0.1:${httpPort}`,
+				csrfToken,
+				subclientType: typeof raw.subclientType === "string" ? raw.subclientType : undefined,
+				filePath: fullPath,
+			});
+		}
+	}
+	return found;
+}
+
+/**
+ * Look up the live `agy` PID currently holding `~/.gemini/antigravity-cli/presence/<convId>.lock`.
+ * Used only as a cache-miss fallback during actual message delivery.
+ */
+export function findPresenceLockHolderPid(
+	conversationId: string,
+	homeDir = homedir(),
+	env: NodeJS.ProcessEnv = process.env,
+	isPidAlive: (pid: number) => boolean = pidAlive,
+): number | null {
+	if (process.platform === "win32" || !isValidAgyConversationId(conversationId)) return null;
+	const lockName = `${conversationId.trim()}.lock`;
+	for (const appDir of agyAppDataDirs(homeDir, env)) {
+		const lockPath = join(appDir, "presence", lockName);
+		if (!existsSync(lockPath)) continue;
+		const res = spawnSync("lsof", ["-nP", "-Fn", lockPath], {
+			encoding: "utf8",
+			timeout: 3_000,
+		});
+		if (res.status !== 0 || !res.stdout) continue;
+		for (const line of res.stdout.split(/\r?\n/)) {
+			if (!line.startsWith("p")) continue;
+			const pid = Number(line.slice(1));
+			if (Number.isInteger(pid) && pid > 0 && isPidAlive(pid)) {
+				return pid;
+			}
+		}
+	}
+	return null;
+}
+
+/**
+ * Batch-discover all open `presence/<convId>.lock` files held by live `agy` daemon PIDs
+ * in one targeted `lsof -nP -Fn -p <pids>` call (~150ms for ~16 PIDs).
+ */
+export function discoverLivePresenceLocks(
+	pids: Iterable<number>,
+	homeDir = homedir(),
+	env: NodeJS.ProcessEnv = process.env,
+): Map<string, number> {
+	const result = new Map<string, number>();
+	if (process.platform === "win32") return result;
+	const validPids = Array.from(new Set(Array.from(pids).filter((p) => Number.isInteger(p) && p > 0)));
+	if (validPids.length === 0) return result;
+	const presencePrefixes = agyAppDataDirs(homeDir, env).map((d) => `${join(d, "presence")}/`);
+	if (presencePrefixes.length === 0) return result;
+
+	const res = spawnSync("lsof", ["-nP", "-Fn", "-p", validPids.join(",")], {
+		encoding: "utf8",
+		timeout: 3_000,
+	});
+	if (!res.stdout) return result;
+	let currentPid: number | null = null;
+	for (const line of res.stdout.split(/\r?\n/)) {
+		if (line.startsWith("p")) {
+			const parsed = Number(line.slice(1));
+			currentPid = Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+			continue;
+		}
+		if (!currentPid || !line.startsWith("n")) continue;
+		const path = line.slice(1);
+		if (!path.endsWith(".lock")) continue;
+		for (const prefix of presencePrefixes) {
+			if (!path.startsWith(prefix)) continue;
+			const base = basename(path);
+			const convId = base.slice(0, -".lock".length);
+			if (isValidAgyConversationId(convId)) {
+				result.set(convId, currentPid);
+			}
+			break;
+		}
+	}
+	return result;
+}
+
+export function resolveLiveAgyDaemonEndpoint(
+	conversationId: string,
+	st: AgySessionState | undefined,
+	activeRegistry: AgyActiveRegistry,
+	daemons: Map<number, AgyDaemonEndpoint>,
+	options: {
+		homeDir?: string;
+		env?: NodeJS.ProcessEnv;
+		isPidAlive?: (pid: number) => boolean;
+		findLockHolder?: (convId: string) => number | null;
+	} = {},
+): ResolvedAgyEndpoint | null {
+	const homeDir = options.homeDir ?? homedir();
+	const env = options.env ?? process.env;
+	const aliveCheck = options.isPidAlive ?? pidAlive;
+	const lockHolderLookup =
+		options.findLockHolder ?? ((id) => findPresenceLockHolderPid(id, homeDir, env, aliveCheck));
+
+	// 1. Exact live match from active.json byPid for this conversationId (self-heals stale session-*.json agyPid)
+	for (const binding of Object.values(activeRegistry.byPid)) {
+		if (!binding || binding.conversationId !== conversationId) continue;
+		const pid = binding.agyPid ?? null;
+		if (!pid || !aliveCheck(pid)) continue;
+		const daemon = daemons.get(pid);
+		if (daemon) {
+			return { address: daemon.address, csrfToken: daemon.csrfToken, pid: daemon.pid, source: "daemon-active" };
+		}
+	}
+
+	// 2. Live session-*.json agyPid in discovered daemons (also covers subagents inside a live agy process)
+	if (st?.agyPid && aliveCheck(st.agyPid)) {
+		const daemon = daemons.get(st.agyPid);
+		if (daemon) {
+			const currentPidBinding = activeRegistry.byPid[String(st.agyPid)];
+			const ownsDifferentRoot =
+				currentPidBinding &&
+				currentPidBinding.conversationId !== conversationId &&
+				hasPresenceLock(conversationId, homeDir, env);
+			if (!ownsDifferentRoot) {
+				return { address: daemon.address, csrfToken: daemon.csrfToken, pid: daemon.pid, source: "daemon-by-pid" };
+			}
+		}
+	}
+
+	// 3. Kernel lock holder lookup on ~/.gemini/antigravity-cli/presence/<convId>.lock (cache-miss self-heal)
+	if (daemons.size > 0 && hasPresenceLock(conversationId, homeDir, env)) {
+		const holderPid = lockHolderLookup(conversationId);
+		if (holderPid) {
+			const daemon = daemons.get(holderPid);
+			if (daemon) {
+				return { address: daemon.address, csrfToken: daemon.csrfToken, pid: daemon.pid, source: "daemon-presence" };
+			}
+		}
+	}
+
+	// 4. Shared `agy server` daemon (subclientType === "server")
+	for (const daemon of daemons.values()) {
+		if (daemon.subclientType === "server") {
+			return { address: daemon.address, csrfToken: daemon.csrfToken, pid: daemon.pid, source: "daemon-shared" };
+		}
+	}
+
+	// 5. Explicit LS address recorded in session state or Antigravity App sidecar env
+	const stateAddr = st?.lsAddress?.trim();
+	if (stateAddr) {
+		return {
+			address: stateAddr,
+			csrfToken: st?.csrfToken?.trim() || env.ANTIGRAVITY_CSRF_TOKEN?.trim() || undefined,
+			source: "state",
+		};
+	}
+	const envAddr = env.ANTIGRAVITY_LS_ADDRESS?.trim();
+	if (envAddr) {
+		return {
+			address: envAddr,
+			csrfToken: env.ANTIGRAVITY_CSRF_TOKEN?.trim() || undefined,
+			source: "env",
+		};
+	}
+	return null;
+}
+
 /**
  * Record the active agy conversation by enclosing `agyPid` AND workspace `cwd` so
  * `peer-bus mcp --agent agy --hook-managed` binds to its exact conversation without
  * cross-session hijacking when multiple `agy` sessions share the same directory.
  */
-export function writeActiveAgyBinding(binding: AgyActiveBinding, stateDir = STATE_DIR): void {
+export function writeActiveAgyBinding(
+	binding: AgyActiveBinding,
+	stateDir = STATE_DIR,
+	options: { homeDir?: string; env?: NodeJS.ProcessEnv } = {},
+): void {
 	const dir = agyStateDir(stateDir);
 	const filePath = join(dir, "active.json");
 	const existing = readActiveAgyRegistry(stateDir);
 	const normalizedCwd = resolve(binding.cwd);
 	const now = Date.now();
+	const homeDir = options.homeDir ?? homedir();
+	const env = options.env ?? process.env;
 
 	const nextByPid: Record<string, AgyActiveBinding> = {};
 	for (const [k, entry] of Object.entries(existing.byPid)) {
 		if (!entry || typeof entry.updatedAt !== "number") continue;
-		if (now - entry.updatedAt >= AGY_STATE_TTL_MS) continue;
 		const p = Number(k);
-		if (Number.isInteger(p) && p > 0 && !pidAlive(p)) continue;
+		// Keep live agy PIDs indefinitely (multi-day idle terminals stay bound); only prune dead PIDs
+		if (Number.isInteger(p) && p > 0) {
+			if (!pidAlive(p)) continue;
+		} else if (now - entry.updatedAt >= AGY_STATE_TTL_MS) {
+			continue;
+		}
 		nextByPid[k] = entry;
 	}
 
@@ -416,7 +707,17 @@ export function writeActiveAgyBinding(binding: AgyActiveBinding, stateDir = STAT
 	}
 
 	const clean: AgyActiveBinding = { ...binding, cwd: normalizedCwd };
+	// Do not let an ephemeral subagent (no presence lock) hijack its parent's root byPid/byCwd binding
 	if (clean.agyPid && Number.isInteger(clean.agyPid) && clean.agyPid > 0) {
+		const prevForPid = nextByPid[String(clean.agyPid)];
+		if (
+			prevForPid &&
+			prevForPid.conversationId !== clean.conversationId &&
+			hasPresenceLock(prevForPid.conversationId, homeDir, env) &&
+			!hasPresenceLock(clean.conversationId, homeDir, env)
+		) {
+			return;
+		}
 		nextByPid[String(clean.agyPid)] = clean;
 	}
 	nextByCwd[normalizedCwd] = clean;
@@ -431,9 +732,11 @@ export function resolveActiveAgySession(
 		startPid?: number;
 		processTable?: Map<number, ProcessEntry>;
 		host?: string;
+		homeDir?: string;
 	} = {},
 ): Identity | null {
 	const host = options.host ?? localHost();
+	const homeDir = options.homeDir ?? homedir();
 	const envConvId = env.ANTIGRAVITY_CONVERSATION_ID?.trim();
 	if (envConvId) {
 		return agySessionIdentity(envConvId, cwd, env.PEER_BUS_MODEL ?? null, host);
@@ -441,11 +744,11 @@ export function resolveActiveAgySession(
 	const registry = readActiveAgyRegistry(stateDir);
 	const now = Date.now();
 
-	// 1. Primary: exact ancestor PID binding (prevents same-cwd multi-session hijacking)
+	// 1. Primary: exact ancestor PID binding (valid for the full lifetime of the enclosing agy process)
 	const ancestors = collectAncestorPids(options.startPid ?? process.pid, options.processTable);
 	for (const ancPid of ancestors) {
 		const hit = registry.byPid[String(ancPid)];
-		if (hit && now - hit.updatedAt <= ACTIVE_BINDING_TTL_MS) {
+		if (hit) {
 			return {
 				id: hit.sessionId,
 				name: hit.sessionName,
@@ -458,12 +761,60 @@ export function resolveActiveAgySession(
 		}
 	}
 
+	// 1b. Secondary ancestor PID recovery: scan session-*.json for this live ancestor PID
+	//     (prefers root conversation with a presence lock over subagents)
+	if (ancestors.length > 0) {
+		const ancSet = new Set(ancestors);
+		try {
+			let best: AgySessionState | null = null;
+			let bestHasPresence = false;
+			for (const file of readdirSync(agyStateDir(stateDir))) {
+				if (!file.startsWith("session-") || !file.endsWith(".json")) continue;
+				const st = readJsonSafe<AgySessionState>(join(agyStateDir(stateDir), file));
+				if (!st || !st.agyPid || !ancSet.has(st.agyPid)) continue;
+				const presence = hasPresenceLock(st.conversationId, homeDir, env);
+				if (
+					!best ||
+					(presence && !bestHasPresence) ||
+					(presence === bestHasPresence && st.updatedAt > best.updatedAt)
+				) {
+					best = st;
+					bestHasPresence = presence;
+				}
+			}
+			if (best) {
+				return {
+					id: best.sessionId,
+					name: best.sessionName,
+					host,
+					agent: "agy",
+					cwd: best.cwd,
+					model: best.model,
+					pid: best.agyPid ?? null,
+				};
+			}
+		} catch {
+			// ignore missing state dir
+		}
+
+		// 1c. Kernel presence-lock recovery for enclosing agy PID (survives state deletion / multi-day idle)
+		const agyAncPid = findAgyAncestorPid(options.startPid ?? process.pid, options.processTable);
+		if (agyAncPid && !options.processTable) {
+			const livePresence = discoverLivePresenceLocks([agyAncPid], homeDir, env);
+			for (const [convId, holderPid] of livePresence.entries()) {
+				if (holderPid === agyAncPid) {
+					return agySessionIdentity(convId, cwd, env.PEER_BUS_MODEL ?? null, host, agyAncPid);
+				}
+			}
+		}
+	}
+
 	const normalizedCwd = resolve(cwd);
 	const liveSameCwd = Object.values(registry.byPid).filter(
 		(b) =>
 			b &&
 			b.cwd === normalizedCwd &&
-			now - b.updatedAt <= ACTIVE_BINDING_TTL_MS &&
+			now - b.updatedAt <= ACTIVE_PID_BINDING_TTL_MS &&
 			b.agyPid !== null &&
 			b.agyPid !== undefined &&
 			pidAlive(b.agyPid),
@@ -785,13 +1136,18 @@ function deliverViaAgentApiWithResult(
 	conversationId: string,
 	row: MessageRow,
 	env: NodeJS.ProcessEnv = process.env,
+	extraPrefixArgs: string[] = [],
 ): { ok: boolean; error?: string } {
 	const { title, content } = formatPushMessage(row);
-	const res = spawnSync(agentApiBin, ["send-message", `--title=${title}`, conversationId, content], {
-		env,
-		encoding: "utf8",
-		timeout: 15_000,
-	});
+	const res = spawnSync(
+		agentApiBin,
+		[...extraPrefixArgs, "send-message", `--title=${title}`, conversationId, content],
+		{
+			env,
+			encoding: "utf8",
+			timeout: 15_000,
+		},
+	);
 	if (res.status === 0) return { ok: true };
 	const detail = (res.stderr || res.stdout || res.error?.message || `exit ${res.status ?? "null"}`)
 		.replace(/\s+/g, " ")
@@ -820,7 +1176,7 @@ async function deliverViaAgyCliWithResult(
 	return await new Promise<{ ok: boolean; error?: string }>((resolveDeliver) => {
 		const validCwd = cwd && existsSync(cwd) ? cwd : undefined;
 		const child = spawn(agyBin, ["--resume", conversationId, "-p", content], {
-			env,
+			env: { ...env, PEER_BUS_AGY_PUSH_CHILD: "1" },
 			...(validCwd ? { cwd: validCwd } : {}),
 			stdio: ["ignore", "ignore", "pipe"],
 		});
@@ -940,6 +1296,7 @@ export async function handleAgyHookPayload(
 		spawnWatcher?: boolean;
 		startPid?: number;
 		processTable?: Map<number, ProcessEntry>;
+		homeDir?: string;
 	} = {},
 ): Promise<Record<string, unknown>> {
 	if (isDisabled()) return {};
@@ -947,10 +1304,11 @@ export async function handleAgyHookPayload(
 	if (!conversationId) return {};
 
 	const stateDir = options.stateDir ?? STATE_DIR;
+	const homeDir = options.homeDir ?? homedir();
 	const sessionStatePath = join(agyStateDir(stateDir), `session-${safeId(conversationId)}.json`);
 	const prevState = readJsonSafe<AgySessionState>(sessionStatePath);
 
-	const geminiConfigDir = resolve(join(homedir(), ".gemini", "config"));
+	const geminiConfigDir = resolve(join(homeDir, ".gemini", "config"));
 	const rawPayloadCwd = payload.cwd?.trim() || "";
 	const workspaceCwd = payload.workspacePaths?.[0]?.trim() || "";
 	// Never let hooks.json's own `~/.gemini/config` working dir overwrite a conversation's real workspace cwd
@@ -965,11 +1323,17 @@ export async function handleAgyHookPayload(
 		isHooksConfigDir && prevState?.cwd && resolve(prevState.cwd) !== geminiConfigDir
 			? prevState.cwd
 			: payloadCwd || prevState?.cwd || "";
-	const cwd = rawCwd || homedir();
+	const cwd = rawCwd || homeDir;
 	const model = payload.modelName?.trim() || prevState?.model || null;
 	const event = payload.hookEventName?.trim() || "";
-	const agyPid = findAgyAncestorPid(options.startPid ?? process.pid, options.processTable) ?? prevState?.agyPid ?? null;
+	const isPushChild = process.env.PEER_BUS_AGY_PUSH_CHILD === "1";
+	const detectedPid = findAgyAncestorPid(options.startPid ?? process.pid, options.processTable);
+	// Never let an ephemeral fallback `agy --resume` child clobber a live interactive agyPid
+	const agyPid = isPushChild
+		? (prevState?.agyPid ?? null)
+		: (detectedPid ?? prevState?.agyPid ?? null);
 	const lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS?.trim() || prevState?.lsAddress || null;
+	const csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN?.trim() || prevState?.csrfToken || null;
 	const me = agySessionIdentity(conversationId, rawCwd || "agy", model, localHost(), agyPid);
 	me.cwd = cwd;
 
@@ -978,18 +1342,21 @@ export async function handleAgyHookPayload(
 		label = deriveLabelFromPrompt(payload.lastUserInput);
 	}
 
-	writeActiveAgyBinding(
-		{
-			conversationId,
-			sessionId: me.id,
-			sessionName: me.name,
-			cwd,
-			model: me.model ?? null,
-			agyPid,
-			updatedAt: Date.now(),
-		},
-		stateDir,
-	);
+	if (!isPushChild) {
+		writeActiveAgyBinding(
+			{
+				conversationId,
+				sessionId: me.id,
+				sessionName: me.name,
+				cwd,
+				model: me.model ?? null,
+				agyPid,
+				updatedAt: Date.now(),
+			},
+			stateDir,
+			{ homeDir },
+		);
+	}
 	writeJsonAtomic(sessionStatePath, {
 		conversationId,
 		sessionId: me.id,
@@ -998,6 +1365,7 @@ export async function handleAgyHookPayload(
 		model: me.model ?? null,
 		agyPid,
 		lsAddress,
+		csrfToken,
 		lastPrompt: payload.lastUserInput ?? prevState?.lastPrompt,
 		label,
 		updatedAt: Date.now(),
@@ -1241,18 +1609,43 @@ export async function runAgyWatch(
 					const toQueue: MessageRow[] = [];
 					const latestState = readJsonSafe<AgySessionState>(sessionStatePath);
 					const pushCwd = latestState?.cwd || options.cwd;
+					const daemons = discoverAgyDaemons();
+					const activeRegistry = readActiveAgyRegistry(stateDir);
 					for (const row of rows) {
 						if (row.from_id === me.id) continue;
 						if (shouldPushAgyMessage(row, me.id, subscribedChannels, pushBroadcasts)) {
-							const transport = useAgentApi && agentApi ? "agentapi" : "agy-cli";
+							const endpoint = resolveLiveAgyDaemonEndpoint(
+								conversationId,
+								latestState ?? undefined,
+								activeRegistry,
+								daemons,
+							);
+							const canUseAgentApi = Boolean(endpoint && (agentApi || agyBin));
+							const transport = canUseAgentApi
+								? endpoint!.source.startsWith("daemon")
+									? "agentapi-daemon"
+									: "agentapi"
+								: useAgentApi && agentApi
+									? "agentapi"
+									: "agy-cli";
 							const isSteer = row.kind === "steer";
 							if (isSteer) {
 								// Spool steer before pushing so an active mid-turn PreInvocation catches it immediately
 								queuePendingMessages(conversationId, [row], stateDir, me.id, "steer");
 							}
-							const res =
-								useAgentApi && agentApi
-									? deliverViaAgentApiWithResult(agentApi, conversationId, row)
+							const pushEnv: NodeJS.ProcessEnv = endpoint
+								? {
+										...process.env,
+										ANTIGRAVITY_LS_ADDRESS: endpoint.address,
+										...(endpoint.csrfToken ? { ANTIGRAVITY_CSRF_TOKEN: endpoint.csrfToken } : {}),
+									}
+								: process.env;
+							const res = canUseAgentApi
+								? agentApi
+									? deliverViaAgentApiWithResult(agentApi, conversationId, row, pushEnv)
+									: deliverViaAgentApiWithResult(agyBin!, conversationId, row, pushEnv, ["agentapi"])
+								: useAgentApi && agentApi
+									? deliverViaAgentApiWithResult(agentApi, conversationId, row, pushEnv)
 									: agyBin
 										? await deliverViaAgyCliWithResult(agyBin, conversationId, row, process.env, pushCwd)
 										: { ok: false, error: "no push transport available" };
@@ -1314,27 +1707,113 @@ export async function runAgySidecarTick(
 	stateDir: string,
 	pushBroadcasts: boolean,
 	shouldStop: () => boolean = () => false,
-	options: { agyBin?: string | null } = {},
+	options: {
+		agyBin?: string | null;
+		tickState?: AgySidecarTickState;
+		homeDir?: string;
+		env?: NodeJS.ProcessEnv;
+		daemons?: Map<number, AgyDaemonEndpoint>;
+		presenceByConv?: Map<string, number>;
+		isPidAlive?: (pid: number) => boolean;
+		findLockHolder?: (convId: string) => number | null;
+	} = {},
 ): Promise<number> {
-	const sessions = await store.listSessions(100);
-	const localAgy = sessions.filter((s) => s.agent === "agy" && s.host === host && s.id.startsWith("agy:"));
+	const now = Date.now();
+	const homeDir = options.homeDir ?? homedir();
+	const env = options.env ?? process.env;
+	const aliveCheck = options.isPidAlive ?? pidAlive;
+	const tickState = options.tickState;
+
+	let sessions: SessionRow[];
+	if (
+		tickState &&
+		tickState.cachedSessions.length > 0 &&
+		now - tickState.lastSessionsRefreshAt < SIDECAR_SESSIONS_REFRESH_MS
+	) {
+		sessions = tickState.cachedSessions;
+	} else {
+		sessions = await store.listSessions(100);
+		if (tickState) {
+			tickState.cachedSessions = sessions;
+			tickState.lastSessionsRefreshAt = now;
+		}
+	}
+
+	const activeRegistry = readActiveAgyRegistry(stateDir);
+	const daemons = options.daemons ?? discoverAgyDaemons(homeDir, env, aliveCheck);
+
+	// Periodically scan open presence/*.lock holders across live agy daemon PIDs so even
+	// multi-day-idle open terminals (absent from active.json) are discovered & delivered live.
+	let presenceByConv = new Map<string, number>();
+	if (options.presenceByConv) {
+		presenceByConv = options.presenceByConv;
+	} else if (tickState && daemons.size > 0 && options.daemons === undefined) {
+		if (now - tickState.lastPresenceScanAt >= SIDECAR_REBUILD_CHECK_MS || tickState.lastPresenceScanAt === 0) {
+			tickState.cachedPresenceByConv = discoverLivePresenceLocks(daemons.keys(), homeDir, env);
+			tickState.lastPresenceScanAt = now;
+		}
+		presenceByConv = tickState.cachedPresenceByConv;
+	}
+
+	// Track live root conversations by agyPid so we never skip a live session whose
+	// session-*.json agyPid was stale, and never waste queries polling old finished subagents.
+	const livePidByConv = new Map<string, number>();
+	const rootConvByPid = new Map<number, string>();
+	for (const [convId, pid] of presenceByConv.entries()) {
+		if (!aliveCheck(pid)) continue;
+		livePidByConv.set(convId, pid);
+		rootConvByPid.set(pid, convId);
+	}
+	for (const binding of Object.values(activeRegistry.byPid)) {
+		if (!binding || !binding.agyPid || !aliveCheck(binding.agyPid)) continue;
+		if (!livePidByConv.has(binding.conversationId)) {
+			livePidByConv.set(binding.conversationId, binding.agyPid);
+		}
+		if (!rootConvByPid.has(binding.agyPid) && hasPresenceLock(binding.conversationId, homeDir, env)) {
+			rootConvByPid.set(binding.agyPid, binding.conversationId);
+		}
+	}
+
+	const stateBySession = new Map<string, AgySessionState>();
+	const excludedSessions = new Set<string>();
 	const known = new Map<string, string>();
 	const channelsBySession = new Map<string, string[] | null>();
-	const stateBySession = new Map<string, AgySessionState>();
-	for (const s of localAgy) {
-		known.set(s.id, s.id.slice("agy:".length));
-		channelsBySession.set(s.id, s.channels ?? null);
+
+	// Every conversation currently holding a live presence lock on a running agy daemon is live
+	for (const convId of presenceByConv.keys()) {
+		known.set(`agy:${convId}`, convId);
 	}
+
 	try {
 		const files = readdirSync(agyStateDir(stateDir));
 		for (const file of files) {
 			if (!file.startsWith("session-") || !file.endsWith(".json")) continue;
 			const st = readJsonSafe<AgySessionState>(join(agyStateDir(stateDir), file));
-			if (!st) continue;
+			if (!st || !isValidAgyConversationId(st.conversationId)) continue;
 			stateBySession.set(st.sessionId, st);
-			// Skip dead CLI processes so exited subagents do not keep polling forever
-			if (st.agyPid && !pidAlive(st.agyPid)) continue;
-			if (Date.now() - st.updatedAt < WATCH_CLI_IDLE_MS) {
+
+			const livePid = livePidByConv.get(st.conversationId);
+			if (livePid) {
+				known.set(st.sessionId, st.conversationId);
+				continue;
+			}
+			// Skip dead CLI processes so exited runs do not keep polling forever
+			if (st.agyPid && !aliveCheck(st.agyPid)) {
+				excludedSessions.add(st.sessionId);
+				continue;
+			}
+			// Skip old finished subagents sharing a live parent agy PID
+			if (
+				st.agyPid &&
+				rootConvByPid.has(st.agyPid) &&
+				rootConvByPid.get(st.agyPid) !== st.conversationId &&
+				!hasPresenceLock(st.conversationId, homeDir, env) &&
+				now - st.updatedAt > SIDECAR_SUBAGENT_IDLE_MS
+			) {
+				excludedSessions.add(st.sessionId);
+				continue;
+			}
+			if (now - st.updatedAt < WATCH_CLI_IDLE_MS) {
 				known.set(st.sessionId, st.conversationId);
 			}
 		}
@@ -1342,15 +1821,137 @@ export async function runAgySidecarTick(
 		// ignore missing dir
 	}
 
+	const localAgy = sessions.filter((s) => s.agent === "agy" && s.host === host && s.id.startsWith("agy:"));
+	for (const s of localAgy) {
+		const convId = s.id.slice("agy:".length);
+		if (!isValidAgyConversationId(convId)) continue;
+		channelsBySession.set(s.id, s.channels ?? null);
+		if (excludedSessions.has(s.id)) continue;
+		if (known.has(s.id)) continue;
+		// For DB sessions without fresh local state, only watch if live or recently active
+		if (s.pid && !aliveCheck(s.pid)) continue;
+		const lastSeenMs = Date.parse(s.last_seen);
+		const isOldSubagent =
+			s.pid !== null &&
+			s.pid !== undefined &&
+			rootConvByPid.has(s.pid) &&
+			rootConvByPid.get(s.pid) !== convId &&
+			!hasPresenceLock(convId, homeDir, env) &&
+			Number.isFinite(lastSeenMs) &&
+			now - lastSeenMs > SIDECAR_SUBAGENT_IDLE_MS;
+		if (isOldSubagent) continue;
+		if (!env.ANTIGRAVITY_LS_ADDRESS && Number.isFinite(lastSeenMs) && now - lastSeenMs > WATCH_CLI_IDLE_MS) {
+			continue;
+		}
+		known.set(s.id, convId);
+	}
+
 	if (known.size === 0) return 0;
-	// Materialize due scheduled messages ONCE per sidecar tick, not once per session.
-	await store.materializeDue();
+
+	// Self-heal & keep live presence-locked agy terminals visible in bus.sessions
+	// (re-registers swept/mismatched-PID rows immediately, heartbeats every SIDECAR_BEAT_MS for remote hosts).
+	if (presenceByConv.size > 0) {
+		const sessionRowById = new Map(localAgy.map((s) => [s.id, s]));
+		let healedAny = false;
+		for (const [convId, holderPid] of presenceByConv.entries()) {
+			if (shouldStop()) break;
+			if (!aliveCheck(holderPid)) continue;
+			const sessionId = `agy:${convId}`;
+			const st = stateBySession.get(sessionId);
+			const activeHit = activeRegistry.byPid[String(holderPid)];
+			const dbRow = sessionRowById.get(sessionId);
+			const lastBeat = tickState?.lastHeartbeatBySession.get(sessionId) ?? 0;
+			const needsHeal = !dbRow || dbRow.pid !== holderPid || dbRow.status === "offline";
+			const needsRefresh = Boolean(tickState && now - lastBeat >= SIDECAR_BEAT_MS);
+			if (!needsHeal && !needsRefresh) continue;
+
+			const cwd = st?.cwd || (activeHit?.conversationId === convId ? activeHit.cwd : "") || homeDir;
+			const model = st?.model ?? (activeHit?.conversationId === convId ? activeHit.model : null) ?? dbRow?.model ?? null;
+			const label = st?.label ?? dbRow?.label ?? null;
+			const identity = agySessionIdentity(convId, cwd, model, host, holderPid);
+			if (st?.sessionName) identity.name = st.sessionName;
+			else if (activeHit?.conversationId === convId && activeHit.sessionName) identity.name = activeHit.sessionName;
+			else if (dbRow?.name) identity.name = dbRow.name;
+			try {
+				await store.heartbeat(
+					identity,
+					needsHeal
+						? { status: dbRow?.status === "working" && dbRow.pid === holderPid ? "working" : "idle", label: label ?? undefined }
+						: { label: label ?? undefined },
+				);
+				tickState?.lastHeartbeatBySession.set(sessionId, now);
+				healedAny = healedAny || needsHeal;
+				if (st && st.agyPid !== holderPid) {
+					writeJsonAtomic(join(agyStateDir(stateDir), `session-${safeId(convId)}.json`), {
+						...st,
+						agyPid: holderPid,
+						updatedAt: now,
+					} satisfies AgySessionState);
+				}
+			} catch {
+				// transient heartbeat error should not abort delivery tick
+			}
+		}
+		if (healedAny && tickState) {
+			tickState.lastSessionsRefreshAt = 0;
+		}
+	}
+
+	// Materialize due scheduled messages at most once per materialize interval (or every tick when stateless)
+	if (!tickState || now - tickState.lastMaterializeAt >= SIDECAR_MATERIALIZE_MS) {
+		await store.materializeDue();
+		if (tickState) tickState.lastMaterializeAt = now;
+	}
+
+	// Fast-path watermark: when running continuously in runAgySidecar, issue ONE cheap
+	// `listMessages(25)` check per tick and skip per-session `poll()` when nothing new arrived.
+	let sessionsToPoll: string[];
+	let nextWatermark: number | null = null;
+	if (tickState) {
+		const latest = await store.listMessages(25);
+		const maxId = latest[0]?.id ?? 0;
+		nextWatermark = maxId;
+
+		if (tickState.lastMessageId === null) {
+			sessionsToPoll = Array.from(known.keys());
+		} else {
+			const targets = new Set<string>();
+			for (const sid of known.keys()) {
+				if (!tickState.initializedSessions.has(sid)) targets.add(sid);
+			}
+			const newRows = latest.filter((r) => r.id > tickState.lastMessageId!);
+			if (newRows.length >= 25) {
+				for (const sid of known.keys()) targets.add(sid);
+			} else {
+				for (const row of newRows) {
+					if (row.to_id !== null) {
+						if (known.has(row.to_id)) targets.add(row.to_id);
+					} else {
+						for (const sid of known.keys()) {
+							if (row.from_id === sid) continue;
+							if (!row.channel || channelMatchesSubscription(row.channel, channelsBySession.get(sid))) {
+								targets.add(sid);
+							}
+						}
+					}
+				}
+			}
+			sessionsToPoll = Array.from(targets);
+		}
+	} else {
+		sessionsToPoll = Array.from(known.keys());
+	}
 
 	const agyBin = options.agyBin ?? null;
-	for (const [sessionId, conversationId] of known.entries()) {
+	for (const sessionId of sessionsToPoll) {
 		if (shouldStop()) break;
+		const conversationId = known.get(sessionId);
+		if (!conversationId) continue;
 		const st = stateBySession.get(sessionId);
-		await store.initCursor(AGY_READER, sessionId);
+		if (!tickState || !tickState.initializedSessions.has(sessionId)) {
+			await store.initCursor(AGY_READER, sessionId);
+			tickState?.initializedSessions.add(sessionId);
+		}
 		const rows = await store.poll(AGY_READER, sessionId, 10, { materialize: false });
 		const toQueue: MessageRow[] = [];
 		const subs = channelsBySession.get(sessionId);
@@ -1361,22 +1962,66 @@ export async function runAgySidecarTick(
 				if (isSteer) {
 					queuePendingMessages(conversationId, [row], stateDir, sessionId, "steer");
 				}
-				const lsAddr = st?.lsAddress?.trim() || process.env.ANTIGRAVITY_LS_ADDRESS?.trim() || "";
-				const pushEnv = lsAddr ? { ...process.env, ANTIGRAVITY_LS_ADDRESS: lsAddr } : process.env;
-				// Use agentapi when we have an LS address (or when no agyBin fallback was supplied, e.g. App sidecar / tests).
-				const preferAgentApi = Boolean(agentApi && (lsAddr || !agyBin));
-				let transport = preferAgentApi ? "agentapi-sidecar" : "agy-cli-sidecar";
+				const endpoint = resolveLiveAgyDaemonEndpoint(
+					conversationId,
+					st,
+					activeRegistry,
+					daemons,
+					{
+						homeDir,
+						env,
+						isPidAlive: aliveCheck,
+						findLockHolder:
+							options.findLockHolder ??
+							((id) => presenceByConv.get(id) ?? findPresenceLockHolderPid(id, homeDir, env, aliveCheck)),
+					},
+				);
+				// Use agentapi whenever we discovered a live daemon/LS endpoint, OR when no agyBin fallback exists (App sidecar / tests).
+				const hasLiveDaemon = Boolean(endpoint && endpoint.source.startsWith("daemon"));
+				const preferAgentApi = Boolean(
+					(endpoint && (agentApi || agyBin)) || (agentApi && !agyBin),
+				);
+				const pushEnv: NodeJS.ProcessEnv = endpoint
+					? {
+							...env,
+							ANTIGRAVITY_LS_ADDRESS: endpoint.address,
+							...(endpoint.csrfToken ? { ANTIGRAVITY_CSRF_TOKEN: endpoint.csrfToken } : {}),
+						}
+					: env;
+				let transport = hasLiveDaemon
+					? "agentapi-daemon"
+					: preferAgentApi
+						? "agentapi-sidecar"
+						: "agy-cli-sidecar";
 				let res = preferAgentApi
-					? deliverViaAgentApiWithResult(agentApi!, conversationId, row, pushEnv)
+					? agentApi
+						? deliverViaAgentApiWithResult(agentApi, conversationId, row, pushEnv)
+						: deliverViaAgentApiWithResult(agyBin!, conversationId, row, pushEnv, ["agentapi"])
 					: agyBin
-						? await deliverViaAgyCliWithResult(agyBin, conversationId, row, process.env, st?.cwd)
+						? await deliverViaAgyCliWithResult(agyBin, conversationId, row, env, st?.cwd)
 						: { ok: false, error: "no push transport available" };
-				if (!res.ok && preferAgentApi && agyBin) {
-					// Fall back to `agy --resume` if agentapi LS closed/unavailable
+
+				// Never spawn a competing headless `agy --resume` while the target conversation's
+				// live interactive daemon PID is still alive — spool for PreInvocation/Stop instead.
+				const daemonStillAlive = Boolean(endpoint?.pid && aliveCheck(endpoint.pid));
+				if (!res.ok && preferAgentApi && agyBin && !daemonStillAlive) {
 					transport = "agy-cli-sidecar";
-					res = await deliverViaAgyCliWithResult(agyBin, conversationId, row, process.env, st?.cwd);
+					res = await deliverViaAgyCliWithResult(agyBin, conversationId, row, env, st?.cwd);
 				}
+
 				if (res.ok) {
+					// Self-heal stale session-*.json agyPid when delivered via live daemon discovery
+					if (endpoint?.pid && st && st.agyPid !== endpoint.pid) {
+						try {
+							writeJsonAtomic(join(agyStateDir(stateDir), `session-${safeId(conversationId)}.json`), {
+								...st,
+								agyPid: endpoint.pid,
+								updatedAt: Date.now(),
+							} satisfies AgySessionState);
+						} catch {
+							// best effort
+						}
+					}
 					if (isSteer) {
 						removeSpoolMessage(agyStateDir(stateDir), "steer", conversationId, row.id);
 					}
@@ -1399,6 +2044,11 @@ export async function runAgySidecarTick(
 			queuePendingMessages(conversationId, toQueue, stateDir, sessionId);
 		}
 	}
+
+	if (tickState && nextWatermark !== null && !shouldStop()) {
+		tickState.lastMessageId =
+			tickState.lastMessageId === null ? nextWatermark : Math.max(tickState.lastMessageId, nextWatermark);
+	}
 	return known.size;
 }
 
@@ -1407,8 +2057,9 @@ export async function runAgySidecarTick(
  * `agy` CLI sessions (`--idle-exit`).
  *
  * Uses ONE store connection / Postgres pool to watch every live local `agy:<conversationId>`
- * session on this host, calling `materializeDue()` once per tick and delivering via
- * `agentapi send-message` or `agy --resume`.
+ * session on this host, calling `materializeDue()` once per interval and delivering live
+ * directly to each running `agy` CLI daemon via `agentapi send-message` (or `agy --resume`
+ * fallback when no live daemon exists).
  */
 export async function runAgySidecar(
 	storeConfig: StoreConfig = {},
@@ -1430,6 +2081,16 @@ export async function runAgySidecar(
 	const store = createStore(storeConfig);
 	const pushBroadcasts = pushBroadcastsEnabled();
 	const idleExitMs = options.idleExitMs ?? 0;
+	const tickState = createAgySidecarTickState();
+	const entryPath = process.argv[1] || "";
+	let entryMtimeMs: number | null = null;
+	if (entryPath) {
+		try {
+			entryMtimeMs = statSync(entryPath).mtimeMs;
+		} catch {
+			entryMtimeMs = null;
+		}
+	}
 
 	let stopping = false;
 	const stop = () => {
@@ -1443,9 +2104,22 @@ export async function runAgySidecar(
 
 		let lastActiveAt = Date.now();
 		let lastGcAt = 0;
+		let lastRebuildCheckAt = Date.now();
 
 		while (!stopping) {
 			const now = Date.now();
+			if (entryMtimeMs !== null && now - lastRebuildCheckAt >= SIDECAR_REBUILD_CHECK_MS) {
+				lastRebuildCheckAt = now;
+				try {
+					const curMtime = statSync(entryPath).mtimeMs;
+					if (curMtime !== entryMtimeMs) {
+						logAgyDebug(stateDir, `sidecar-rebuilt-exit path=${basename(entryPath)}`);
+						break;
+					}
+				} catch {
+					// ignore transient stat error during atomic rebuild
+				}
+			}
 			if (now - lastGcAt >= AGY_STATE_GC_MS) {
 				lastGcAt = now;
 				cleanupStaleAgyState(stateDir);
@@ -1459,7 +2133,7 @@ export async function runAgySidecar(
 						stateDir,
 						pushBroadcasts,
 						() => stopping,
-						{ agyBin },
+						{ agyBin, tickState },
 					);
 					if (activeCount > 0) {
 						lastActiveAt = Date.now();

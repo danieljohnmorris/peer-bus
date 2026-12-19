@@ -7,10 +7,13 @@ import { fileURLToPath } from "node:url";
 import {
 	agySessionIdentity,
 	cleanupStaleAgyState,
+	createAgySidecarTickState,
 	deriveLabelFromPrompt,
+	discoverAgyDaemons,
 	findAgyAncestorPid,
 	formatPushMessage,
 	handleAgyHookPayload,
+	isValidAgyConversationId,
 	parseHostPort,
 	resolveActiveAgySession,
 	runAgySidecarTick,
@@ -435,6 +438,7 @@ describe("Antigravity (agy) hooks & push helpers", () => {
 		const convId = "e2e01234-5678-9abc-def0-123456789abc";
 		const childEnv: NodeJS.ProcessEnv = {
 			...process.env,
+			HOME: dir,
 			PATH: `${binDir}:${process.env.PATH ?? ""}`,
 			PEER_BUS_STATE_DIR: stateDir,
 			PEER_BUS_BACKEND: "sqlite",
@@ -442,6 +446,8 @@ describe("Antigravity (agy) hooks & push helpers", () => {
 			PEER_BUS_POLL_MS: "500",
 			ANTIGRAVITY_CONVERSATION_ID: "",
 			ANTIGRAVITY_LS_ADDRESS: "",
+			ANTIGRAVITY_CSRF_TOKEN: "",
+			ANTIGRAVITY_APP_DATA_DIR: "",
 			ANTIGRAVITY_AGENTAPI_EXE: "",
 		};
 
@@ -722,5 +728,249 @@ describe("Antigravity (agy) hooks & push helpers", () => {
 		expect(existsSync(stalePending)).toBe(false);
 		expect(existsSync(deadWatchPid)).toBe(false);
 		expect(existsSync(join(agyDir, `session-${convA}.json`))).toBe(true);
+	});
+
+	test("discovers live agy CLI daemon JSON and delivers via agentapi with LS address + CSRF token (no competing agy --resume)", async () => {
+		const dir = makeTempDir("peer-bus-agy-daemon-");
+		const stateDir = join(dir, "state");
+		const homeDir = join(dir, "home");
+		const dbPath = join(dir, "bus.sqlite");
+		const workDir = join(dir, "workspace");
+		const daemonDir = join(homeDir, ".gemini", "antigravity-cli", "daemon");
+		const presenceDir = join(homeDir, ".gemini", "antigravity-cli", "presence");
+		mkdirSync(workDir, { recursive: true });
+		mkdirSync(daemonDir, { recursive: true });
+		mkdirSync(presenceDir, { recursive: true });
+
+		const livePid = process.pid;
+		const convId = "a642dfee-5a5b-4911-82a8-2aaadc72744c";
+		writeFileSync(join(presenceDir, `${convId}.lock`), "");
+		writeFileSync(
+			join(daemonDir, "cli_57364.json"),
+			JSON.stringify({
+				pid: livePid,
+				httpsPort: 0,
+				httpPort: 57364,
+				lsVersion: "1.6.1",
+				csrfToken: "csrf-secret-token-123",
+				subclientType: "cli",
+			}),
+		);
+
+		const daemons = discoverAgyDaemons(homeDir, {});
+		expect(daemons.get(livePid)?.address).toBe("127.0.0.1:57364");
+		expect(daemons.get(livePid)?.csrfToken).toBe("csrf-secret-token-123");
+
+		const storeCfg = { backend: "sqlite", path: dbPath };
+		const hookChild = 910_001;
+		const procTable = new Map([
+			[livePid, { pid: livePid, ppid: 1, comm: "agy" }],
+			[hookChild, { pid: hookChild, ppid: livePid, comm: "bun" }],
+		]);
+
+		await handleAgyHookPayload(
+			{ hookEventName: "SessionStart", conversationId: convId, cwd: workDir, modelName: "gemini-4-neon-xhigh" },
+			storeCfg,
+			{ stateDir, spawnWatcher: false, startPid: hookChild, processTable: procTable, homeDir },
+		);
+
+		// Simulate an earlier buggy fallback that corrupted session-*.json agyPid to a dead PID
+		const sessPath = join(stateDir, "agy", `session-${convId}.json`);
+		const corrupted = JSON.parse(readFileSync(sessPath, "utf8")) as Record<string, unknown>;
+		corrupted.agyPid = 999_999;
+		writeFileSync(sessPath, JSON.stringify(corrupted, null, 2));
+
+		// Mock agentapi logs env vars + args; mock agy MUST NOT be invoked while live daemon is alive
+		const apiLog = join(dir, "agentapi.log");
+		const cliLog = join(dir, "agy-cli.log");
+		const mockAgentApi = join(dir, "mock-agentapi");
+		const mockAgy = join(dir, "mock-agy");
+		writeFileSync(
+			mockAgentApi,
+			`#!/bin/sh\nprintf 'ADDR=%s CSRF=%s ARGS=%s\\n' "$ANTIGRAVITY_LS_ADDRESS" "$ANTIGRAVITY_CSRF_TOKEN" "$*" >> "${apiLog}"\nexit 0\n`,
+			{ mode: 0o755 },
+		);
+		writeFileSync(mockAgy, `#!/bin/sh\necho "CALLED $*" >> "${cliLog}"\nexit 0\n`, { mode: 0o755 });
+
+		const store = createStore(storeCfg);
+		try {
+			await store.migrate();
+			const sender = { id: "agy:sender-1111", name: "code@Hades#send", host: localHost(), agent: "agy", cwd: workDir };
+			await store.heartbeat(sender, { status: "working" });
+			// Also register a bogus synthetic fallback ID that must be ignored by the sidecar
+			await store.heartbeat(
+				{ id: "agy:Hades:1980:5e69", name: "earwig@Hades#5e69", host: localHost(), agent: "agy", cwd: workDir },
+				{ status: "idle" },
+			);
+			await store.send(sender, `agy:${convId}`, "note", "Live daemon delivery test");
+			await store.send(sender, "agy:Hades:1980:5e69", "reply", "To synthetic fallback");
+
+			await runAgySidecarTick(store, mockAgentApi, localHost(), stateDir, false, () => false, {
+				agyBin: mockAgy,
+				homeDir,
+				env: {},
+			});
+
+			expect(existsSync(apiLog)).toBe(true);
+			const logged = readFileSync(apiLog, "utf8");
+			expect(logged).toContain("ADDR=127.0.0.1:57364");
+			expect(logged).toContain("CSRF=csrf-secret-token-123");
+			expect(logged).toContain(convId);
+			expect(logged).toContain("Live daemon delivery test");
+			expect(logged).not.toContain("Hades:1980:5e69");
+			// Headless `agy --resume` must NOT have been spawned
+			expect(existsSync(cliLog)).toBe(false);
+			// Stale session-*.json agyPid must have self-healed back to livePid
+			const healed = JSON.parse(readFileSync(sessPath, "utf8")) as { agyPid?: number };
+			expect(healed.agyPid).toBe(livePid);
+
+			// If the live daemon's agentapi transiently fails, do NOT spawn competing `agy --resume` — spool instead!
+			const failAgentApi = join(dir, "mock-agentapi-fail");
+			writeFileSync(failAgentApi, "#!/bin/sh\necho 'busy' >&2\nexit 1\n", { mode: 0o755 });
+			await store.send(sender, `agy:${convId}`, "ask", "Transient failure must spool, not fork agy");
+			await runAgySidecarTick(store, failAgentApi, localHost(), stateDir, false, () => false, {
+				agyBin: mockAgy,
+				homeDir,
+				env: {},
+			});
+			expect(existsSync(cliLog)).toBe(false);
+			const preOut = await handleAgyHookPayload(
+				{ hookEventName: "PreInvocation", conversationId: convId, cwd: workDir },
+				storeCfg,
+				{ stateDir, spawnWatcher: false, startPid: hookChild, processTable: procTable, homeDir },
+			);
+			expect(JSON.stringify(preOut)).toContain("Transient failure must spool, not fork agy");
+		} finally {
+			await store.close();
+		}
+	});
+
+	test("subagents do not hijack parent byPid binding, synthetic IDs are rejected, and sidecar fast-path skips idle polls", async () => {
+		expect(isValidAgyConversationId("a642dfee-5a5b-4911-82a8-2aaadc72744c")).toBe(true);
+		expect(isValidAgyConversationId("Hades:1980:5e69")).toBe(false);
+		expect(isValidAgyConversationId("")).toBe(false);
+
+		const dir = makeTempDir("peer-bus-agy-subagent-");
+		const stateDir = join(dir, "state");
+		const homeDir = join(dir, "home");
+		const dbPath = join(dir, "bus.sqlite");
+		const workDir = join(dir, "repo");
+		const presenceDir = join(homeDir, ".gemini", "antigravity-cli", "presence");
+		mkdirSync(workDir, { recursive: true });
+		mkdirSync(presenceDir, { recursive: true });
+
+		const livePid = process.pid;
+		const parentConv = "45fe6db3-c48e-4310-8520-b59ce1f76634";
+		const subagentConv = "bd7b2dd6-5e0a-44d2-afae-2ed32c15431e";
+		const peerConv = "02a0f7e5-ace6-4775-8e80-ef9fbd5fd076";
+		// Only root conversations create presence/<id>.lock
+		writeFileSync(join(presenceDir, `${parentConv}.lock`), "");
+		writeFileSync(join(presenceDir, `${peerConv}.lock`), "");
+
+		const hookChild = 920_001;
+		const mcpChild = 920_002;
+		const procTable = new Map([
+			[livePid, { pid: livePid, ppid: 1, comm: "agy" }],
+			[hookChild, { pid: hookChild, ppid: livePid, comm: "bun" }],
+			[mcpChild, { pid: mcpChild, ppid: livePid, comm: "bun" }],
+		]);
+		const storeCfg = { backend: "sqlite", path: dbPath };
+
+		// 1. Parent starts first, then subagent runs inside the exact same agy PID
+		await handleAgyHookPayload(
+			{ hookEventName: "SessionStart", conversationId: parentConv, cwd: workDir },
+			storeCfg,
+			{ stateDir, spawnWatcher: false, startPid: hookChild, processTable: procTable, homeDir },
+		);
+		await handleAgyHookPayload(
+			{ hookEventName: "SessionStart", conversationId: subagentConv, cwd: workDir },
+			storeCfg,
+			{ stateDir, spawnWatcher: false, startPid: hookChild, processTable: procTable, homeDir },
+		);
+
+		// MCP child of livePid MUST still resolve to parentConv, NOT subagentConv!
+		const resolved = resolveActiveAgySession(workDir, stateDir, {}, { startPid: mcpChild, processTable: procTable, homeDir });
+		expect(resolved?.id).toBe(`agy:${parentConv}`);
+
+		// 2. Multi-day idle byPid binding still resolves while livePid is alive
+		const activePath = join(stateDir, "agy", "active.json");
+		const activeRaw = JSON.parse(readFileSync(activePath, "utf8")) as {
+			byPid: Record<string, { updatedAt: number }>;
+			byCwd: Record<string, { updatedAt: number }>;
+		};
+		activeRaw.byPid[String(livePid)]!.updatedAt = Date.now() - 3 * 24 * 60 * 60 * 1000;
+		writeFileSync(activePath, JSON.stringify(activeRaw, null, 2));
+		const multiDay = resolveActiveAgySession(workDir, stateDir, {}, { startPid: mcpChild, processTable: procTable, homeDir });
+		expect(multiDay?.id).toBe(`agy:${parentConv}`);
+
+		// 3. Fast-path watermark skips store.poll() on idle ticks and only polls DM recipient on new messages
+		await handleAgyHookPayload(
+			{ hookEventName: "SessionStart", conversationId: peerConv, cwd: workDir },
+			storeCfg,
+			{ stateDir, spawnWatcher: false, homeDir },
+		);
+
+		const store = createStore(storeCfg);
+		try {
+			await store.migrate();
+			const polledSessions: string[] = [];
+			const origPoll = store.poll.bind(store);
+			store.poll = (async (reader, sessionId, limit, opts) => {
+				polledSessions.push(sessionId);
+				return await origPoll(reader, sessionId, limit, opts);
+			}) as typeof store.poll;
+
+			const tickState = createAgySidecarTickState();
+			const okApi = join(dir, "ok-api");
+			writeFileSync(okApi, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+			// Tick 1 establishes watermark + initializes live sessions
+			await runAgySidecarTick(store, okApi, localHost(), stateDir, false, () => false, {
+				tickState,
+				homeDir,
+				env: {},
+				daemons: new Map(),
+			});
+			expect(polledSessions.length).toBeGreaterThanOrEqual(2);
+
+			// Tick 2 (idle — zero new messages) MUST make 0 store.poll() calls!
+			polledSessions.length = 0;
+			await runAgySidecarTick(store, okApi, localHost(), stateDir, false, () => false, {
+				tickState,
+				homeDir,
+				env: {},
+				daemons: new Map(),
+			});
+			expect(polledSessions).toEqual([]);
+
+			// Tick 3 (DM specifically to parentConv) MUST poll ONLY parentConv (not peerConv or subagentConv)!
+			const sender = { id: "omp:1", name: "omp@h#1", host: localHost(), agent: "omp", cwd: workDir };
+			await store.heartbeat(sender, { status: "working" });
+			await store.send(sender, `agy:${parentConv}`, "ask", "Only wake parentConv");
+			await runAgySidecarTick(store, okApi, localHost(), stateDir, false, () => false, {
+				tickState,
+				homeDir,
+				env: {},
+				daemons: new Map(),
+			});
+			expect(polledSessions).toEqual([`agy:${parentConv}`]);
+
+			// 4. Presence self-heal: a swept/offline live agy terminal re-registers immediately with its true live PID
+			await store.setStatus(`agy:${parentConv}`, "offline");
+			tickState.lastSessionsRefreshAt = 0;
+			await runAgySidecarTick(store, okApi, localHost(), stateDir, false, () => false, {
+				tickState,
+				homeDir,
+				env: {},
+				daemons: new Map(),
+				presenceByConv: new Map([[parentConv, livePid]]),
+			});
+			const healedRows = await store.findSessions(`agy:${parentConv}`);
+			expect(healedRows).toHaveLength(1);
+			expect(healedRows[0]!.pid).toBe(livePid);
+			expect(healedRows[0]!.status).toBe("idle");
+		} finally {
+			await store.close();
+		}
 	});
 });
