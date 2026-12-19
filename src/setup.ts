@@ -429,7 +429,7 @@ function packageVersion(packageRoot: string): string {
 	} catch {
 		// fall back to default
 	}
-	return "1.7.1";
+	return "1.7.2";
 }
 
 function resolveMcpCommand(
