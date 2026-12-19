@@ -157,7 +157,7 @@ describeE2e("Real-browser Playwright E2E (dist/bus.js ui)", () => {
 
 	afterAll(async () => {
 		if (browser) await browser.close();
-	}, 20_000);
+	}, 45_000);
 
 	async function startBuiltUi(
 		dbPath: string,
@@ -1062,6 +1062,91 @@ describeE2e("Real-browser Playwright E2E (dist/bus.js ui)", () => {
 		await dataBlock.locator(".md-render").waitFor({ state: "visible" });
 		expect(await dataBlock.locator(".md-render a").count()).toBe(0);
 		expect((await dataBlock.locator(".md-render").textContent()) ?? "").toContain("rendered safely");
+
+		await expectNoHorizontalOverflow(page);
+		expect(errors).toEqual([]);
+		await store.close();
+	}, 25_000);
+
+	test("Slice 4 E2E: ThreadProjector folds multi-round handoff + noise, toggles Raw/Projected, and auto-unlocks live SSE reply", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "peer-bus-e2e-s4-"));
+		cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+		const dbPath = join(dir, "bus.sqlite");
+		const store = new SqliteBusStore(dbPath);
+		await store.migrate();
+
+		const alice = { id: "claude:alice", name: "alice@hades", host: localHost(), agent: "claude" };
+		const bob = { id: "codex:bob", name: "bob@hades", host: localHost(), agent: "codex" };
+		const dan = { id: "cli:dan", name: "dan@hades", host: localHost(), agent: "cli" };
+		await store.heartbeat(bob, { status: "idle", label: "thread projector e2e" });
+
+		const r1 = await store.send(dan, "#dev", "note", "Ship thread projector");
+		await store.send(bob, "#dev", "reply", "Round 1 WIP", {
+			replyTo: r1.id,
+			data: { schema: "handoff/v1", status: "in_progress", summary: "WIP", checks: [{ name: "tsc", status: "fail" }] },
+		});
+		await store.send(alice, "#dev", "reply", "ack", {
+			replyTo: r1.id,
+			meta: { loop_guard: { tripped: true } },
+		});
+		await store.send(bob, "#dev", "reply", "thanks", { replyTo: r1.id });
+		await store.send(bob, "#dev", "reply", "Artifact carrier", {
+			replyTo: r1.id,
+			labels: { kind: "offload_carrier" },
+		});
+		await store.send(bob, "#dev", "reply", "Final ready handoff", {
+			replyTo: r1.id,
+			data: {
+				schema: "handoff/v1",
+				status: "ready",
+				summary: "Ready for merge",
+				branch: "feat/board-provenance-ui",
+				checks: [{ name: "tsc", status: "pass" }, { name: "e2e", status: "pass" }],
+			},
+		});
+
+		const server = await startBuiltUi(dbPath);
+		const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: "dark" });
+		cleanups.push(() => ctx.close());
+		const page = await ctx.newPage();
+		const errors = attachErrorWatchers(page);
+
+		await page.goto(server.baseUrl, { waitUntil: "domcontentloaded" });
+		await page.locator('[data-view="messages"]').first().click();
+		await page.waitForSelector("#message-list .act-row");
+
+		// Open thread drawer on r1
+		await page.locator("#message-list button", { hasText: `View thread #${r1.id}` }).first().click();
+		await page.waitForSelector("#thread-drawer:not(.hidden)");
+		await page.waitForSelector("#thread-facts:not(.hidden)");
+
+		// Hoisted facts rendered & noise section collapsed by default
+		const factsText = (await page.locator("#thread-facts").textContent()) ?? "";
+		expect(factsText).toContain("ready");
+		expect(factsText).toContain("feat/board-provenance-ui");
+		expect(factsText).toContain("2 pass");
+
+		const noiseSection = page.locator('#thread-messages .thread-sec[data-section-id="noise"]');
+		expect(await noiseSection.locator(".thread-sec-body").isVisible()).toBe(false);
+
+		// Click Raw -> shows all 6 messages flat chronologically & hides facts
+		await page.locator("#thread-raw-toggle").click();
+		expect(await page.locator("#thread-facts").isVisible()).toBe(false);
+		expect(await page.locator("#thread-messages .thread-sec").count()).toBe(0);
+		expect(await page.locator("#thread-messages .act-row").count()).toBe(6);
+
+		// Click Projected -> restores sections
+		await page.locator("#thread-raw-toggle").click();
+		await page.waitForSelector('#thread-messages .thread-sec[data-section-id="noise"]');
+		expect(await noiseSection.locator(".thread-sec-body").isVisible()).toBe(false);
+
+		// Post a live noise-like reply while drawer is open -> SSE refreshes & automatically unlocks noise section!
+		await store.send(alice, "#dev", "reply", "ok", { replyTo: r1.id });
+		await waitForCondition(
+			async () => await noiseSection.locator(".thread-sec-body").isVisible(),
+			"live SSE reply unlocks folded noise section",
+		);
+		expect(await noiseSection.locator(".thread-new-dot").isVisible()).toBe(true);
 
 		await expectNoHorizontalOverflow(page);
 		expect(errors).toEqual([]);

@@ -2080,4 +2080,236 @@ describe("Local Web Inspector (peer-bus ui, FR-18..FR-21)", () => {
 			await store.close();
 		}
 	});
+
+	test("Slice 4: safeProjectThread exact-permutation invariants, fault fallback, unread lock-open, handoff-offload & approval-review projectors, and Raw toggle", async () => {
+		const dir = makeTempDir("pb-ui-s4-");
+		const store = new SqliteBusStore(join(dir, "bus.sqlite"));
+		await store.migrate();
+		const alice = { id: "claude:alice", name: "alice@hades", host: localHost(), agent: "claude" };
+		const bob = { id: "codex:bob", name: "bob@hades", host: localHost(), agent: "codex" };
+		const dan = { id: "cli:dan", name: "dan@hades", host: localHost(), agent: "cli" };
+
+		// Thread A: 6-message multi-round handoff + loop_guard noise + pure ack
+		const r1 = await store.send(dan, "#dev", "note", "Implement Slice 4 thread projection");
+		const r2 = await store.send(bob, "#dev", "reply", "Round 1 draft handoff", {
+			replyTo: r1.id,
+			data: {
+				schema: "handoff/v1",
+				status: "in_progress",
+				summary: "Draft projector",
+				branch: "feat/board-provenance-ui",
+				checks: [{ name: "typecheck", status: "fail" }],
+			},
+		});
+		const r3 = await store.send(alice, "#dev", "reply", "ack", {
+			replyTo: r1.id,
+			meta: { loop_guard: { tripped: true, reason: "polite_ack" } },
+		});
+		const r4 = await store.send(bob, "#dev", "reply", "thanks", { replyTo: r1.id });
+		const r5 = await store.send(bob, "#dev", "reply", "Offload artifact carrier", {
+			replyTo: r1.id,
+			labels: { kind: "offload_carrier" },
+		});
+		const r6 = await store.send(bob, "#dev", "reply", "Final handoff ready", {
+			replyTo: r1.id,
+			data: {
+				schema: "handoff/v1",
+				status: "ready",
+				summary: "All tests pass",
+				branch: "feat/board-provenance-ui",
+				commit: "deadbeef1234567890",
+				checks: [{ name: "typecheck", status: "pass" }, { name: "vitest", status: "pass" }],
+			},
+		});
+
+		// Thread B: normal 3-message chat (MUST stay flat -> projector returns null!)
+		const c1 = await store.send(alice, "#dev", "note", "Quick lunch?");
+		await store.send(bob, "#dev", "reply", "Sure, in 10 minutes", { replyTo: c1.id });
+		await store.send(alice, "#dev", "reply", "Meet at the lobby", { replyTo: c1.id });
+
+		// Thread C: approval review thread with noise
+		const a1 = await store.send(bob, "#dev", "note", "Hold #12 awaiting human sign-off", {
+			labels: { kind: "approval" },
+		});
+		await store.send(bob, "#dev", "reply", "Still waiting", { replyTo: a1.id });
+		await store.send(alice, "#dev", "reply", "ok", { replyTo: a1.id });
+		await store.send(dan, "#dev", "reply", "Approved to ship", {
+			replyTo: a1.id,
+			labels: { kind: "approval" },
+			meta: { approval: { decision: "approved", decided_by_name: "dan@hades" } },
+		});
+
+		const handler = createUiHandler(store, { host: "127.0.0.1", supervisor: false });
+		try {
+			const htmlRes = await invokeUi(handler, "/");
+			const jsRes = await invokeUi(handler, "/app.js");
+			const byId = new Map<string, FakeElement>();
+			const root = new FakeElement("div");
+			for (const match of htmlRes.body.matchAll(/id="([^"]+)"/g)) {
+				const fe = new FakeElement("div");
+				fe.id = match[1]!;
+				byId.set(fe.id, fe);
+				root.appendChild(fe);
+			}
+			const docEl = new FakeElement("html");
+			const consoleErrors: unknown[] = [];
+			const sandbox: Record<string, unknown> = {
+				Map,
+				Set,
+				WeakSet,
+				URL,
+				URLSearchParams,
+				Date,
+				Math,
+				Number,
+				Array,
+				Object,
+				String,
+				Boolean,
+				RegExp,
+				JSON,
+				encodeURIComponent,
+				console: { error: (...a: unknown[]) => consoleErrors.push(a), warn: () => {}, log: () => {} },
+				localStorage: { getItem: () => null, setItem: () => {} },
+				setInterval: () => 1,
+				setTimeout,
+				clearTimeout,
+				document: {
+					documentElement: docEl,
+					getElementById: (id: string) => byId.get(id) ?? null,
+					createElement: (tag: string) => new FakeElement(tag),
+					createElementNS: (_ns: string, tag: string) => new FakeElement(tag),
+					querySelector: (sel: string) => root.querySelector(sel),
+					querySelectorAll: (sel: string) => root.querySelectorAll(sel),
+				},
+				fetch: async (url: string) => {
+					const res = await invokeUi(handler, url);
+					return { ok: res.status >= 200 && res.status < 300, status: res.status, json: async () => JSON.parse(res.body) };
+				},
+				EventSource: class {
+					addEventListener() {}
+				},
+			};
+			sandbox.window = sandbox;
+			vm.runInNewContext(jsRes.body, sandbox);
+			await new Promise((r) => setTimeout(r, 40));
+			expect(consoleErrors).toEqual([]);
+
+			const helpers = sandbox.__peerBusUiHelpers as {
+				validateThreadViewModel: (msgs: unknown[], vm: unknown) => boolean;
+				safeProjectThread: (
+					input: { rootId: number; messages: Array<{ id: number }>; reactions: Record<string, unknown>; unreadIds?: Set<number> },
+					projs: Array<(inp: unknown) => unknown>,
+				) => {
+					projectorId: string;
+					badge: string;
+					headerFacts: Array<{ label: string; value: string }>;
+					sections: Array<{ id: string; defaultOpen: boolean; lockedOpen: boolean; messageIds: number[] }>;
+				} | null;
+				THREAD_PROJECTORS: Array<(inp: unknown) => unknown>;
+				openThread: (id: number) => Promise<void>;
+			};
+
+			// 1. Fault-injection tests on safeProjectThread
+			const sampleMsgs = [{ id: 1 }, { id: 2 }, { id: 3 }];
+			// Throwing projector -> null fallback
+			expect(
+				helpers.safeProjectThread({ rootId: 1, messages: sampleMsgs, reactions: {} }, [
+					() => {
+						throw new Error("boom");
+					},
+				]),
+			).toBeNull();
+			// Dropped message ID -> rejected -> null fallback
+			expect(
+				helpers.safeProjectThread({ rootId: 1, messages: sampleMsgs, reactions: {} }, [
+					() => ({ projectorId: "bad-drop", sections: [{ id: "a", title: "A", defaultOpen: true, messageIds: [1, 2] }] }),
+				]),
+			).toBeNull();
+			// Duplicated message ID -> rejected -> null fallback
+			expect(
+				helpers.safeProjectThread({ rootId: 1, messages: sampleMsgs, reactions: {} }, [
+					() => ({
+						projectorId: "bad-dup",
+						sections: [
+							{ id: "a", title: "A", defaultOpen: true, messageIds: [1, 2] },
+							{ id: "b", title: "B", defaultOpen: false, messageIds: [2, 3] },
+						],
+					}),
+				]),
+			).toBeNull();
+			// Invented message ID -> rejected -> null fallback
+			expect(
+				helpers.safeProjectThread({ rootId: 1, messages: sampleMsgs, reactions: {} }, [
+					() => ({ projectorId: "bad-inv", sections: [{ id: "a", title: "A", defaultOpen: true, messageIds: [1, 2, 999] }] }),
+				]),
+			).toBeNull();
+			// Valid permutation with unread ID inside collapsed section -> locks open!
+			const lockedVm = helpers.safeProjectThread(
+				{ rootId: 1, messages: sampleMsgs, reactions: {}, unreadIds: new Set([3]) },
+				[
+					() => ({
+						projectorId: "ok",
+						sections: [
+							{ id: "main", title: "Main", defaultOpen: true, messageIds: [1, 2] },
+							{ id: "noise", title: "Noise", defaultOpen: false, messageIds: [3] },
+						],
+					}),
+				],
+			);
+			expect(lockedVm?.sections[1]!.defaultOpen).toBe(true);
+			expect(lockedVm?.sections[1]!.lockedOpen).toBe(true);
+
+			// 2. Open Thread A (handoff/offload) -> projected with hoisted facts, collapsed earlier & noise sections
+			await helpers.openThread(r1.id);
+			expect(byId.get("thread-raw-toggle")!.classList.contains("hidden")).toBe(false);
+			expect(byId.get("thread-raw-toggle")!.textContent).toBe("Raw");
+			const factsText = byId.get("thread-facts")!.textContent;
+			expect(factsText).toContain("status:ready");
+			expect(factsText).toContain("branch:feat/board-provenance-ui");
+			expect(factsText).toContain("checks:2 pass");
+
+			const threadBox = byId.get("thread-messages")!;
+			const secs = threadBox.querySelectorAll(".thread-sec");
+			expect(secs.map((s) => s.dataset.sectionId)).toEqual(["primary", "earlier", "noise"]);
+			expect(secs[0]!.querySelector(".thread-sec-body")!.classList.contains("hidden")).toBe(false);
+			expect(secs[1]!.querySelector(".thread-sec-body")!.classList.contains("hidden")).toBe(true);
+			expect(secs[2]!.querySelector(".thread-sec-body")!.classList.contains("hidden")).toBe(true);
+
+			// Clicking Raw toggle switches to flat chronological 6 messages and hides facts
+			byId.get("thread-raw-toggle")!.dispatch("click");
+			expect(byId.get("thread-raw-toggle")!.textContent).toBe("Projected");
+			expect(byId.get("thread-facts")!.classList.contains("hidden")).toBe(true);
+			expect(threadBox.querySelectorAll(".thread-sec")).toHaveLength(0);
+			expect(threadBox.querySelectorAll(".act-row")).toHaveLength(6);
+
+			// Toggle back to Projected
+			byId.get("thread-raw-toggle")!.dispatch("click");
+			expect(threadBox.querySelectorAll(".thread-sec")).toHaveLength(3);
+
+			// New reply arrives into folded noise section -> re-opening thread unlocks noise section with `new` badge!
+			await store.send(alice, "#dev", "reply", "ok", { replyTo: r1.id });
+			await helpers.openThread(r1.id);
+			const noiseSec = byId.get("thread-messages")!.querySelectorAll(".thread-sec").find((s) => s.dataset.sectionId === "noise")!;
+			expect(noiseSec.querySelector(".thread-sec-body")!.classList.contains("hidden")).toBe(false);
+			expect(noiseSec.querySelector(".thread-new-dot")!.textContent).toBe("new");
+
+			// 3. Open Thread B (normal 3-message chat) -> stays flat, Raw toggle hidden!
+			await helpers.openThread(c1.id);
+			expect(byId.get("thread-raw-toggle")!.classList.contains("hidden")).toBe(true);
+			expect(byId.get("thread-messages")!.querySelectorAll(".thread-sec")).toHaveLength(0);
+			expect(byId.get("thread-messages")!.querySelectorAll(".act-row")).toHaveLength(3);
+
+			// 4. Open Thread C (approval-review projector) -> hoists decision + decider, folds noise!
+			await helpers.openThread(a1.id);
+			expect(byId.get("thread-raw-toggle")!.classList.contains("hidden")).toBe(false);
+			expect(byId.get("thread-facts")!.textContent).toContain("decision:approved");
+			expect(byId.get("thread-facts")!.textContent).toContain("by:dan@hades");
+			expect(byId.get("thread-messages")!.querySelectorAll(".thread-sec").length).toBeGreaterThanOrEqual(2);
+			expect([r2.id, r3.id, r4.id, r5.id, r6.id].every((x) => x > 0)).toBe(true);
+		} finally {
+			handler.close();
+			await store.close();
+		}
+	});
 });

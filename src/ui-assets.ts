@@ -354,9 +354,16 @@ export const INDEX_HTML = `<!doctype html>
             <div id="message-list" class="activity-list"></div>
             <aside id="thread-drawer" class="thread-drawer hidden">
               <div class="section-head">
-                <h2 id="thread-title" class="section-title">Thread</h2>
-                <button type="button" id="thread-close" class="text-action">Close</button>
+                <div class="thread-head-left">
+                  <h2 id="thread-title" class="section-title">Thread</h2>
+                  <span id="thread-proj-badge" class="meta-chip hidden"></span>
+                </div>
+                <div class="thread-head-actions">
+                  <button type="button" id="thread-raw-toggle" class="jv-pill hidden" aria-pressed="false">Raw</button>
+                  <button type="button" id="thread-close" class="text-action">Close</button>
+                </div>
               </div>
+              <div id="thread-facts" class="thread-facts hidden"></div>
               <div id="thread-messages" class="activity-list"></div>
             </aside>
           </div>
@@ -1168,6 +1175,51 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 .messages-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
 .messages-grid.with-thread { grid-template-columns: minmax(0, 1fr) 340px; }
 .thread-drawer { border-left: 1px solid var(--line); padding-left: 16px; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.thread-head-left { display: inline-flex; align-items: baseline; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.thread-head-actions { display: inline-flex; align-items: center; gap: 8px; flex: 0 0 auto; }
+.thread-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 5px 0;
+  border-top: 1px solid var(--line-soft);
+  border-bottom: 1px solid var(--line-soft);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--ink-3);
+}
+.thread-fact { display: inline-flex; align-items: baseline; gap: 4px; }
+.thread-fact-label { color: var(--ink-3); }
+.thread-fact-val { color: var(--ink-2); font-weight: 500; }
+.thread-fact-ok .thread-fact-val { color: var(--ok); }
+.thread-fact-warn .thread-fact-val { color: var(--warn-ink); }
+.thread-sec { display: flex; flex-direction: column; gap: 2px; border-bottom: 1px solid var(--line-soft); padding-bottom: 4px; }
+.thread-sec:last-child { border-bottom: none; }
+.thread-sec-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  background: transparent;
+  border: none;
+  padding: 5px 2px;
+  text-align: left;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--ink-2);
+  cursor: pointer;
+}
+.thread-sec-head:hover { color: var(--ink); }
+.thread-sec-noise .thread-sec-head { color: var(--ink-3); }
+.thread-sec-count { color: var(--ink-3); }
+.thread-new-dot {
+  margin-left: auto;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--accent);
+}
+.thread-sec-body { display: flex; flex-direction: column; }
 
 .activity-list { display: flex; flex-direction: column; }
 .act-row { padding: 10px 2px; border-bottom: 1px solid var(--line-soft); display: flex; flex-direction: column; gap: 4px; }
@@ -1560,6 +1612,10 @@ export const APP_JS = String.raw`(() => {
     expandedMsgIds: new Set(),
     expandedDataIds: new Map(),
     dataViewModes: new Map(),
+    threadRawMode: new Map(),
+    threadSectionState: new Map(),
+    threadSeenMaxId: new Map(),
+    threadLastData: null,
     lastCopiedText: null,
     sse: null,
     toastTimer: null,
@@ -3203,19 +3259,28 @@ export const APP_JS = String.raw`(() => {
     const box = mk("div", "handoff-summary");
     const metaRow = mk("div", "hs-meta");
     if (data.status) metaRow.appendChild(mk("span", "meta-chip", "status=" + data.status));
+    if (data.task && data.task.id) metaRow.appendChild(mk("span", "meta-chip", "task=" + data.task.id));
     if (data.branch) metaRow.appendChild(mk("span", "meta-chip", "branch=" + data.branch));
     if (data.commit) metaRow.appendChild(mk("span", "meta-chip", "commit=" + String(data.commit).slice(0, 12)));
     if (metaRow.childNodes.length > 0) box.appendChild(metaRow);
-    if (data.summary) box.appendChild(mk("p", "md-p", String(data.summary)));
+    const headline = data.summary || (data.task && data.task.title) || data.comment || "";
+    if (headline) box.appendChild(mk("p", "md-p", String(headline)));
 
     if (Array.isArray(data.facts) && data.facts.length > 0) {
       box.appendChild(mk("div", "jv-key", "Facts (" + data.facts.length + "):"));
       const ul = mk("ul", "hs-list");
       for (const f of data.facts) {
         const isObj = f && typeof f === "object";
-        const text = isObj ? String(f.statement || f.text || f.fact || safeJsonStringify(f)) : String(f);
-        const retired = Boolean(isObj && (f.status === "retired" || f.retired === true));
-        ul.appendChild(mk("li", retired ? "fact-retired" : "", (retired ? "[retired] " : "") + text));
+        const text = isObj
+          ? f.key !== undefined && f.value !== undefined
+            ? String(f.key) + "=" + String(f.value)
+            : String(f.statement || f.text || f.fact || safeJsonStringify(f))
+          : String(f);
+        const retired = Boolean(
+          isObj && (f.status === "retired" || f.status === "superseded" || f.status === "refuted" || f.retired === true),
+        );
+        const tag = isObj && retired && typeof f.status === "string" ? "[" + f.status + "] " : retired ? "[retired] " : "";
+        ul.appendChild(mk("li", retired ? "fact-retired" : "", tag + text));
       }
       box.appendChild(ul);
     }
@@ -3236,21 +3301,30 @@ export const APP_JS = String.raw`(() => {
       box.appendChild(mk("div", "jv-key", "Checks (" + data.checks.length + "):"));
       const ul = mk("ul", "hs-list");
       for (const c of data.checks) {
-        const label = c && typeof c === "object" ? (c.name || c.cmd || "check") + ": " + (c.status || "?") : String(c);
+        const label =
+          c && typeof c === "object" ? (c.name || c.cmd || "check") + ": " + (c.outcome || c.status || "?") : String(c);
         ul.appendChild(mk("li", "mono", label));
       }
       box.appendChild(ul);
     }
-    if (Array.isArray(data.next_actions) && data.next_actions.length > 0) {
+    const nextActions = Array.isArray(data.next_actions)
+      ? data.next_actions
+      : data.task && data.task.next_action
+        ? [data.task.next_action]
+        : [];
+    if (nextActions.length > 0) {
       box.appendChild(mk("div", "jv-key", "Next actions:"));
       const ul = mk("ul", "hs-list");
-      for (const a of data.next_actions) ul.appendChild(mk("li", "", String(a)));
+      for (const a of nextActions) ul.appendChild(mk("li", "", String(a)));
       box.appendChild(ul);
     }
     if (Array.isArray(data.blockers) && data.blockers.length > 0) {
       box.appendChild(mk("div", "jv-key", "Blockers:"));
       const ul = mk("ul", "hs-list");
-      for (const b of data.blockers) ul.appendChild(mk("li", "", String(b)));
+      for (const b of data.blockers) {
+        const txt = b && typeof b === "object" ? String(b.summary || b.description || safeJsonStringify(b)) : String(b);
+        ul.appendChild(mk("li", "", txt));
+      }
       box.appendChild(ul);
     }
     return box;
@@ -3286,8 +3360,8 @@ export const APP_JS = String.raw`(() => {
       if (Array.isArray(data.facts)) parts.push(data.facts.length + " facts");
       if (Array.isArray(data.files)) parts.push(data.files.length + " files");
       if (Array.isArray(data.checks) && data.checks.length > 0) {
-        const pass = data.checks.filter((c) => c && c.status === "pass").length;
-        const fail = data.checks.filter((c) => c && c.status === "fail").length;
+        const pass = data.checks.filter((c) => c && (c.outcome === "pass" || c.status === "pass")).length;
+        const fail = data.checks.filter((c) => c && (c.outcome === "fail" || c.status === "fail")).length;
         parts.push(pass + " pass" + (fail > 0 ? " / " + fail + " fail" : ""));
       }
       return { tag: "handoff/v1", preview: parts.join(" · ") || summarizeObjectKeys(data), semantic: "handoff" };
@@ -3847,24 +3921,399 @@ export const APP_JS = String.raw`(() => {
     }
   }
 
+  // ── Opt-In ThreadProjector & Folding (Slice 4) ─────────────────────────────
+
+  const PURE_ACK_RE = /^(?:ack|acknowledged|ok|okay|thanks|thank you|got it|roger|copy|lgtm|noted|sounds good)[.!]?$/i;
+
+  function isNoiseReplyMessage(m) {
+    if (!m) return false;
+    const meta = m.meta && typeof m.meta === "object" ? m.meta : {};
+    const labels = m.labels && typeof m.labels === "object" ? m.labels : {};
+    if (meta.offload_carrier || labels.kind === "offload_carrier" || labels.kind === "carrier") return true;
+    if (meta.loop_guard && meta.loop_guard.tripped) return true;
+    const hasData = Boolean(meta.data && typeof meta.data === "object" && Object.keys(meta.data).length > 0);
+    const hasAtt = Array.isArray(meta.attachments) && meta.attachments.length > 0;
+    if (!hasData && !hasAtt && m.kind !== "ask" && m.kind !== "steer" && PURE_ACK_RE.test(String(m.text || "").trim())) {
+      return true;
+    }
+    return false;
+  }
+
+  function validateThreadViewModel(messages, vm) {
+    if (!vm || typeof vm !== "object" || !Array.isArray(vm.sections) || vm.sections.length === 0) return false;
+    const expected = new Set();
+    for (const m of messages || []) expected.add(m.id);
+    const seen = new Set();
+    for (const sec of vm.sections) {
+      if (!sec || typeof sec !== "object" || typeof sec.id !== "string" || !sec.id || !Array.isArray(sec.messageIds)) {
+        return false;
+      }
+      for (const id of sec.messageIds) {
+        if (!expected.has(id) || seen.has(id)) return false;
+        seen.add(id);
+      }
+    }
+    return seen.size === expected.size;
+  }
+
+  function safeProjectThread(input, projectors) {
+    const messages = input && Array.isArray(input.messages) ? input.messages : [];
+    const unreadIds = input && input.unreadIds instanceof Set ? input.unreadIds : new Set();
+    const focusedId = input && input.focusedMessageId !== undefined ? input.focusedMessageId : null;
+    for (const proj of projectors || []) {
+      if (typeof proj !== "function") continue;
+      let vm = null;
+      try {
+        vm = proj(input);
+      } catch {
+        continue;
+      }
+      if (!vm) continue;
+      if (!validateThreadViewModel(messages, vm)) continue;
+      const sections = vm.sections.map((sec) => {
+        const hasUnread = sec.messageIds.some((id) => unreadIds.has(id) || (focusedId !== null && id === focusedId));
+        return {
+          ...sec,
+          defaultOpen: hasUnread ? true : Boolean(sec.defaultOpen),
+          lockedOpen: hasUnread,
+        };
+      });
+      return {
+        projectorId: String(vm.projectorId || "custom"),
+        badge: String(vm.badge || "Projected"),
+        headerFacts: Array.isArray(vm.headerFacts) ? vm.headerFacts : [],
+        sections,
+      };
+    }
+    return null;
+  }
+
+  function handoffOffloadProjector(input) {
+    const messages = input && Array.isArray(input.messages) ? input.messages : [];
+    if (messages.length < 3) return null;
+
+    let latestHandoff = null;
+    let latestOffload = null;
+    let hasWorkflowSignal = false;
+    for (const m of messages) {
+      const meta = m.meta && typeof m.meta === "object" ? m.meta : {};
+      const labels = m.labels && typeof m.labels === "object" ? m.labels : {};
+      const data = meta.data && typeof meta.data === "object" && !Array.isArray(meta.data) ? meta.data : null;
+      if (data && data.schema === "handoff/v1") {
+        latestHandoff = data;
+        hasWorkflowSignal = true;
+      }
+      if (data && data.schema === "offload-result/v1") {
+        latestOffload = data;
+        hasWorkflowSignal = true;
+      } else if (meta.offload_result && typeof meta.offload_result === "object") {
+        latestOffload = meta.offload_result;
+        hasWorkflowSignal = true;
+      }
+      if (meta.offload_carrier || labels.kind === "offload" || labels.kind === "offload_carrier") {
+        hasWorkflowSignal = true;
+      }
+      if (meta.loop_guard && meta.loop_guard.tripped) {
+        hasWorkflowSignal = true;
+      }
+    }
+    if (!hasWorkflowSignal) return null;
+
+    const headerFacts = [];
+    if (latestHandoff) {
+      if (latestHandoff.status) {
+        const st = String(latestHandoff.status);
+        headerFacts.push({
+          label: "status",
+          value: st,
+          tone: st === "ready" || st === "ready_for_review" || st === "done" || st === "completed" ? "ok" : st === "blocked" || st === "failed" ? "warn" : "",
+        });
+      }
+      if (latestHandoff.branch) headerFacts.push({ label: "branch", value: String(latestHandoff.branch) });
+      if (latestHandoff.commit) headerFacts.push({ label: "commit", value: String(latestHandoff.commit).slice(0, 12) });
+      if (Array.isArray(latestHandoff.checks) && latestHandoff.checks.length > 0) {
+        const pass = latestHandoff.checks.filter((c) => c && (c.outcome === "pass" || c.status === "pass")).length;
+        const fail = latestHandoff.checks.filter((c) => c && (c.outcome === "fail" || c.status === "fail")).length;
+        headerFacts.push({
+          label: "checks",
+          value: pass + " pass" + (fail > 0 ? " / " + fail + " fail" : ""),
+          tone: fail > 0 ? "warn" : "ok",
+        });
+      }
+    }
+    if (latestOffload) {
+      if (latestOffload.exit_code !== undefined && latestOffload.exit_code !== null) {
+        headerFacts.push({
+          label: "exit",
+          value: String(latestOffload.exit_code),
+          tone: Number(latestOffload.exit_code) === 0 ? "ok" : "warn",
+        });
+      }
+      if (latestOffload.host) headerFacts.push({ label: "host", value: String(latestOffload.host) });
+      if (typeof latestOffload.duration_ms === "number") headerFacts.push({ label: "time", value: latestOffload.duration_ms + "ms" });
+    }
+
+    const rootId = messages[0].id;
+    let latestPrimaryId = null;
+    for (let i = messages.length - 1; i >= 1; i--) {
+      if (!isNoiseReplyMessage(messages[i])) {
+        latestPrimaryId = messages[i].id;
+        break;
+      }
+    }
+
+    const primaryIds = [];
+    const earlierIds = [];
+    const noiseIds = [];
+    for (const m of messages) {
+      if (m.id === rootId || m.id === latestPrimaryId || m.kind === "steer" || m.kind === "ask") {
+        primaryIds.push(m.id);
+      } else if (isNoiseReplyMessage(m)) {
+        noiseIds.push(m.id);
+      } else {
+        earlierIds.push(m.id);
+      }
+    }
+
+    const foldedCount = earlierIds.length + noiseIds.length;
+    if (foldedCount === 0 && headerFacts.length === 0) return null;
+
+    const sections = [];
+    if (primaryIds.length > 0) {
+      sections.push({ id: "primary", title: "Key Messages", defaultOpen: true, kind: "primary", messageIds: primaryIds });
+    }
+    if (earlierIds.length > 0) {
+      sections.push({ id: "earlier", title: "Earlier Rounds", defaultOpen: false, kind: "collapsed", messageIds: earlierIds });
+    }
+    if (noiseIds.length > 0) {
+      sections.push({ id: "noise", title: "Internal & Noise", defaultOpen: false, kind: "noise", messageIds: noiseIds });
+    }
+    return {
+      projectorId: "handoff-offload",
+      badge: foldedCount > 0 ? "Projected · " + foldedCount + " folded" : "Handoff summary",
+      headerFacts,
+      sections,
+    };
+  }
+
+  function approvalReviewProjector(input) {
+    const messages = input && Array.isArray(input.messages) ? input.messages : [];
+    if (messages.length < 3) return null;
+
+    let hasApprovalSignal = false;
+    let decision = null;
+    let decider = null;
+    let latestDecisionId = null;
+    for (const m of messages) {
+      const meta = m.meta && typeof m.meta === "object" ? m.meta : {};
+      const labels = m.labels && typeof m.labels === "object" ? m.labels : {};
+      const data = meta.data && typeof meta.data === "object" && !Array.isArray(meta.data) ? meta.data : null;
+      const appObj = meta.approval || meta.task_approval || (data && data.schema === "approval/v1" ? data : null);
+      if (labels.kind === "approval" || appObj) {
+        hasApprovalSignal = true;
+        if (appObj && appObj.decision) {
+          decision = String(appObj.decision);
+          decider = appObj.decided_by_name || appObj.decided_by || m.from_name || null;
+          latestDecisionId = m.id;
+        }
+      }
+    }
+    if (!hasApprovalSignal) return null;
+
+    const headerFacts = [];
+    if (decision) {
+      headerFacts.push({
+        label: "decision",
+        value: decision,
+        tone: decision === "approved" ? "ok" : "warn",
+      });
+    } else {
+      headerFacts.push({ label: "decision", value: "waiting_human", tone: "warn" });
+    }
+    if (decider) headerFacts.push({ label: "by", value: shortSessionName(String(decider)) });
+
+    const rootId = messages[0].id;
+    const primaryIds = [];
+    const earlierIds = [];
+    const noiseIds = [];
+    for (const m of messages) {
+      if (m.id === rootId || m.id === latestDecisionId || m.kind === "steer" || m.kind === "ask") {
+        primaryIds.push(m.id);
+      } else if (isNoiseReplyMessage(m)) {
+        noiseIds.push(m.id);
+      } else {
+        earlierIds.push(m.id);
+      }
+    }
+
+    const foldedCount = earlierIds.length + noiseIds.length;
+    if (foldedCount === 0) return null;
+
+    const sections = [];
+    if (primaryIds.length > 0) {
+      sections.push({ id: "primary", title: "Approval Thread", defaultOpen: true, kind: "primary", messageIds: primaryIds });
+    }
+    if (earlierIds.length > 0) {
+      sections.push({ id: "earlier", title: "Intermediate Updates", defaultOpen: false, kind: "collapsed", messageIds: earlierIds });
+    }
+    if (noiseIds.length > 0) {
+      sections.push({ id: "noise", title: "Internal & Noise", defaultOpen: false, kind: "noise", messageIds: noiseIds });
+    }
+    return {
+      projectorId: "approval-review",
+      badge: "Projected · " + foldedCount + " folded",
+      headerFacts,
+      sections,
+    };
+  }
+
+  const THREAD_PROJECTORS = [handoffOffloadProjector, approvalReviewProjector];
+
+  function renderThreadDrawer(data, unreadIds) {
+    state.threadLastData = data;
+    const rootId = data.root_id;
+    const messages = Array.isArray(data.messages) ? data.messages : [];
+    const reactionsMap = data.reactions || {};
+
+    el("thread-title").textContent = "Thread #" + rootId + " (" + messages.length + ")";
+    const badgeEl = el("thread-proj-badge");
+    const rawToggleEl = el("thread-raw-toggle");
+    const factsEl = el("thread-facts");
+    const box = el("thread-messages");
+    box.replaceChildren();
+
+    const vm = safeProjectThread({ rootId, messages, reactions: reactionsMap, unreadIds: unreadIds || new Set() }, THREAD_PROJECTORS);
+    if (!vm) {
+      if (badgeEl) badgeEl.classList.add("hidden");
+      if (rawToggleEl) rawToggleEl.classList.add("hidden");
+      if (factsEl) {
+        factsEl.replaceChildren();
+        factsEl.classList.add("hidden");
+      }
+      for (const m of messages) {
+        box.appendChild(renderMessageRow(m, reactionsMap, false));
+      }
+      return;
+    }
+
+    const isRaw = Boolean(state.threadRawMode.get(rootId));
+    if (badgeEl) {
+      badgeEl.textContent = isRaw ? "Raw chronological" : vm.badge;
+      badgeEl.classList.remove("hidden");
+    }
+    if (rawToggleEl) {
+      rawToggleEl.textContent = isRaw ? "Projected" : "Raw";
+      rawToggleEl.setAttribute("aria-pressed", isRaw ? "true" : "false");
+      rawToggleEl.classList.toggle("active", isRaw);
+      rawToggleEl.classList.remove("hidden");
+    }
+
+    if (isRaw) {
+      if (factsEl) {
+        factsEl.replaceChildren();
+        factsEl.classList.add("hidden");
+      }
+      for (const m of messages) {
+        box.appendChild(renderMessageRow(m, reactionsMap, false));
+      }
+      return;
+    }
+
+    if (factsEl) {
+      factsEl.replaceChildren();
+      if (vm.headerFacts.length > 0) {
+        for (const f of vm.headerFacts) {
+          const item = mk("span", "thread-fact" + (f.tone ? " thread-fact-" + f.tone : ""));
+          item.appendChild(mk("span", "thread-fact-label", f.label + ":"));
+          item.appendChild(mk("span", "thread-fact-val", f.value));
+          factsEl.appendChild(item);
+        }
+        factsEl.classList.remove("hidden");
+      } else {
+        factsEl.classList.add("hidden");
+      }
+    }
+
+    const byMsgId = new Map();
+    for (const m of messages) byMsgId.set(m.id, m);
+
+    let secState = state.threadSectionState.get(rootId);
+    if (!secState) {
+      secState = new Map();
+      state.threadSectionState.set(rootId, secState);
+    }
+
+    for (const sec of vm.sections) {
+      let open = sec.lockedOpen ? true : secState.has(sec.id) ? secState.get(sec.id) : sec.defaultOpen;
+      if (sec.lockedOpen) secState.set(sec.id, true);
+
+      const secEl = mk("div", "thread-sec" + (sec.kind === "noise" ? " thread-sec-noise" : ""));
+      secEl.dataset.sectionId = sec.id;
+
+      const headBtn = mk("button", "thread-sec-head");
+      headBtn.type = "button";
+      headBtn.dataset.sectionId = sec.id;
+      headBtn.setAttribute("aria-expanded", open ? "true" : "false");
+      const chev = mk("span", "data-chev", open ? "▾" : "▸");
+      headBtn.appendChild(chev);
+      headBtn.appendChild(mk("span", "", sec.title));
+      headBtn.appendChild(mk("span", "thread-sec-count", "(" + sec.messageIds.length + ")"));
+      if (sec.lockedOpen) {
+        headBtn.appendChild(mk("span", "thread-new-dot", "new"));
+      }
+
+      const bodyEl = mk("div", open ? "thread-sec-body" : "thread-sec-body hidden");
+      for (const mid of sec.messageIds) {
+        const msg = byMsgId.get(mid);
+        if (msg) bodyEl.appendChild(renderMessageRow(msg, reactionsMap, false));
+      }
+
+      headBtn.addEventListener("click", () => {
+        open = !open;
+        secState.set(sec.id, open);
+        bodyEl.classList.toggle("hidden", !open);
+        chev.textContent = open ? "▾" : "▸";
+        headBtn.setAttribute("aria-expanded", open ? "true" : "false");
+      });
+
+      secEl.appendChild(headBtn);
+      secEl.appendChild(bodyEl);
+      box.appendChild(secEl);
+    }
+  }
+
   async function openThread(id) {
     state.openThreadId = id;
     const res = await fetch("/api/thread/" + encodeURIComponent(String(id)));
     if (!res.ok) return;
     const data = await res.json();
-    el("thread-title").textContent = "Thread #" + data.root_id + " (" + data.messages.length + ")";
-    const box = el("thread-messages");
-    box.replaceChildren();
-    for (const m of data.messages) {
-      box.appendChild(renderMessageRow(m, data.reactions || {}, false));
+    const msgs = Array.isArray(data.messages) ? data.messages : [];
+    const prevMax = state.threadSeenMaxId.get(data.root_id);
+    const unreadIds = new Set();
+    let maxId = prevMax !== undefined ? prevMax : 0;
+    for (const m of msgs) {
+      if (prevMax !== undefined && m.id > prevMax) unreadIds.add(m.id);
+      if (m.id > maxId) maxId = m.id;
     }
+    state.threadSeenMaxId.set(data.root_id, maxId);
+    renderThreadDrawer(data, unreadIds);
     el("thread-drawer").classList.remove("hidden");
     const grid = document.querySelector(".messages-grid");
     if (grid) grid.classList.add("with-thread");
     if (state.view !== "messages") setView("messages", null);
   }
+  if (el("thread-raw-toggle")) {
+    el("thread-raw-toggle").addEventListener("click", () => {
+      if (!state.threadLastData) return;
+      const rid = state.threadLastData.root_id;
+      const nextRaw = !Boolean(state.threadRawMode.get(rid));
+      state.threadRawMode.set(rid, nextRaw);
+      renderThreadDrawer(state.threadLastData, new Set());
+    });
+  }
   el("thread-close").addEventListener("click", () => {
     state.openThreadId = null;
+    state.threadLastData = null;
     el("thread-drawer").classList.add("hidden");
     const grid = document.querySelector(".messages-grid");
     if (grid) grid.classList.remove("with-thread");
@@ -4232,6 +4681,11 @@ export const APP_JS = String.raw`(() => {
       renderMarkdownDom,
       renderJsonNode,
       renderDataBlock,
+      validateThreadViewModel,
+      safeProjectThread,
+      THREAD_PROJECTORS,
+      openThread,
+      renderThreadDrawer,
       getState: () => state,
     });
   }
