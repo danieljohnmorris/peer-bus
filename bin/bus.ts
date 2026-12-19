@@ -20,6 +20,9 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { runAgyHook, runAgySidecar, runAgyWatch } from "../src/agy.ts";
 import { runClaudeFastPreToolUse, runClaudeHook, runClaudeWatch } from "../src/claude.ts";
+import { runCodexHook } from "../src/codex.ts";
+import { deliverViaRexDoorbell } from "../src/rex.ts";
+import { waitForUrgentWake } from "../src/wake.ts";
 import { formatByteSize, prepareAttachments } from "../src/attachments.ts";
 import { flagList, flagString, parseCliArgs, type ParsedCliArgs } from "../src/cli-args.ts";
 import {
@@ -527,7 +530,10 @@ const USAGE = [
 	"                           remove peer-bus entries from harness configs (--purge also deletes postgres.env)",
 	"  doctor [--json]          check runtime, store, and configured harnesses",
 	"  mcp [--agent <harness>]  run the stdio MCP server",
-	"  hook agy|claude          handle Antigravity or Claude Code lifecycle hooks",
+	"  hook agy|claude|codex    handle Antigravity, Claude Code, or Codex CLI lifecycle hooks",
+	"  wait-wake --session <id> [--timeout 600] [--rex-block <b>] [--codex-thread <t>]",
+	"                           block quietly until urgent mail arrives (exit 2 + stderr for asyncRewake, 0 on timeout)",
+	"  wake-rex --block <id> --msg <id>  safe Rex v1.0.1 doorbell (primary screen + idle + allowlisted agent)",
 	"  agy-watch | agy-sidecar  push incoming peer messages into Antigravity via agentapi",
 	"  claude-watch             spool incoming peer messages for a Claude Code session",
 	"",
@@ -643,7 +649,10 @@ async function main(argv: string[]): Promise<number> {
 		if (target === "claude" || target === "claude-code") {
 			return await runClaudeHook(storeConfig);
 		}
-		throw new Error(`unknown hook target '${target}' (supported: agy, claude)`);
+		if (target === "codex") {
+			return await runCodexHook(storeConfig);
+		}
+		throw new Error(`unknown hook target '${target}' (supported: agy, claude, codex)`);
 	}
 	if (args.command === "agy-watch") {
 		const conversationId = flagString(args, "conversation") ?? process.env.ANTIGRAVITY_CONVERSATION_ID ?? "";
@@ -873,6 +882,36 @@ async function main(argv: string[]): Promise<number> {
 			if (args.flags.json) console.log(JSON.stringify(report, null, 2));
 			else console.log(formatWatchdogReport(report));
 			return 0;
+		}
+		case "wait-wake": {
+			const sessionId = flagString(args, "session") ?? (await resolveIdentity(bus, args)).id;
+			const timeoutSeconds = Number(flagString(args, "timeout") ?? 600);
+			const intervalSeconds = Number(flagString(args, "interval") ?? 1);
+			const res = await waitForUrgentWake(bus, {
+				sessionId,
+				reader: flagString(args, "reader") ?? "wait-wake",
+				timeoutSeconds: Number.isFinite(timeoutSeconds) ? timeoutSeconds : 600,
+				intervalMs: Math.max(50, Math.round((Number.isFinite(intervalSeconds) ? intervalSeconds : 1) * 1000)),
+				rexBlock: flagString(args, "rex-block") ?? null,
+				codexThread: flagString(args, "codex-thread") ?? null,
+			});
+			if (res.woke && res.stderrText) {
+				process.stderr.write(res.stderrText);
+			}
+			return res.exitCode;
+		}
+		case "wake-rex": {
+			const blockId = flagString(args, "block") ?? process.env.REX_BLOCK ?? "";
+			const msgId = Number(flagString(args, "msg") ?? args.positional.shift() ?? 0);
+			if (!blockId || !msgId) {
+				throw new Error("wake-rex requires --block <rex-block-id> --msg <message-id>");
+			}
+			const row = await bus.getMessage(msgId);
+			if (!row) throw new BusError("not_found", `message #${msgId} not found`);
+			const res = deliverViaRexDoorbell(blockId, row);
+			if (args.flags.json) console.log(JSON.stringify(res, null, 2));
+			else console.log(res.delivered ? `rex doorbell delivered: ${res.pointer}` : `rex doorbell skipped: ${res.reason}`);
+			return res.delivered ? 0 : 1;
 		}
 		case "react": {
 			const msgId = Number(args.positional.shift() ?? 0);
