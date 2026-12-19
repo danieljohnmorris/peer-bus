@@ -33,6 +33,9 @@ import {
 	alive,
 	applyLabelMutation,
 	applySessionProfilePatch,
+	buildCreatedTaskProvenance,
+	buildReleasedTaskProvenance,
+	buildUpdatedTaskProvenance,
 	canonicalIso,
 	channelMatchesPrefix,
 	channelMatchesSubscription,
@@ -42,10 +45,12 @@ import {
 	extractSessionChannels,
 	extractSessionProfile,
 	extractTaskApproval,
+	extractTaskProvenance,
 	isLeaseActive,
 	labelsMatch,
 	localHost,
 	messageMatchesFilter,
+	normalizeAssignee,
 	normalizeChannel,
 	normalizeChannelList,
 	normalizeLabels,
@@ -59,13 +64,16 @@ import {
 	sleep,
 	sortSessionsForAnycast,
 	taskEffectiveState,
+	taskMatchesClaimTarget,
 	taskMatchesFilter,
 	validateApprovalReason,
 	validateMessageData,
+	validateNeedsCycle,
 	validateNeedsInput,
 	validateTaskResult,
 	validateTaskTitle,
 	type ApproveTaskOptions,
+	type AssignTaskOptions,
 	type AttachmentData,
 	type BusEventRow,
 	type BusStats,
@@ -84,6 +92,7 @@ import {
 	type MessageFilter,
 	type MessageRow,
 	type PollOptions,
+	type ProvenanceActor,
 	type PruneReport,
 	type ReactionRow,
 	type RejectTaskOptions,
@@ -1178,12 +1187,23 @@ export class PostgresBusStore implements BusStore {
 		}
 	}
 
-	async createTask(me: { id: string; name: string }, options: CreateTaskOptions): Promise<TaskRow> {
+	async createTask(
+		me: { id: string; name: string; host?: string | null; agent?: string | null },
+		options: CreateTaskOptions,
+	): Promise<TaskRow> {
 		const title = validateTaskTitle(options.title);
 		const body = (options.body ?? "").trim();
 		const channel = normalizeChannel(options.channel);
 		const labels = normalizeLabels(options.labels);
 		const needs = validateNeedsInput(options.needs);
+		const targetFor = normalizeAssignee(options.for);
+		const nowIso = canonicalIso();
+		const actor: ProvenanceActor = {
+			id: me.id,
+			name: me.name,
+			trust: inferTrustZone(me, localHost(), options.trust),
+			at: nowIso,
+		};
 		const meta: Record<string, unknown> =
 			options.meta && typeof options.meta === "object" && !Array.isArray(options.meta) ? { ...options.meta } : {};
 		meta.brief = {
@@ -1191,6 +1211,7 @@ export class PostgresBusStore implements BusStore {
 			rev: 1,
 			original_author_id: me.id,
 		} satisfies TaskBriefMeta;
+		meta.provenance = buildCreatedTaskProvenance(actor, targetFor, needs);
 		if (options.paths && options.paths.length > 0) {
 			meta.reservation = {
 				repo: normalizeRepoKey(options.repo),
@@ -1225,7 +1246,15 @@ export class PostgresBusStore implements BusStore {
 				entityId: created.id,
 				channel: created.channel,
 				actor: me,
-				payload: { id: created.id, title: created.title, status: created.status, epoch: created.epoch, needs: created.needs },
+				payload: {
+					id: created.id,
+					title: created.title,
+					status: created.status,
+					epoch: created.epoch,
+					needs: created.needs,
+					for: targetFor,
+					assigned_by: actor,
+				},
 			});
 			return created;
 		});
@@ -1239,6 +1268,18 @@ export class PostgresBusStore implements BusStore {
 		const nowMs = options.nowMs ?? Date.now();
 		const nowIso = canonicalIso(nowMs);
 		const trust = inferTrustZone(me, localHost(), options.trust);
+		const hasTitleOrBody =
+			(options.title !== undefined && options.title !== null) ||
+			(options.body !== undefined && options.body !== null);
+		const hasNeeds = options.needs !== undefined;
+		const hasFor = options.for !== undefined;
+		if ((hasNeeds || hasFor) && (trust === "external_bridge" || trust === "untrusted")) {
+			throw new BusError("permission_denied", `trust zone '${trust}' cannot modify task assignment or dependencies`);
+		}
+		const parsedNeeds = hasNeeds ? validateNeedsInput(options.needs) : null;
+		const parsedFor = hasFor ? normalizeAssignee(options.for) : null;
+		const actor: ProvenanceActor = { id: me.id, name: me.name, trust, at: nowIso };
+
 		return await this.withTx(async (tx) => {
 			const locked = (
 				await tx.unsafe<Record<string, unknown>>("select * from bus.tasks where id = $1 for update", [id])
@@ -1251,66 +1292,86 @@ export class PostgresBusStore implements BusStore {
 			const nextTitle =
 				options.title !== undefined && options.title !== null ? validateTaskTitle(options.title) : task.title;
 			const nextBody = options.body !== undefined && options.body !== null ? options.body.trim() : task.body;
-			const evaluation = evaluateBriefEdit(task, me, nextTitle, nextBody, trust);
 
-			if (evaluation.mustHold) {
-				const pending: PendingBriefEdit = {
-					title: nextTitle,
-					body: nextBody,
-					sha256: computeBriefHash(nextTitle, nextBody),
-					editor_id: me.id,
-					editor_name: me.name,
-					editor_trust: trust,
-					edited_at: nowIso,
-					prev_status: task.status === "claimed" ? "claimed" : "open",
-					reasons: evaluation.reasons,
-					...(evaluation.injectionFindings.length > 0 ? { injection_findings: evaluation.injectionFindings } : {}),
-				};
-				const prompt = `Brief edit by ${me.name} auto-blocked (${evaluation.reasons.join("; ")}) — approve to apply or reject to keep original brief`;
-				const approval: TaskApprovalMeta = {
-					prompt,
-					requested_at: nowIso,
-					requested_by_id: me.id,
-					requested_by_name: me.name,
-					required_policy: "human_only",
-				};
-				const nextMeta = { ...task.meta, pending_brief_edit: pending, approval };
-				const rows = await tx.unsafe<Record<string, unknown>>(
-					`update bus.tasks
-					    set status = 'waiting_human',
-					        lease_expires_at = null,
-					        epoch = epoch + 1,
-					        meta = $2::text::jsonb,
-					        updated_at = $3::timestamptz
-					  where id = $1
-					  returning *`,
-					[id, JSON.stringify(nextMeta), nowIso],
-				);
-				const held = normalizePgTaskRow(rows[0]!);
-				await this.emitEventTx(tx, {
-					ts: nowIso,
-					type: "task.held",
-					entityId: held.id,
-					channel: held.channel,
-					actor: me,
-					payload: { id: held.id, title: held.title, status: "waiting_human", epoch: held.epoch, prompt, reasons: evaluation.reasons },
-				});
-				return held;
+			if (hasNeeds) {
+				const allRows = (await tx.unsafe<Record<string, unknown>>("select * from bus.tasks")).map(normalizePgTaskRow);
+				validateNeedsCycle(id, parsedNeeds!, allRows);
 			}
 
+			if (hasTitleOrBody) {
+				const evaluation = evaluateBriefEdit(task, me, nextTitle, nextBody, trust);
+				if (evaluation.mustHold) {
+					const pending: PendingBriefEdit = {
+						title: nextTitle,
+						body: nextBody,
+						sha256: computeBriefHash(nextTitle, nextBody),
+						editor_id: me.id,
+						editor_name: me.name,
+						editor_trust: trust,
+						edited_at: nowIso,
+						prev_status: task.status === "claimed" ? "claimed" : "open",
+						reasons: evaluation.reasons,
+						...(evaluation.injectionFindings.length > 0 ? { injection_findings: evaluation.injectionFindings } : {}),
+					};
+					const prompt = `Brief edit by ${me.name} auto-blocked (${evaluation.reasons.join("; ")}) — approve to apply or reject to keep original brief`;
+					const approval: TaskApprovalMeta = {
+						prompt,
+						requested_at: nowIso,
+						requested_by_id: me.id,
+						requested_by_name: me.name,
+						required_policy: "human_only",
+					};
+					const nextMeta = { ...task.meta, pending_brief_edit: pending, approval };
+					const rows = await tx.unsafe<Record<string, unknown>>(
+						`update bus.tasks
+						    set status = 'waiting_human',
+						        lease_expires_at = null,
+						        epoch = epoch + 1,
+						        meta = $2::text::jsonb,
+						        updated_at = $3::timestamptz
+						  where id = $1
+						  returning *`,
+						[id, JSON.stringify(nextMeta), nowIso],
+					);
+					const held = normalizePgTaskRow(rows[0]!);
+					await this.emitEventTx(tx, {
+						ts: nowIso,
+						type: "task.held",
+						entityId: held.id,
+						channel: held.channel,
+						actor: me,
+						payload: { id: held.id, title: held.title, status: "waiting_human", epoch: held.epoch, prompt, reasons: evaluation.reasons },
+					});
+					return held;
+				}
+			}
+
+			const nextNeeds = hasNeeds ? parsedNeeds! : task.needs;
+			const nextMeta: Record<string, unknown> = { ...task.meta };
 			const prevBrief = extractTaskBrief(task.meta);
-			const nextBrief: TaskBriefMeta = {
-				sha256: computeBriefHash(nextTitle, nextBody),
-				rev: (prevBrief?.rev ?? 1) + 1,
-				original_author_id: prevBrief?.original_author_id || task.created_by_id,
-			};
-			const nextMeta = { ...task.meta, brief: nextBrief };
+			let nextRev = prevBrief?.rev ?? 1;
+			if (hasTitleOrBody) {
+				nextRev = (prevBrief?.rev ?? 1) + 1;
+				nextMeta.brief = {
+					sha256: computeBriefHash(nextTitle, nextBody),
+					rev: nextRev,
+					original_author_id: prevBrief?.original_author_id || task.created_by_id,
+				} satisfies TaskBriefMeta;
+			}
+			const nextProv = buildUpdatedTaskProvenance(task, actor, {
+				hasFor,
+				nextFor: parsedFor,
+				hasNeeds,
+				nextNeeds,
+			});
+			if (nextProv) nextMeta.provenance = nextProv;
+
 			const rows = await tx.unsafe<Record<string, unknown>>(
 				`update bus.tasks
-				    set title = $2, body = $3, meta = $4::text::jsonb, updated_at = $5::timestamptz
+				    set title = $2, body = $3, needs = $4::text::jsonb, meta = $5::text::jsonb, updated_at = $6::timestamptz
 				  where id = $1
 				  returning *`,
-				[id, nextTitle, nextBody, JSON.stringify(nextMeta), nowIso],
+				[id, nextTitle, nextBody, JSON.stringify(nextNeeds), JSON.stringify(nextMeta), nowIso],
 			);
 			const updated = normalizePgTaskRow(rows[0]!);
 			await this.emitEventTx(tx, {
@@ -1319,7 +1380,119 @@ export class PostgresBusStore implements BusStore {
 				entityId: updated.id,
 				channel: updated.channel,
 				actor: me,
-				payload: { id: updated.id, title: updated.title, status: updated.status, rev: nextBrief.rev },
+				payload: {
+					id: updated.id,
+					title: updated.title,
+					status: updated.status,
+					rev: nextRev,
+					needs: updated.needs,
+					...(nextProv
+						? {
+								for: nextProv.for,
+								assigned_by: nextProv.assigned_by,
+								released_by: nextProv.released_by,
+								needs_by: nextProv.needs_by,
+							}
+						: {}),
+				},
+			});
+			return updated;
+		});
+	}
+
+	async assignTask(
+		id: number,
+		me: { id: string; name: string; host?: string | null; agent?: string | null },
+		options: AssignTaskOptions,
+	): Promise<TaskRow> {
+		const nowMs = options.nowMs ?? Date.now();
+		const nowIso = canonicalIso(nowMs);
+		const trust = inferTrustZone(me, localHost(), options.trust);
+		if (trust === "external_bridge" || trust === "untrusted") {
+			throw new BusError("permission_denied", `trust zone '${trust}' cannot assign tasks`);
+		}
+		const nextFor = normalizeAssignee(options.for);
+		const actor: ProvenanceActor = { id: me.id, name: me.name, trust, at: nowIso };
+
+		return await this.withTx(async (tx) => {
+			const locked = (
+				await tx.unsafe<Record<string, unknown>>("select * from bus.tasks where id = $1 for update", [id])
+			).map(normalizePgTaskRow);
+			const task = locked[0];
+			if (!task) throw new BusError("task_not_found", `task #${id} not found`);
+			if (task.status === "completed" || task.status === "failed" || task.status === "cancelled" || task.status === "waiting_human") {
+				throw new BusError("invalid_state", `task #${id} cannot be assigned while ${task.status}`);
+			}
+			if (task.status === "claimed" && nextFor === null) {
+				if (task.claimed_by_id !== me.id && trust !== "human_supervisor") {
+					throw new BusError(
+						"permission_denied",
+						`task #${id} is claimed by ${task.claimed_by_name ?? task.claimed_by_id}; only owner or human_supervisor can return it to the pool`,
+					);
+				}
+				const provenance = buildReleasedTaskProvenance(task, actor);
+				const nextMeta = { ...task.meta, provenance };
+				const rows = await tx.unsafe<Record<string, unknown>>(
+					`update bus.tasks
+					    set status = 'open',
+					        claimed_by_id = null,
+					        claimed_by_name = null,
+					        lease_expires_at = null,
+					        epoch = epoch + 1,
+					        meta = $2::text::jsonb,
+					        updated_at = $3::timestamptz
+					  where id = $1
+					  returning *`,
+					[id, JSON.stringify(nextMeta), nowIso],
+				);
+				const updated = normalizePgTaskRow(rows[0]!);
+				await this.emitEventTx(tx, {
+					ts: nowIso,
+					type: "task.released",
+					entityId: updated.id,
+					channel: updated.channel,
+					actor: me,
+					payload: {
+						id: updated.id,
+						title: updated.title,
+						status: "open",
+						epoch: updated.epoch,
+						for: null,
+						assigned_by: actor,
+						released_by: actor,
+					},
+				});
+				return updated;
+			}
+			const nextProv = buildUpdatedTaskProvenance(task, actor, {
+				hasFor: true,
+				nextFor,
+				hasNeeds: false,
+				nextNeeds: task.needs,
+			});
+			const nextMeta = nextProv ? { ...task.meta, provenance: nextProv } : task.meta;
+			const rows = await tx.unsafe<Record<string, unknown>>(
+				`update bus.tasks
+				    set meta = $2::text::jsonb, updated_at = $3::timestamptz
+				  where id = $1
+				  returning *`,
+				[id, JSON.stringify(nextMeta), nowIso],
+			);
+			const updated = normalizePgTaskRow(rows[0]!);
+			await this.emitEventTx(tx, {
+				ts: nowIso,
+				type: "task.updated",
+				entityId: updated.id,
+				channel: updated.channel,
+				actor: me,
+				payload: {
+					id: updated.id,
+					title: updated.title,
+					status: updated.status,
+					for: nextProv?.for ?? nextFor,
+					assigned_by: nextProv?.assigned_by ?? null,
+					released_by: nextProv?.released_by ?? null,
+				},
 			});
 			return updated;
 		});
@@ -1393,13 +1566,17 @@ export class PostgresBusStore implements BusStore {
 		return rows.filter((t) => taskMatchesFilter(t, byId, options, nowMs)).slice(0, limit);
 	}
 
-	async claimTask(me: { id: string; name: string }, options: ClaimTaskOptions = {}): Promise<TaskRow | null> {
+	async claimTask(
+		me: { id: string; name: string; host?: string | null; agent?: string | null },
+		options: ClaimTaskOptions = {},
+	): Promise<TaskRow | null> {
 		const leaseSec = clampLeaseSeconds(options.leaseSeconds);
 		const nowMs = options.nowMs ?? Date.now();
 		const nowIso = canonicalIso(nowMs);
 		const expiresIso = canonicalIso(nowMs + leaseSec * 1000);
 		const channelFilter = normalizeChannel(options.channel);
 		const labelsFilter = options.labels ? normalizeLabels(options.labels) : null;
+		const claimTrust = inferTrustZone(me, localHost(), options.trust);
 
 		return await this.withTx(async (tx) => {
 			// Read completed prerequisite ids without FOR UPDATE so concurrent claimers never hide completed deps
@@ -1446,6 +1623,12 @@ export class PostgresBusStore implements BusStore {
 				if (eff !== "ready") {
 					throw new BusError("invalid_state", `task #${candidate.id} cannot be claimed in state ${eff}`);
 				}
+				if (!taskMatchesClaimTarget(candidate, me, { for: options.for })) {
+					if (!(options.force && claimTrust === "human_supervisor")) {
+						const assignedTo = extractTaskProvenance(candidate.meta)?.for ?? "another peer";
+						throw new BusError("permission_denied", `task #${candidate.id} is assigned to '${assignedTo}'`);
+					}
+				}
 			} else {
 				// Lock ONLY claimable candidate rows (open or lease-expired claimed)
 				const candidates = (
@@ -1463,7 +1646,8 @@ export class PostgresBusStore implements BusStore {
 					(t) =>
 						taskEffectiveState(t, depMap, nowMs) === "ready" &&
 						channelMatchesPrefix(t.channel, channelFilter) &&
-						labelsMatch(t.labels, labelsFilter),
+						labelsMatch(t.labels, labelsFilter) &&
+						taskMatchesClaimTarget(t, me, { for: options.for }),
 				);
 				if (!candidate) return null;
 			}
@@ -1671,27 +1855,65 @@ export class PostgresBusStore implements BusStore {
 	async releaseTask(
 		id: number,
 		epoch: number,
-		me: { id: string; name: string },
+		me: { id: string; name: string; host?: string | null; agent?: string | null },
 		nowMs = Date.now(),
 	): Promise<TaskRow> {
 		const nowIso = canonicalIso(nowMs);
-		return await this.fencedTaskUpdate(
-			id,
-			epoch,
-			me,
-			nowMs,
-			`update bus.tasks
-			    set status = 'open', claimed_by_id = null, claimed_by_name = null,
-			        lease_expires_at = null, updated_at = $4::timestamptz
-			  where id = $1 and status = 'claimed' and claimed_by_id = $2 and epoch = $3 and lease_expires_at > $4::timestamptz
-			  returning *`,
-			[id, me.id, epoch, nowIso],
-			(row) => ({
+		const actor: ProvenanceActor = {
+			id: me.id,
+			name: me.name,
+			trust: inferTrustZone(me, localHost()),
+			at: nowIso,
+		};
+		return await this.withTx(async (tx) => {
+			const locked = (
+				await tx.unsafe<Record<string, unknown>>("select * from bus.tasks where id = $1 for update", [id])
+			).map(normalizePgTaskRow);
+			const task = locked[0];
+			if (!task) throw new BusError("task_not_found", `task #${id} not found`);
+			if (task.status === "waiting_human") {
+				throw new BusError("invalid_state", `task #${id} is waiting_human and cannot be updated until decided`);
+			}
+			if (
+				task.status !== "claimed" ||
+				task.claimed_by_id !== me.id ||
+				task.epoch !== epoch ||
+				!isLeaseActive(task, nowMs)
+			) {
+				throw new BusError(
+					"claim_lost",
+					`claim lost on task #${id} (expected epoch=${epoch} by ${me.id}; current status=${task.status}, owner=${task.claimed_by_id ?? "none"}, epoch=${task.epoch})`,
+				);
+			}
+			const provenance = buildReleasedTaskProvenance(task, actor);
+			const nextMeta = { ...task.meta, provenance };
+			const rows = await tx.unsafe<Record<string, unknown>>(
+				`update bus.tasks
+				    set status = 'open', claimed_by_id = null, claimed_by_name = null,
+				        lease_expires_at = null, meta = $2::text::jsonb, updated_at = $3::timestamptz
+				  where id = $1
+				  returning *`,
+				[id, JSON.stringify(nextMeta), nowIso],
+			);
+			const row = normalizePgTaskRow(rows[0]!);
+			await this.emitEventTx(tx, {
 				ts: nowIso,
 				type: "task.released",
-				payload: { id: row.id, title: row.title, status: "open", epoch: row.epoch },
-			}),
-		);
+				entityId: row.id,
+				channel: row.channel,
+				actor: me,
+				payload: {
+					id: row.id,
+					title: row.title,
+					status: "open",
+					epoch: row.epoch,
+					for: null,
+					assigned_by: actor,
+					released_by: actor,
+				},
+			});
+			return row;
+		});
 	}
 
 	async holdTask(
@@ -1842,7 +2064,7 @@ export class PostgresBusStore implements BusStore {
 
 	async rejectTask(
 		id: number,
-		me: { id: string; name: string; agent?: string | null },
+		me: { id: string; name: string; host?: string | null; agent?: string | null },
 		options: RejectTaskOptions = {},
 	): Promise<TaskRow> {
 		const nowMs = options.nowMs ?? Date.now();
@@ -1891,6 +2113,15 @@ export class PostgresBusStore implements BusStore {
 			const nextMeta: Record<string, unknown> = { ...task.meta, approval };
 			delete nextMeta.pending_brief_edit;
 			const restoreOpen = reopen || Boolean(pendingEdit && pendingEdit.prev_status === "open" && !task.claimed_by_id);
+			if (restoreOpen) {
+				const actor: ProvenanceActor = {
+					id: me.id,
+					name: me.name,
+					trust: inferTrustZone(me, localHost()),
+					at: nowIso,
+				};
+				nextMeta.provenance = buildReleasedTaskProvenance(task, actor);
+			}
 			const updated = restoreOpen
 				? await tx.unsafe<Record<string, unknown>>(
 						`update bus.tasks

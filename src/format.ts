@@ -8,6 +8,7 @@ import { extractTaskReservation } from "./reservations.ts";
 import { isHandoffV1Data, renderHandoffV1Compact } from "./swarm.ts";
 import {
 	extractTaskApproval,
+	extractTaskProvenance,
 	taskEffectiveState,
 	type ChannelSummary,
 	type MessageRow,
@@ -182,14 +183,26 @@ export function formatTasks(rows: TaskRow[], allTasks?: TaskRow[], nowMs = Date.
 		["id", "state", "ep", "owner", "lease", "channel", "needs", "title"],
 		rows.map((t) => {
 			const eff = taskEffectiveState(t, byId, nowMs);
+			const prov = extractTaskProvenance(t.meta);
+			let owner = "-";
+			if (eff === "claimed" || eff === "waiting_human") {
+				owner = t.claimed_by_name ?? t.claimed_by_id ?? "-";
+			} else if (prov?.for) {
+				owner = `for:${prov.for}`;
+			} else if (prov?.released_by && prov.released_by.id !== t.created_by_id) {
+				owner = `pool←${prov.released_by.name}`;
+			}
+			const needsCell = t.needs.length
+				? `${t.needs.map((n) => `#${n}`).join(",")}${prov?.needs_by && prov.needs_by.id !== t.created_by_id ? ` (by ${prov.needs_by.name})` : ""}`
+				: "-";
 			return [
 				`#${t.id}`,
 				eff,
 				String(t.epoch),
-				eff === "claimed" || eff === "waiting_human" ? (t.claimed_by_name ?? t.claimed_by_id ?? "-") : "-",
+				owner,
 				eff === "claimed" ? formatLeaseRemaining(t, nowMs) : eff === "waiting_human" ? "paused" : "-",
 				t.channel ? `#${t.channel}` : "-",
-				t.needs.length ? t.needs.map((n) => `#${n}`).join(",") : "-",
+				needsCell,
 				t.title,
 			];
 		}),
@@ -204,6 +217,18 @@ export function formatTaskDetail(task: TaskRow, allTasks?: TaskRow[], nowMs = Da
 		`  created: ${task.ts} by ${task.created_by_name} (${task.created_by_id})`,
 		`  epoch: ${task.epoch}${task.channel ? `  channel: #${task.channel}` : ""}`,
 	];
+	const prov = extractTaskProvenance(task.meta);
+	if (prov) {
+		const targetDesc = prov.for ? prov.for : "open pool";
+		const assignedByDesc = prov.assigned_by ? ` (assigned_by: ${prov.assigned_by.name} [${prov.assigned_by.trust}])` : "";
+		lines.push(`  for: ${targetDesc}${assignedByDesc}`);
+		if (prov.released_by) {
+			lines.push(`  released_by: ${prov.released_by.name} (${prov.released_by.id}, ${prov.released_by.trust}) at ${prov.released_by.at}`);
+		}
+		if (prov.needs_by) {
+			lines.push(`  needs_by: ${prov.needs_by.name} (${prov.needs_by.id}, ${prov.needs_by.trust})`);
+		}
+	}
 	const labelEntries = Object.entries(task.labels);
 	if (labelEntries.length > 0) {
 		lines.push(`  labels: ${labelEntries.map(([k, v]) => `${k}=${v}`).join(", ")}`);

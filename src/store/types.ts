@@ -291,9 +291,39 @@ export interface TaskApprovalMeta {
 	note?: string | null;
 }
 
+export interface ProvenanceActor {
+	id: string;
+	name: string;
+	trust: TrustZone;
+	at: string;
+}
+
+export interface TaskProvenanceMeta {
+	created_by: ProvenanceActor;
+	for: string | null;
+	assigned_by: ProvenanceActor | null;
+	released_by: ProvenanceActor | null;
+	needs_by: ProvenanceActor | null;
+}
+
+export interface TaskProvenanceView {
+	for: string | null;
+	assigned_by: ProvenanceActor | null;
+	released_by: ProvenanceActor | null;
+	needs_by: ProvenanceActor | null;
+}
+
 export interface UpdateTaskOptions {
 	title?: string | null;
 	body?: string | null;
+	needs?: number[] | null;
+	for?: string | null;
+	trust?: TrustZone;
+	nowMs?: number;
+}
+
+export interface AssignTaskOptions {
+	for: string | null;
 	trust?: TrustZone;
 	nowMs?: number;
 }
@@ -338,6 +368,8 @@ export interface CreateTaskOptions {
 	channel?: string | null;
 	labels?: Record<string, string> | null;
 	needs?: number[] | null;
+	for?: string | null;
+	trust?: TrustZone;
 	meta?: Record<string, unknown> | null;
 	paths?: string[] | null;
 	repo?: string | null;
@@ -361,6 +393,9 @@ export interface ClaimTaskOptions {
 	paths?: string[] | null;
 	repo?: string | null;
 	exclusive?: boolean;
+	for?: string | null;
+	force?: boolean;
+	trust?: TrustZone;
 }
 
 export interface ReserveTaskOptions {
@@ -454,16 +489,27 @@ export interface BusStore {
 		timeoutMs: number,
 		intervalMs?: number,
 	): Promise<MessageRow | null>;
-	createTask(me: { id: string; name: string }, options: CreateTaskOptions): Promise<TaskRow>;
+	createTask(
+		me: { id: string; name: string; host?: string | null; agent?: string | null },
+		options: CreateTaskOptions,
+	): Promise<TaskRow>;
 	updateTask(
 		id: number,
 		me: { id: string; name: string; host?: string | null; agent?: string | null },
 		options: UpdateTaskOptions,
 	): Promise<TaskRow>;
+	assignTask(
+		id: number,
+		me: { id: string; name: string; host?: string | null; agent?: string | null },
+		options: AssignTaskOptions,
+	): Promise<TaskRow>;
 	reserveTask(me: { id: string; name: string }, options: ReserveTaskOptions): Promise<TaskRow>;
 	getTask(id: number): Promise<TaskRow | null>;
 	listTasks(options?: ListTasksOptions): Promise<TaskRow[]>;
-	claimTask(me: { id: string; name: string }, options?: ClaimTaskOptions): Promise<TaskRow | null>;
+	claimTask(
+		me: { id: string; name: string; host?: string | null; agent?: string | null },
+		options?: ClaimTaskOptions,
+	): Promise<TaskRow | null>;
 	renewTask(
 		id: number,
 		epoch: number,
@@ -487,7 +533,12 @@ export interface BusStore {
 		nowMs?: number,
 		metaPatch?: Record<string, unknown> | null,
 	): Promise<TaskRow>;
-	releaseTask(id: number, epoch: number, me: { id: string; name: string }, nowMs?: number): Promise<TaskRow>;
+	releaseTask(
+		id: number,
+		epoch: number,
+		me: { id: string; name: string; host?: string | null; agent?: string | null },
+		nowMs?: number,
+	): Promise<TaskRow>;
 	holdTask(
 		id: number,
 		epoch: number,
@@ -502,7 +553,7 @@ export interface BusStore {
 	): Promise<TaskRow>;
 	rejectTask(
 		id: number,
-		me: { id: string; name: string; agent?: string | null },
+		me: { id: string; name: string; host?: string | null; agent?: string | null },
 		options?: RejectTaskOptions,
 	): Promise<TaskRow>;
 	cancelTask(id: number, me: { id: string; name: string }): Promise<TaskRow>;
@@ -911,6 +962,214 @@ export function validateNeedsInput(raw?: readonly number[] | null): number[] {
 		out.push(id);
 	}
 	return out;
+}
+
+export const MAX_ASSIGNEE_CHARS = 128;
+
+export function normalizeAssignee(raw?: string | null): string | null {
+	if (raw === undefined || raw === null) return null;
+	if (typeof raw !== "string") {
+		throw new BusError("validation_error", "assignee must be a string or null");
+	}
+	if (LABEL_CONTROL_CHAR_RE.test(raw)) {
+		throw new BusError("validation_error", "assignee must not contain control characters");
+	}
+	const trimmed = raw.trim();
+	if (!trimmed) return null;
+	if (trimmed.length > MAX_ASSIGNEE_CHARS) {
+		throw new BusError("validation_error", `assignee exceeds ${MAX_ASSIGNEE_CHARS} chars`);
+	}
+	return trimmed;
+}
+
+function parseProvenanceActor(raw: unknown): ProvenanceActor | null {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+	const obj = raw as Record<string, unknown>;
+	if (typeof obj.id !== "string" || typeof obj.name !== "string" || typeof obj.at !== "string") return null;
+	const trust = typeof obj.trust === "string" ? (obj.trust as TrustZone) : "untrusted";
+	return { id: obj.id, name: obj.name, trust, at: obj.at };
+}
+
+export function extractTaskProvenance(meta?: Record<string, unknown> | null): TaskProvenanceMeta | null {
+	if (!meta || typeof meta !== "object" || Array.isArray(meta)) return null;
+	const raw = meta.provenance;
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+	const obj = raw as Record<string, unknown>;
+	const createdBy = parseProvenanceActor(obj.created_by);
+	if (!createdBy) return null;
+	const forVal = typeof obj.for === "string" && obj.for.trim() ? obj.for.trim() : null;
+	return {
+		created_by: createdBy,
+		for: forVal,
+		assigned_by: parseProvenanceActor(obj.assigned_by),
+		released_by: parseProvenanceActor(obj.released_by),
+		needs_by: parseProvenanceActor(obj.needs_by),
+	};
+}
+
+export function formatTaskProvenanceView(task: Pick<TaskRow, "meta">): TaskProvenanceView {
+	const prov = extractTaskProvenance(task.meta);
+	if (!prov) {
+		return { for: null, assigned_by: null, released_by: null, needs_by: null };
+	}
+	return {
+		for: prov.for,
+		assigned_by: prov.assigned_by,
+		released_by: prov.released_by,
+		needs_by: prov.needs_by,
+	};
+}
+
+export function needsListsEqual(a: readonly number[], b: readonly number[]): boolean {
+	if (a.length !== b.length) return false;
+	const setA = new Set(a);
+	if (setA.size !== b.length) return false;
+	for (const id of b) {
+		if (!setA.has(id)) return false;
+	}
+	return true;
+}
+
+export function validateNeedsCycle(
+	taskId: number,
+	nextNeeds: readonly number[],
+	allTasks: ReadonlyArray<Pick<TaskRow, "id" | "status" | "needs">>,
+): void {
+	const byId = new Map(allTasks.map((t) => [t.id, t]));
+	for (const depId of nextNeeds) {
+		if (depId === taskId) {
+			throw new BusError("invalid_dependency", `task #${taskId} cannot depend on itself`);
+		}
+		const dep = byId.get(depId);
+		if (!dep) {
+			throw new BusError("invalid_dependency", `dependency task #${depId} does not exist`);
+		}
+		if (dep.status === "cancelled") {
+			throw new BusError("invalid_dependency", `dependency task #${depId} is cancelled`);
+		}
+	}
+	// DFS from each dependency to ensure taskId is not reachable (cycle check)
+	const visited = new Set<number>();
+	const stack = [...nextNeeds];
+	while (stack.length > 0) {
+		const cur = stack.pop()!;
+		if (cur === taskId) {
+			throw new BusError("invalid_dependency", `dependency cycle detected involving task #${taskId}`);
+		}
+		if (visited.has(cur)) continue;
+		visited.add(cur);
+		const node = byId.get(cur);
+		if (!node || !Array.isArray(node.needs)) continue;
+		for (const next of node.needs) {
+			if (next === taskId) {
+				throw new BusError("invalid_dependency", `dependency cycle detected involving task #${taskId}`);
+			}
+			if (!visited.has(next)) stack.push(next);
+		}
+	}
+}
+
+function legacyCreatedByFallback(task: Pick<TaskRow, "created_by_id" | "created_by_name" | "ts">): ProvenanceActor {
+	return {
+		id: task.created_by_id,
+		name: task.created_by_name,
+		trust: task.created_by_id.startsWith("cli:") || task.created_by_id === "ui:supervisor"
+			? "human_supervisor"
+			: "local_verified_peer",
+		at: task.ts,
+	};
+}
+
+export function buildCreatedTaskProvenance(
+	actor: ProvenanceActor,
+	targetFor: string | null,
+	needs: readonly number[],
+): TaskProvenanceMeta {
+	return {
+		created_by: actor,
+		for: targetFor,
+		assigned_by: actor,
+		released_by: null,
+		needs_by: needs.length > 0 ? actor : null,
+	};
+}
+
+export function buildReleasedTaskProvenance(
+	task: Pick<TaskRow, "created_by_id" | "created_by_name" | "ts" | "meta">,
+	actor: ProvenanceActor,
+): TaskProvenanceMeta {
+	const prev = extractTaskProvenance(task.meta);
+	return {
+		created_by: prev?.created_by ?? legacyCreatedByFallback(task),
+		for: null,
+		assigned_by: actor,
+		released_by: actor,
+		needs_by: prev?.needs_by ?? null,
+	};
+}
+
+export function buildUpdatedTaskProvenance(
+	task: Pick<TaskRow, "created_by_id" | "created_by_name" | "ts" | "needs" | "meta">,
+	actor: ProvenanceActor,
+	patch: {
+		hasFor: boolean;
+		nextFor: string | null;
+		hasNeeds: boolean;
+		nextNeeds: readonly number[];
+	},
+): TaskProvenanceMeta | null {
+	const prev = extractTaskProvenance(task.meta);
+	if (!patch.hasFor && !patch.hasNeeds) {
+		return prev;
+	}
+	const prevFor = prev?.for ?? null;
+	let nextFor = prevFor;
+	let nextAssignedBy = prev?.assigned_by ?? null;
+	let nextReleasedBy = prev?.released_by ?? null;
+	let nextNeedsBy = prev?.needs_by ?? null;
+	let changed = false;
+
+	if (patch.hasFor) {
+		nextFor = patch.nextFor;
+		if (nextFor !== prevFor || nextAssignedBy === null) {
+			nextAssignedBy = actor;
+			if (nextFor === null && (prevFor !== null || prev?.assigned_by === null)) {
+				nextReleasedBy = actor;
+			}
+			changed = true;
+		}
+	}
+
+	if (patch.hasNeeds) {
+		const needsChanged = !needsListsEqual(task.needs, patch.nextNeeds);
+		if (needsChanged) {
+			nextNeedsBy = patch.nextNeeds.length > 0 ? actor : null;
+			changed = true;
+		}
+	}
+
+	if (!changed && prev) return prev;
+	if (!changed && !prev) return null;
+
+	return {
+		created_by: prev?.created_by ?? legacyCreatedByFallback(task),
+		for: nextFor,
+		assigned_by: nextAssignedBy,
+		released_by: nextReleasedBy,
+		needs_by: nextNeedsBy,
+	};
+}
+
+export function taskMatchesClaimTarget(
+	task: Pick<TaskRow, "meta">,
+	me: { id: string; name: string },
+	options?: { for?: string | null },
+): boolean {
+	const target = extractTaskProvenance(task.meta)?.for ?? null;
+	if (!target) return true;
+	if (target === me.id || target === me.name) return true;
+	if (options?.for && target === options.for.trim()) return true;
+	return false;
 }
 
 /**

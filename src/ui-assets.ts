@@ -2375,6 +2375,18 @@ export const APP_JS = String.raw`(() => {
     li.appendChild(main);
 
     const right = mk("span", "task-right");
+    const prov = t.meta && t.meta.provenance && typeof t.meta.provenance === "object" ? t.meta.provenance : null;
+    if (prov && prov.for) {
+      right.appendChild(mk("span", "meta-chip task-prov-chip", "for " + prov.for));
+    } else if (
+      (eff === "open" || eff === "ready") &&
+      prov &&
+      prov.released_by &&
+      prov.released_by.id &&
+      prov.released_by.id !== t.created_by_id
+    ) {
+      right.appendChild(mk("span", "meta-chip task-prov-chip", "pool ← " + shortSessionName(prov.released_by.name || prov.released_by.id)));
+    }
     if (t.channel) right.appendChild(mk("span", "", "#" + t.channel));
     if (eff === "claimed") {
       right.appendChild(mk("span", "", "by " + (t.claimed_by_name || t.claimed_by_id || "-")));

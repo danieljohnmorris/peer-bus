@@ -48,6 +48,8 @@ export const CLI_BOOLEAN_FLAGS = new Set([
 	"async",
 	"return-diff",
 	"ed25519",
+	"pool",
+	"clear-needs",
 ]);
 
 export const CLI_MULTI_FLAGS = new Set([

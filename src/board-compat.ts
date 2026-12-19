@@ -19,6 +19,7 @@ import {
 } from "./security.ts";
 import {
 	BusError,
+	formatTaskProvenanceView,
 	localHost,
 	notifyTaskApprovalDecision,
 	sessionMatchesRole,
@@ -28,8 +29,16 @@ import {
 	type BusStore,
 	type Kind,
 	type TaskFilterStatus,
+	type TaskRow,
 	type TrustZone,
 } from "./store/index.ts";
+
+function serializeBoardTask(task: TaskRow) {
+	return {
+		...task,
+		...formatTaskProvenanceView(task),
+	};
+}
 import { inspectSwarmHealth, isHandoffV1Data, validateHandoffV1 } from "./swarm.ts";
 
 const MAX_BODY_BYTES = 64 * 1024;
@@ -365,6 +374,7 @@ export async function startBoardCompatServer(
 						"post_message_labels",
 						"reactions",
 						"tasks",
+						"task_provenance",
 						"reservations",
 						"brief_edit_autoblock",
 						"sse_events",
@@ -531,7 +541,7 @@ export async function startBoardCompatServer(
 					const channel = url.searchParams.get("channel") ?? undefined;
 					const limit = Math.min(200, Math.max(1, Number(url.searchParams.get("limit") ?? 50)));
 					const tasks = await store.listTasks({ status, channel, limit });
-					sendJson(res, 200, { tasks });
+					sendJson(res, 200, { tasks: tasks.map(serializeBoardTask) });
 					return;
 				}
 				if (method === "POST") {
@@ -543,6 +553,7 @@ export async function startBoardCompatServer(
 						body.labels && typeof body.labels === "object" && !Array.isArray(body.labels)
 							? (body.labels as Record<string, string>)
 							: undefined;
+					const targetFor = typeof body.for === "string" ? body.for : null;
 					assertNoInlineSecrets({ title, body: taskBody, labels }, "POST /tasks");
 					const task = await store.createTask(actor, {
 						title,
@@ -550,11 +561,13 @@ export async function startBoardCompatServer(
 						channel: typeof body.channel === "string" ? body.channel : undefined,
 						labels,
 						needs: Array.isArray(body.needs) ? body.needs.map(Number) : undefined,
+						for: targetFor,
+						trust: actor.trust,
 						paths: Array.isArray(body.paths) ? body.paths.map(String) : undefined,
 						repo: typeof body.repo === "string" ? body.repo : undefined,
 						exclusive: typeof body.exclusive === "boolean" ? body.exclusive : undefined,
 					});
-					sendJson(res, 201, { task });
+					sendJson(res, 201, { task: serializeBoardTask(task) });
 					return;
 				}
 			}
@@ -569,6 +582,8 @@ export async function startBoardCompatServer(
 							? (body.labels as Record<string, string>)
 							: undefined,
 					leaseSeconds: typeof body.lease_seconds === "number" ? body.lease_seconds : undefined,
+					for: typeof body.for === "string" ? body.for : undefined,
+					trust: actor.trust,
 					paths: Array.isArray(body.paths) ? body.paths.map(String) : undefined,
 					repo: typeof body.repo === "string" ? body.repo : undefined,
 					exclusive: typeof body.exclusive === "boolean" ? body.exclusive : undefined,
@@ -578,7 +593,7 @@ export async function startBoardCompatServer(
 					res.end();
 					return;
 				}
-				sendJson(res, 200, { task });
+				sendJson(res, 200, { task: serializeBoardTask(task) });
 				return;
 			}
 
@@ -591,7 +606,7 @@ export async function startBoardCompatServer(
 						sendJson(res, 404, { error: "task_not_found", message: `task #${id} not found` });
 						return;
 					}
-					sendJson(res, 200, { task });
+					sendJson(res, 200, { task: serializeBoardTask(task) });
 					return;
 				}
 				if (method === "PATCH") {
@@ -599,18 +614,29 @@ export async function startBoardCompatServer(
 					const actor = extractActor(req, body, authed);
 					const title = typeof body.title === "string" ? body.title : undefined;
 					const taskBody = typeof body.body === "string" ? body.body : undefined;
+					const needs = Array.isArray(body.needs) ? body.needs.map(Number) : undefined;
+					const targetFor =
+						body.pool === true
+							? null
+							: body.for === null
+								? null
+								: typeof body.for === "string"
+									? body.for
+									: undefined;
 					assertNoInlineSecrets({ title, body: taskBody }, `PATCH /tasks/${id}`);
 					const task = await store.updateTask(id, actor, {
 						title,
 						body: taskBody,
+						needs,
+						for: targetFor,
 						trust: actor.trust,
 					});
-					sendJson(res, 200, { task });
+					sendJson(res, 200, { task: serializeBoardTask(task) });
 					return;
 				}
 			}
 
-			const taskActionMatch = /^\/tasks\/(\d+)\/(claim|renew|complete|fail|release|block|hold|approve|reject|cancel)$/.exec(
+			const taskActionMatch = /^\/tasks\/(\d+)\/(assign|claim|renew|complete|fail|release|block|hold|approve|reject|cancel)$/.exec(
 				path,
 			);
 			if (method === "POST" && taskActionMatch) {
@@ -622,10 +648,27 @@ export async function startBoardCompatServer(
 				const leaseSeconds = typeof body.lease_seconds === "number" ? body.lease_seconds : undefined;
 				let task;
 				switch (action) {
+					case "assign": {
+						const targetFor =
+							body.pool === true
+								? null
+								: body.for === null
+									? null
+									: typeof body.for === "string"
+										? body.for
+										: undefined;
+						if (targetFor === undefined) {
+							throw new BusError("validation_error", "assign requires 'for' (string|null) or pool: true");
+						}
+						task = await store.assignTask(id, actor, { for: targetFor, trust: actor.trust });
+						break;
+					}
 					case "claim":
 						task = await store.claimTask(actor, {
 							id,
 							leaseSeconds,
+							for: typeof body.for === "string" ? body.for : undefined,
+							trust: actor.trust,
 							paths: Array.isArray(body.paths) ? body.paths.map(String) : undefined,
 							repo: typeof body.repo === "string" ? body.repo : undefined,
 							exclusive: typeof body.exclusive === "boolean" ? body.exclusive : undefined,
@@ -672,7 +715,7 @@ export async function startBoardCompatServer(
 						task = await store.cancelTask(id, actor);
 						break;
 				}
-				sendJson(res, 200, { task });
+				sendJson(res, 200, { task: task ? serializeBoardTask(task) : null });
 				return;
 			}
 
