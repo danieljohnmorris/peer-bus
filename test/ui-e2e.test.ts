@@ -157,7 +157,7 @@ describeE2e("Real-browser Playwright E2E (dist/bus.js ui)", () => {
 
 	afterAll(async () => {
 		if (browser) await browser.close();
-	});
+	}, 20_000);
 
 	async function startBuiltUi(
 		dbPath: string,
@@ -922,7 +922,10 @@ describeE2e("Real-browser Playwright E2E (dist/bus.js ui)", () => {
 		// 1. Read-only mode: Nodes strip renders telemetry & active task chip, hides Drain/Cancel, and rejects POST with 405
 		const roServer = await startBuiltUi(dbPath);
 		const roCtx = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: "dark" });
-		cleanups.push(() => roCtx.close());
+		let roClosed = false;
+		cleanups.push(async () => {
+			if (!roClosed) await roCtx.close();
+		});
 		const roPage = await roCtx.newPage();
 		const roErrors = attachErrorWatchers(roPage);
 
@@ -947,6 +950,8 @@ describeE2e("Real-browser Playwright E2E (dist/bus.js ui)", () => {
 			return res.status;
 		}, nodeId);
 		expect(roDrainStatus).toBe(405);
+		roClosed = true;
+		await roCtx.close();
 		await roServer.stop();
 
 		// 2. Supervisor mode: Drain, SSE telemetry update -> draining badge + Resume button, and Cancel active offload task
