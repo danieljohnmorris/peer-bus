@@ -1066,7 +1066,7 @@ After all 3 succeed, reply with only OK.`
 				const fakeAgentApi = join(agyBinDir, "agentapi");
 				writeFileSync(
 					fakeAgentApi,
-					`#!/usr/bin/env node\nconst fs = require("node:fs");\nfs.appendFileSync(${JSON.stringify(deliverLog)}, JSON.stringify({ argv: process.argv.slice(2), addr: process.env.ANTIGRAVITY_LS_ADDRESS, csrf: process.env.ANTIGRAVITY_CSRF_TOKEN }) + "\\n");\n`,
+					`#!${process.execPath}\nimport { appendFileSync } from "node:fs";\nappendFileSync(${JSON.stringify(deliverLog)}, JSON.stringify({ argv: process.argv.slice(2), addr: process.env.ANTIGRAVITY_LS_ADDRESS, csrf: process.env.ANTIGRAVITY_CSRF_TOKEN }) + "\\n");\n`,
 					{ mode: 0o755 },
 				);
 				chmodSync(fakeAgentApi, 0o755);
