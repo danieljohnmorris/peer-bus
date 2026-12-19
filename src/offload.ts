@@ -4,6 +4,7 @@
  */
 import { spawn } from "node:child_process";
 import { homedir, arch as osArch, platform as osPlatform } from "node:os";
+import { isProtectedBranchName, isValidGitBranchName } from "./node-policy.ts";
 import {
 	DEFAULT_SPEC_TTL_MS,
 	MAX_OFFLOAD_DEPTH,
@@ -39,6 +40,7 @@ export interface OffloadOptions {
 	prompt?: string;
 	model?: string;
 	pushBranch?: string;
+	allowDefaultBranch?: boolean;
 	returnDiff?: boolean;
 	channel?: string;
 	syncMode?: OffloadSyncMode;
@@ -117,6 +119,18 @@ export async function runOffload(store: BusStore, options: OffloadOptions): Prom
 	}
 	if (options.mode === "agent" && (!options.harness || !options.prompt?.trim())) {
 		throw new BusError("validation_error", "offload agent mode requires --agent <claude|codex|agy|omp> and a prompt");
+	}
+	if (options.pushBranch !== undefined) {
+		const trimmedBranch = options.pushBranch.trim();
+		if (!isValidGitBranchName(trimmedBranch)) {
+			throw new BusError("validation_error", `invalid --branch '${options.pushBranch}'`);
+		}
+		if (!options.allowDefaultBranch && isProtectedBranchName(trimmedBranch)) {
+			throw new BusError(
+				"permission_denied",
+				`refusing protected --branch '${trimmedBranch}' (pass --allow-default-branch to override)`,
+			);
+		}
 	}
 
 	const channel = options.channel?.trim() || "offload";

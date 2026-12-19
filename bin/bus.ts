@@ -1492,6 +1492,7 @@ async function main(argv: string[]): Promise<number> {
 				prompt: promptText,
 				model: flagString(args, "model"),
 				pushBranch: flagString(args, "branch"),
+				allowDefaultBranch: Boolean(args.flags["allow-default-branch"]),
 				returnDiff: Boolean(args.flags["return-diff"]),
 				channel: flagString(args, "channel") ?? "offload",
 				syncMode: syncFlag,

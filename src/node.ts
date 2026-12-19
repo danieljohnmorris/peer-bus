@@ -628,9 +628,11 @@ function captureResultGitState(
 	baseSha: string | null,
 	branchName: string | undefined,
 	allowGitPush: boolean,
+	options: { pushRemote?: string; allowDefaultBranch?: boolean; onWarn?: (msg: string) => void } = {},
 ): {
 	resultBranch?: string;
 	resultCommit?: string;
+	pushed: boolean;
 	patchBuf?: Buffer;
 	changedFiles: Array<{ path: string; action: "modified" | "created" | "deleted" }>;
 } {
@@ -640,19 +642,24 @@ function captureResultGitState(
 	const hasNewCommit = Boolean(headSha && baseSha && headSha !== baseSha);
 	let resultBranch: string | undefined;
 	let resultCommit: string | undefined;
+	let pushed = false;
 
 	if (hasNewCommit && headSha) {
 		resultCommit = headSha;
-		if (branchName && !isProtectedBranchName(branchName)) {
+		const branchAllowed = Boolean(branchName && (options.allowDefaultBranch || !isProtectedBranchName(branchName)));
+		if (branchName && branchAllowed) {
 			resultBranch = branchName;
 			if (allowGitPush) {
-				const pushRes = spawnSync("git", [...SAFE_GIT_ARGS, "push", "origin", `HEAD:refs/heads/${branchName}`], {
+				const remote = options.pushRemote?.trim() || "origin";
+				const pushRes = spawnSync("git", [...SAFE_GIT_ARGS, "push", remote, `HEAD:refs/heads/${branchName}`], {
 					cwd: workDir,
 					encoding: "utf8",
 					timeout: 60_000,
 				});
-				if (pushRes.status !== 0) {
-					// Keep resultCommit/patch even if push fails (e.g. offline bare mirror)
+				if (pushRes.status === 0) {
+					pushed = true;
+				} else {
+					options.onWarn?.(`git push ${remote} ${branchName} failed: ${(pushRes.stderr || "").trim()}`);
 				}
 			}
 		}
@@ -676,17 +683,19 @@ function captureResultGitState(
 	});
 	if (nameStatus.status === 0 && nameStatus.stdout) {
 		for (const line of nameStatus.stdout.split(/\r?\n/)) {
-			const m = /^([AMD])\t(.+)$/.exec(line.trim());
-			if (!m) continue;
-			const p = m[2]!.trim();
-			if (!p || p.startsWith("/") || p.includes("..")) continue;
-			const action = m[1] === "A" ? "created" : m[1] === "D" ? "deleted" : "modified";
+			const trimmed = line.trim();
+			if (!trimmed) continue;
+			const ren = /^R\d*\t[^\t]+\t(.+)$/.exec(trimmed);
+			const m = ren ? null : /^([AMD])\t(.+)$/.exec(trimmed);
+			const p = (ren ? ren[1] : m?.[2])?.trim();
+			if (!p || p.startsWith("/") || p.split("/").includes("..")) continue;
+			const action = ren ? "modified" : m?.[1] === "A" ? "created" : m?.[1] === "D" ? "deleted" : "modified";
 			changedFiles.push({ path: p, action });
 			if (changedFiles.length >= 32) break;
 		}
 	}
 
-	return { resultBranch, resultCommit, patchBuf, changedFiles };
+	return { resultBranch, resultCommit, pushed, patchBuf, changedFiles };
 }
 
 async function executeClaimedOffloadTask(
@@ -761,7 +770,7 @@ async function executeClaimedOffloadTask(
 			const redactedCount = redOutFull.count + redErrFull.count;
 
 			// Capture git diff / branch / commit for agent mode or when return_diff is requested
-			let gitResult: ReturnType<typeof captureResultGitState> = { changedFiles: [] };
+			let gitResult: ReturnType<typeof captureResultGitState> = { pushed: false, changedFiles: [] };
 			if (
 				!runRes.cancelled &&
 				(spec.mode === "agent" || spec.return_diff) &&
@@ -772,6 +781,11 @@ async function executeClaimedOffloadTask(
 					baseSha,
 					checkoutBranch,
 					Boolean(state.config.allowGitPush),
+					{
+						pushRemote: spec.workspace.clone_url,
+						allowDefaultBranch: Boolean(state.config.policy.allowDefaultBranch),
+						onWarn: (msg) => state.log(`task #${task.id}: ${msg}`),
+					},
 				);
 			}
 
@@ -900,6 +914,8 @@ async function executeClaimedOffloadTask(
 								{ key: "duration_ms", value: runRes.durationMs },
 								...(gitResult.resultBranch ? [{ key: "result_branch", value: gitResult.resultBranch }] : []),
 								...(gitResult.resultCommit ? [{ key: "result_commit", value: gitResult.resultCommit }] : []),
+								...(gitResult.resultBranch ? [{ key: "branch_pushed", value: gitResult.pushed }] : []),
+								...(artifactMsgId !== undefined ? [{ key: "artifact_message_id", value: artifactMsgId }] : []),
 							],
 							decisions: [],
 							blockers: [],
