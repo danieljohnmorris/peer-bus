@@ -314,6 +314,9 @@ export interface CreateTaskOptions {
 	labels?: Record<string, string> | null;
 	needs?: number[] | null;
 	meta?: Record<string, unknown> | null;
+	paths?: string[] | null;
+	repo?: string | null;
+	exclusive?: boolean;
 }
 
 export interface ListTasksOptions {
@@ -328,6 +331,21 @@ export interface ClaimTaskOptions {
 	id?: number | null;
 	channel?: string | null;
 	labels?: Record<string, string> | null;
+	leaseSeconds?: number | null;
+	nowMs?: number;
+	paths?: string[] | null;
+	repo?: string | null;
+	exclusive?: boolean;
+}
+
+export interface ReserveTaskOptions {
+	paths: string[];
+	repo?: string | null;
+	title?: string | null;
+	body?: string | null;
+	channel?: string | null;
+	labels?: Record<string, string> | null;
+	exclusive?: boolean;
 	leaseSeconds?: number | null;
 	nowMs?: number;
 }
@@ -412,6 +430,7 @@ export interface BusStore {
 		intervalMs?: number,
 	): Promise<MessageRow | null>;
 	createTask(me: { id: string; name: string }, options: CreateTaskOptions): Promise<TaskRow>;
+	reserveTask(me: { id: string; name: string }, options: ReserveTaskOptions): Promise<TaskRow>;
 	getTask(id: number): Promise<TaskRow | null>;
 	listTasks(options?: ListTasksOptions): Promise<TaskRow[]>;
 	claimTask(me: { id: string; name: string }, options?: ClaimTaskOptions): Promise<TaskRow | null>;

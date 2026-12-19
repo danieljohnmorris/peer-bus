@@ -30,6 +30,10 @@ import { deriveLabelFromPrompt } from "./agy.ts";
 import { detectEnvironmentMeta } from "./context.ts";
 import { EXCERPT_CHARS, REQUEST_CHARS, STATE_DIR, excerpt } from "./protocol.ts";
 import {
+	checkLocalReservationCollision,
+	extractEditedPathsFromToolInput,
+} from "./reservations.ts";
+import {
 	drainSpoolMessages,
 	enqueueSpoolMessages,
 	hasSpoolMessages,
@@ -489,8 +493,9 @@ export interface HandleClaudePreToolOptions {
 }
 
 /**
- * Pure zero-DB `PreToolUse` handler.
- * Checks ONLY the local lock-free `steer` spool directory — 0 DB opens, 0 SQL queries.
+ * Pure zero-DB `PreToolUse` handler (<2ms).
+ * Checks the local lock-free `steer` spool directory AND `~/.peer-bus/reservations.json`
+ * for file-edit collisions — 0 DB opens, 0 SQL queries.
  */
 export function handleClaudePreToolUseFast(
 	input: ClaudeHookInput,
@@ -500,17 +505,50 @@ export function handleClaudePreToolUseFast(
 	if (isDisabled(env) || isQuiet(env)) return {};
 	const sessionId = input.session_id?.trim();
 	if (!sessionId) return {};
-	const baseDir = claudeStateDir(options.stateDir ?? STATE_DIR);
-	if (!hasSpoolMessages(baseDir, "steer", sessionId)) return {};
+	const stateDir = options.stateDir ?? STATE_DIR;
+	const baseDir = claudeStateDir(stateDir);
 
-	const steers = drainSpoolMessages(baseDir, "steer", sessionId);
-	if (steers.length === 0) return {};
+	const advisories: string[] = [];
+	let shouldDeny = false;
 
-	const lines = formatSpoolLines(steers);
-	const banner = `[peer-bus STEER] Urgent message(s) received mid-turn:\n\n${lines}\n\nAdjust your plan or reply with peer_send({ to: "<sender>", reply_to: <id>, text: "..." }).`;
-	const mode = options.steerMode ?? resolveClaudeSteerMode();
+	// 1. Mid-turn urgent steers from lock-free spool
+	if (hasSpoolMessages(baseDir, "steer", sessionId)) {
+		const steers = drainSpoolMessages(baseDir, "steer", sessionId);
+		if (steers.length > 0) {
+			const lines = formatSpoolLines(steers);
+			advisories.push(
+				`[peer-bus STEER] Urgent message(s) received mid-turn:\n\n${lines}\n\nAdjust your plan or reply with peer_send({ to: "<sender>", reply_to: <id>, text: "..." }).`,
+			);
+			const mode = options.steerMode ?? resolveClaudeSteerMode();
+			if (mode === "deny" && !isPeerBusToolName(input.tool_name)) {
+				shouldDeny = true;
+			}
+		}
+	}
 
-	if (mode === "deny" && !isPeerBusToolName(input.tool_name)) {
+	// 2. Zero-DB advisory file reservation collision check for Edit/Write/MultiEdit/apply_patch
+	const editedPaths = extractEditedPathsFromToolInput(input.tool_name, input.tool_input);
+	if (editedPaths.length > 0) {
+		const cwd = input.cwd?.trim() || env.CLAUDE_PROJECT_DIR?.trim() || process.cwd();
+		const callerBusId = `claude:${sessionId}`;
+		const enforceLock = /^enforce|deny|strict$/i.test(env.PEER_BUS_RESERVATION_MODE ?? "");
+		for (const filePath of editedPaths) {
+			const hit = checkLocalReservationCollision(filePath, cwd, callerBusId, stateDir);
+			if (hit) {
+				const until = hit.expires_at ? ` (expires ${hit.expires_at})` : " (waiting_human)";
+				advisories.push(
+					`[peer-bus ADVISORY LOCK] '${filePath}' overlaps active exclusive reservation by ${hit.holder_name} (task #${hit.task_id}${until}, paths: ${hit.paths.join(", ")}). Coordinate via peer_send({ to: "${hit.holder_name}", ... }) before editing.`,
+				);
+				if (enforceLock) shouldDeny = true;
+				break;
+			}
+		}
+	}
+
+	if (advisories.length === 0) return {};
+	const banner = advisories.join("\n\n");
+
+	if (shouldDeny) {
 		return {
 			hookSpecificOutput: {
 				hookEventName: "PreToolUse",

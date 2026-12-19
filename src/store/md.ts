@@ -29,6 +29,14 @@ import {
 	validateAttachmentMetaList,
 } from "../attachments.ts";
 import {
+	extractTaskReservation,
+	findReservationConflicts,
+	formatReservationConflictError,
+	normalizeRepoKey,
+	normalizeReservationPaths,
+	type TaskReservationMeta,
+} from "../reservations.ts";
+import {
 	BusError,
 	KINDS,
 	alive,
@@ -88,6 +96,7 @@ import {
 	type PruneReport,
 	type ReactionRow,
 	type RejectTaskOptions,
+	type ReserveTaskOptions,
 	type ScheduleMessageOptions,
 	type ScheduledMessageRow,
 	type ScheduledStatus,
@@ -1468,7 +1477,15 @@ export class MarkdownBusStore implements BusStore {
 		const channel = normalizeChannel(options.channel);
 		const labels = normalizeLabels(options.labels);
 		const needs = validateNeedsInput(options.needs);
-		const meta = options.meta && typeof options.meta === "object" && !Array.isArray(options.meta) ? options.meta : {};
+		const meta: Record<string, unknown> =
+			options.meta && typeof options.meta === "object" && !Array.isArray(options.meta) ? { ...options.meta } : {};
+		if (options.paths && options.paths.length > 0) {
+			meta.reservation = {
+				repo: normalizeRepoKey(options.repo),
+				paths: normalizeReservationPaths(options.paths),
+				exclusive: options.exclusive !== false,
+			} satisfies TaskReservationMeta;
+		}
 		const now = canonicalIso();
 
 		const created = await withFileLock(this.tasksFile, () => {
@@ -1510,6 +1527,66 @@ export class MarkdownBusStore implements BusStore {
 			channel: created.channel,
 			actor: me,
 			payload: { id: created.id, title: created.title, status: created.status, epoch: created.epoch, needs: created.needs },
+		});
+		return created;
+	}
+
+	async reserveTask(me: { id: string; name: string }, options: ReserveTaskOptions): Promise<TaskRow> {
+		const paths = normalizeReservationPaths(options.paths);
+		if (paths.length === 0) {
+			throw new BusError("validation_error", "reserve requires at least one repo-relative path");
+		}
+		const reservation: TaskReservationMeta = {
+			repo: normalizeRepoKey(options.repo),
+			paths,
+			exclusive: options.exclusive !== false,
+		};
+		const title = validateTaskTitle(options.title?.trim() || `Reserve ${paths.slice(0, 3).join(", ")}${paths.length > 3 ? ` (+${paths.length - 3})` : ""}`);
+		const body = (options.body ?? "").trim();
+		const channel = normalizeChannel(options.channel);
+		const labels = normalizeLabels(options.labels);
+		const leaseSec = clampLeaseSeconds(options.leaseSeconds);
+		const nowMs = options.nowMs ?? Date.now();
+		const nowIso = canonicalIso(nowMs);
+		const expiresIso = canonicalIso(nowMs + leaseSec * 1000);
+
+		const created = await withFileLock(this.tasksFile, () => {
+			const tasks = this.readTasks();
+			const conflicts = findReservationConflicts(tasks, reservation, me.id, nowMs);
+			if (conflicts.length > 0) {
+				throw new BusError("conflict", formatReservationConflictError(conflicts));
+			}
+			const nextId = tasks.reduce((max, t) => Math.max(max, t.id), 0) + 1;
+			const row: TaskRow = {
+				id: nextId,
+				ts: nowIso,
+				updated_at: nowIso,
+				title,
+				body,
+				channel,
+				labels,
+				status: "claimed",
+				created_by_id: me.id,
+				created_by_name: me.name,
+				claimed_by_id: me.id,
+				claimed_by_name: me.name,
+				lease_expires_at: expiresIso,
+				epoch: 1,
+				needs: [],
+				result: null,
+				meta: { reservation },
+			};
+			tasks.push(row);
+			this.writeTasks(tasks);
+			return row;
+		});
+		await this.appendEvent({
+			ts: nowIso,
+			type: "task.claimed",
+			entityId: created.id,
+			channel: created.channel,
+			actor: me,
+			payload: { id: created.id, title: created.title, status: created.status, epoch: created.epoch, reservation },
 		});
 		return created;
 	}
@@ -1574,12 +1651,31 @@ export class MarkdownBusStore implements BusStore {
 				if (!candidate) return null;
 			}
 
+			const explicitReservation: TaskReservationMeta | null =
+				options.paths && options.paths.length > 0
+					? {
+							repo: normalizeRepoKey(options.repo),
+							paths: normalizeReservationPaths(options.paths),
+							exclusive: options.exclusive !== false,
+						}
+					: null;
+			const effectiveReservation = explicitReservation ?? extractTaskReservation(candidate.meta);
+			if (effectiveReservation) {
+				const conflicts = findReservationConflicts(tasks, effectiveReservation, me.id, nowMs, candidate.id);
+				if (conflicts.length > 0) {
+					throw new BusError("conflict", formatReservationConflictError(conflicts));
+				}
+			}
+
 			candidate.status = "claimed";
 			candidate.claimed_by_id = me.id;
 			candidate.claimed_by_name = me.name;
 			candidate.lease_expires_at = expiresIso;
 			candidate.epoch += 1;
 			candidate.updated_at = nowIso;
+			if (explicitReservation) {
+				candidate.meta = { ...candidate.meta, reservation: explicitReservation };
+			}
 			this.writeTasks(tasks);
 			return { ...candidate };
 		});

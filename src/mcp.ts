@@ -29,6 +29,11 @@ import { formatMessage, formatRoster, formatScheduled, formatTaskDetail, formatT
 import { LeaseKeeper } from "./lease-keeper.ts";
 import { lineSplitter } from "./protocol.ts";
 import {
+	buildReservationsBySession,
+	normalizeRepoKey,
+	syncLocalReservationCache,
+} from "./reservations.ts";
+import {
 	BusError,
 	createStore,
 	localHost,
@@ -221,7 +226,7 @@ const TOOLS = [
 	{
 		name: "peer_tasks",
 		description:
-			"Manage the shared claimable task queue with TTL leases, fencing epochs (`claim_lost`), and `needs` dependencies.",
+			"Manage the shared claimable task queue with TTL leases, fencing epochs (`claim_lost`), `needs` dependencies, and advisory file/path reservations (`reserve` / `paths`).",
 		inputSchema: {
 			type: "object",
 			required: ["action"],
@@ -230,6 +235,7 @@ const TOOLS = [
 					type: "string",
 					enum: [
 						"create",
+						"reserve",
 						"list",
 						"get",
 						"claim",
@@ -242,21 +248,34 @@ const TOOLS = [
 						"reject",
 						"cancel",
 					],
-					description: "Task operation to perform",
+					description: "Task operation to perform ('reserve' atomically checks path overlap and claims a leased file reservation)",
 				},
 				id: { type: "number", description: "Task id (for get/claim/renew/complete/fail/release/hold/approve/reject/cancel)" },
-				title: { type: "string", description: "Short task title (for create)" },
-				body: { type: "string", description: "Detailed task description (for create)" },
-				channel: { type: "string", description: "Optional channel scope (for create/list/claim)" },
+				title: { type: "string", description: "Short task title (for create/reserve)" },
+				body: { type: "string", description: "Detailed task description (for create/reserve)" },
+				channel: { type: "string", description: "Optional channel scope (for create/reserve/list/claim)" },
 				labels: {
 					type: "object",
 					additionalProperties: { type: "string" },
-					description: "Key-value labels (for create/list/claim)",
+					description: "Key-value labels (for create/reserve/list/claim)",
 				},
 				needs: {
 					type: "array",
 					items: { type: "number" },
 					description: "Prerequisite task ids that must complete first (for create)",
+				},
+				paths: {
+					type: "array",
+					items: { type: "string" },
+					description: "Optional repo-relative files/dirs/globs to reserve (e.g. ['src/auth/', 'schema.sql']) for create/reserve/claim",
+				},
+				repo: {
+					type: "string",
+					description: "Optional repo slug for path reservations (auto-detected from cwd git repo when omitted)",
+				},
+				exclusive: {
+					type: "boolean",
+					description: "Whether path reservation is exclusive (default true; false = shared advisory intent)",
 				},
 				status: {
 					type: "string",
@@ -507,7 +526,24 @@ export function runMcpServer(argv: string[]): Promise<number> {
 						);
 					}
 					visible = visible.slice(0, limit);
-					return { content: [{ type: "text", text: budgetOutput(formatRoster(visible, me.id), { hint: "narrow with role/repo/limit" }) }] };
+					let reservationsBySession: Record<string, string[]> | undefined;
+					try {
+						const activeTasks = await store.listTasks({ status: "all", limit: 200 });
+						const map = buildReservationsBySession(activeTasks);
+						if (Object.keys(map).length > 0) reservationsBySession = map;
+					} catch {
+						// best effort
+					}
+					return {
+						content: [
+							{
+								type: "text",
+								text: budgetOutput(formatRoster(visible, me.id, { reservationsBySession }), {
+									hint: "narrow with role/repo/limit",
+								}),
+							},
+						],
+					};
 				}
 				case "peer_send": {
 					let sender = me;
@@ -792,6 +828,16 @@ export function runMcpServer(argv: string[]): Promise<number> {
 							? (args.labels as Record<string, string>)
 							: undefined;
 					const leaseSeconds = typeof args.lease_seconds === "number" ? args.lease_seconds : undefined;
+					const paths = Array.isArray(args.paths) ? args.paths.map(String) : undefined;
+					const repo = typeof args.repo === "string" ? args.repo : paths && paths.length > 0 ? normalizeRepoKey(null, me.cwd ?? cwd) : undefined;
+					const exclusive = typeof args.exclusive === "boolean" ? args.exclusive : undefined;
+					const refreshLocalCache = async () => {
+						try {
+							syncLocalReservationCache(await store.listTasks({ status: "all", limit: 200 }));
+						} catch {
+							// best effort
+						}
+					};
 					switch (action) {
 						case "create": {
 							const needs = Array.isArray(args.needs) ? args.needs.map(Number) : undefined;
@@ -801,8 +847,36 @@ export function runMcpServer(argv: string[]): Promise<number> {
 								channel,
 								labels,
 								needs,
+								paths,
+								repo,
+								exclusive,
 							});
 							return { content: [{ type: "text", text: `created #${task.id}: ${task.title}` }] };
+						}
+						case "reserve": {
+							if (!paths || paths.length === 0) {
+								throw new BusError("validation_error", "reserve requires non-empty paths[]");
+							}
+							const task = await store.reserveTask(me, {
+								paths,
+								repo: normalizeRepoKey(typeof args.repo === "string" ? args.repo : null, me.cwd ?? cwd),
+								title: typeof args.title === "string" ? args.title : undefined,
+								body: typeof args.body === "string" ? args.body : undefined,
+								channel,
+								labels,
+								exclusive,
+								leaseSeconds,
+							});
+							leaseKeeper.track(task.id, me, leaseSeconds);
+							await refreshLocalCache();
+							return {
+								content: [
+									{
+										type: "text",
+										text: `reserved #${task.id} (epoch ${task.epoch}, lease until ${task.lease_expires_at}): ${paths.join(", ")}`,
+									},
+								],
+							};
 						}
 						case "list": {
 							const status = (typeof args.status === "string" ? args.status : "all") as TaskFilterStatus;
@@ -828,9 +902,10 @@ export function runMcpServer(argv: string[]): Promise<number> {
 							return { content: [{ type: "text", text: formatTaskDetail(task, all) }] };
 						}
 						case "claim": {
-							const task = await store.claimTask(me, { id, channel, labels, leaseSeconds });
+							const task = await store.claimTask(me, { id, channel, labels, leaseSeconds, paths, repo, exclusive });
 							if (!task) return { content: [{ type: "text", text: "peer-bus: no ready task available to claim" }] };
 							leaseKeeper.track(task.id, me, leaseSeconds);
+							await refreshLocalCache();
 							return {
 								content: [
 									{
@@ -846,6 +921,7 @@ export function runMcpServer(argv: string[]): Promise<number> {
 							}
 							const task = await store.renewTask(id, epoch, me, leaseSeconds);
 							leaseKeeper.track(task.id, me, leaseSeconds);
+							await refreshLocalCache();
 							return {
 								content: [
 									{ type: "text", text: `renewed #${task.id} (epoch ${task.epoch}, lease until ${task.lease_expires_at})` },
@@ -859,6 +935,7 @@ export function runMcpServer(argv: string[]): Promise<number> {
 							const result = typeof args.result === "string" ? args.result : undefined;
 							const task = await store.completeTask(id, epoch, me, result);
 							leaseKeeper.untrack(task.id);
+							await refreshLocalCache();
 							return { content: [{ type: "text", text: `completed #${task.id}: ${task.title}` }] };
 						}
 						case "fail": {
@@ -868,6 +945,7 @@ export function runMcpServer(argv: string[]): Promise<number> {
 							const result = typeof args.result === "string" ? args.result : undefined;
 							const task = await store.failTask(id, epoch, me, result);
 							leaseKeeper.untrack(task.id);
+							await refreshLocalCache();
 							return { content: [{ type: "text", text: `failed #${task.id}: ${task.title}` }] };
 						}
 						case "release": {
@@ -876,6 +954,7 @@ export function runMcpServer(argv: string[]): Promise<number> {
 							}
 							const task = await store.releaseTask(id, epoch, me);
 							leaseKeeper.untrack(task.id);
+							await refreshLocalCache();
 							return { content: [{ type: "text", text: `released #${task.id}: ${task.title}` }] };
 						}
 						case "hold": {

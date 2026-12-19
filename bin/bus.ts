@@ -30,6 +30,10 @@ import {
 	formatTaskDetail,
 	formatTasks,
 } from "../src/format.ts";
+import {
+	normalizeRepoKey,
+	syncLocalReservationCache,
+} from "../src/reservations.ts";
 import { runMcpServer } from "../src/mcp.ts";
 import { startUiServer } from "../src/ui.ts";
 import {
@@ -199,6 +203,35 @@ async function runTasksCommand(bus: BusStore, args: ParsedCliArgs): Promise<numb
 				}
 				await sleep(Math.min(500, Math.max(50, deadline - Date.now())));
 			}
+		}
+		case "reserve": {
+			const paths = [...args.positional, ...flagList(args, "path")];
+			if (paths.length === 0) {
+				throw new Error("tasks reserve needs at least one path: `peer-bus tasks reserve src/auth/ [--lease 15m]`");
+			}
+			const me = await resolveIdentity(bus, args);
+			const task = await bus.reserveTask(me, {
+				paths,
+				repo: normalizeRepoKey(flagString(args, "repo"), me.cwd ?? process.cwd()),
+				title: flagString(args, "title") ?? flagString(args, "reason"),
+				body: flagString(args, "body"),
+				channel,
+				labels,
+				exclusive: !Boolean(args.flags.shared),
+				leaseSeconds,
+			});
+			try {
+				syncLocalReservationCache(await bus.listTasks({ status: "all", limit: 200 }));
+			} catch {
+				// best effort
+			}
+			if (args.flags.json) console.log(JSON.stringify(task, null, 2));
+			else {
+				console.log(
+					`reserved task #${task.id} (epoch ${task.epoch}, lease until ${task.lease_expires_at}): ${paths.join(", ")}`,
+				);
+			}
+			return 0;
 		}
 		case "renew": {
 			const id = Number(args.positional.shift() ?? 0);

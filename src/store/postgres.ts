@@ -10,6 +10,14 @@ import { fileURLToPath } from "node:url";
 import { extractAttachmentsFromMeta, validateAttachmentMetaList } from "../attachments.ts";
 import { DB_QUERY_MS } from "../protocol.ts";
 import {
+	extractTaskReservation,
+	findReservationConflicts,
+	formatReservationConflictError,
+	normalizeRepoKey,
+	normalizeReservationPaths,
+	type TaskReservationMeta,
+} from "../reservations.ts";
+import {
 	BusError,
 	KINDS,
 	alive,
@@ -68,6 +76,7 @@ import {
 	type PruneReport,
 	type ReactionRow,
 	type RejectTaskOptions,
+	type ReserveTaskOptions,
 	type ScheduleMessageOptions,
 	type ScheduledMessageRow,
 	type ScheduledStatus,
@@ -1156,7 +1165,15 @@ export class PostgresBusStore implements BusStore {
 		const channel = normalizeChannel(options.channel);
 		const labels = normalizeLabels(options.labels);
 		const needs = validateNeedsInput(options.needs);
-		const meta = options.meta && typeof options.meta === "object" && !Array.isArray(options.meta) ? options.meta : {};
+		const meta: Record<string, unknown> =
+			options.meta && typeof options.meta === "object" && !Array.isArray(options.meta) ? { ...options.meta } : {};
+		if (options.paths && options.paths.length > 0) {
+			meta.reservation = {
+				repo: normalizeRepoKey(options.repo),
+				paths: normalizeReservationPaths(options.paths),
+				exclusive: options.exclusive !== false,
+			} satisfies TaskReservationMeta;
+		}
 
 		return await this.withTx(async (tx) => {
 			if (needs.length > 0) {
@@ -1185,6 +1202,58 @@ export class PostgresBusStore implements BusStore {
 				channel: created.channel,
 				actor: me,
 				payload: { id: created.id, title: created.title, status: created.status, epoch: created.epoch, needs: created.needs },
+			});
+			return created;
+		});
+	}
+
+	async reserveTask(me: { id: string; name: string }, options: ReserveTaskOptions): Promise<TaskRow> {
+		const paths = normalizeReservationPaths(options.paths);
+		if (paths.length === 0) {
+			throw new BusError("validation_error", "reserve requires at least one repo-relative path");
+		}
+		const reservation: TaskReservationMeta = {
+			repo: normalizeRepoKey(options.repo),
+			paths,
+			exclusive: options.exclusive !== false,
+		};
+		const title = validateTaskTitle(options.title?.trim() || `Reserve ${paths.slice(0, 3).join(", ")}${paths.length > 3 ? ` (+${paths.length - 3})` : ""}`);
+		const body = (options.body ?? "").trim();
+		const channel = normalizeChannel(options.channel);
+		const labels = normalizeLabels(options.labels);
+		const leaseSec = clampLeaseSeconds(options.leaseSeconds);
+		const nowMs = options.nowMs ?? Date.now();
+		const nowIso = canonicalIso(nowMs);
+		const expiresIso = canonicalIso(nowMs + leaseSec * 1000);
+		const meta: Record<string, unknown> = { reservation };
+
+		return await this.withTx(async (tx) => {
+			await tx.unsafe("select pg_advisory_xact_lock(hashtext($1))", [`bus.tasks.reserve:${reservation.repo}`]);
+			const activeRows = (
+				await tx.unsafe<Record<string, unknown>>(
+					`select * from bus.tasks
+					  where status in ('claimed', 'waiting_human')`,
+				)
+			).map(normalizePgTaskRow);
+			const conflicts = findReservationConflicts(activeRows, reservation, me.id, nowMs);
+			if (conflicts.length > 0) {
+				throw new BusError("conflict", formatReservationConflictError(conflicts));
+			}
+			const rows = await tx.unsafe<Record<string, unknown>>(
+				`insert into bus.tasks (title, body, channel, labels, status, created_by_id, created_by_name,
+				                        claimed_by_id, claimed_by_name, lease_expires_at, epoch, needs, meta)
+				 values ($1, $2, $3, $4::text::jsonb, 'claimed', $5, $6, $5, $6, $7::timestamptz, 1, '[]'::jsonb, $8::text::jsonb)
+				 returning *`,
+				[title, body, channel, JSON.stringify(labels), me.id, me.name, expiresIso, JSON.stringify(meta)],
+			);
+			const created = normalizePgTaskRow(rows[0]!);
+			await this.emitEventTx(tx, {
+				ts: nowIso,
+				type: "task.claimed",
+				entityId: created.id,
+				channel: created.channel,
+				actor: me,
+				payload: { id: created.id, title: created.title, status: created.status, epoch: created.epoch, reservation },
 			});
 			return created;
 		});
@@ -1281,19 +1350,56 @@ export class PostgresBusStore implements BusStore {
 				if (!candidate) return null;
 			}
 
-			const updated = await tx.unsafe<Record<string, unknown>>(
-				`update bus.tasks
-				    set status = 'claimed',
-				        claimed_by_id = $2,
-				        claimed_by_name = $3,
-				        lease_expires_at = $4::timestamptz,
-				        epoch = epoch + 1,
-				        updated_at = $5::timestamptz
-				  where id = $1
-				    and (status = 'open' or (status = 'claimed' and (lease_expires_at is null or lease_expires_at <= $5::timestamptz)))
-				  returning *`,
-				[candidate.id, me.id, me.name, expiresIso, nowIso],
-			);
+			const explicitReservation: TaskReservationMeta | null =
+				options.paths && options.paths.length > 0
+					? {
+							repo: normalizeRepoKey(options.repo),
+							paths: normalizeReservationPaths(options.paths),
+							exclusive: options.exclusive !== false,
+						}
+					: null;
+			const effectiveReservation = explicitReservation ?? extractTaskReservation(candidate.meta);
+			if (effectiveReservation) {
+				await tx.unsafe("select pg_advisory_xact_lock(hashtext($1))", [`bus.tasks.reserve:${effectiveReservation.repo}`]);
+				const activeRows = (
+					await tx.unsafe<Record<string, unknown>>(
+						"select * from bus.tasks where status in ('claimed', 'waiting_human')",
+					)
+				).map(normalizePgTaskRow);
+				const conflicts = findReservationConflicts(activeRows, effectiveReservation, me.id, nowMs, candidate.id);
+				if (conflicts.length > 0) {
+					throw new BusError("conflict", formatReservationConflictError(conflicts));
+				}
+			}
+
+			const updated = explicitReservation
+				? await tx.unsafe<Record<string, unknown>>(
+						`update bus.tasks
+						    set status = 'claimed',
+						        claimed_by_id = $2,
+						        claimed_by_name = $3,
+						        lease_expires_at = $4::timestamptz,
+						        epoch = epoch + 1,
+						        updated_at = $5::timestamptz,
+						        meta = jsonb_set(coalesce(meta, '{}'::jsonb), '{reservation}', $6::text::jsonb, true)
+						  where id = $1
+						    and (status = 'open' or (status = 'claimed' and (lease_expires_at is null or lease_expires_at <= $5::timestamptz)))
+						  returning *`,
+						[candidate.id, me.id, me.name, expiresIso, nowIso, JSON.stringify(explicitReservation)],
+					)
+				: await tx.unsafe<Record<string, unknown>>(
+						`update bus.tasks
+						    set status = 'claimed',
+						        claimed_by_id = $2,
+						        claimed_by_name = $3,
+						        lease_expires_at = $4::timestamptz,
+						        epoch = epoch + 1,
+						        updated_at = $5::timestamptz
+						  where id = $1
+						    and (status = 'open' or (status = 'claimed' and (lease_expires_at is null or lease_expires_at <= $5::timestamptz)))
+						  returning *`,
+						[candidate.id, me.id, me.name, expiresIso, nowIso],
+					);
 			if (!updated[0]) {
 				if (options.id !== undefined && options.id !== null) {
 					throw new BusError("task_already_claimed", `task #${candidate.id} was claimed concurrently`);

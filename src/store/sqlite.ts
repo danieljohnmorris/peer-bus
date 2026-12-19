@@ -12,6 +12,14 @@ import {
 	validateAttachmentMetaList,
 } from "../attachments.ts";
 import {
+	extractTaskReservation,
+	findReservationConflicts,
+	formatReservationConflictError,
+	normalizeRepoKey,
+	normalizeReservationPaths,
+	type TaskReservationMeta,
+} from "../reservations.ts";
+import {
 	BusError,
 	KINDS,
 	alive,
@@ -69,6 +77,7 @@ import {
 	type PruneReport,
 	type ReactionRow,
 	type RejectTaskOptions,
+	type ReserveTaskOptions,
 	type ScheduleMessageOptions,
 	type ScheduledMessageRow,
 	type ScheduledStatus,
@@ -1338,7 +1347,15 @@ export class SqliteBusStore implements BusStore {
 		const channel = normalizeChannel(options.channel);
 		const labels = normalizeLabels(options.labels);
 		const needs = validateNeedsInput(options.needs);
-		const meta = options.meta && typeof options.meta === "object" && !Array.isArray(options.meta) ? options.meta : {};
+		const meta: Record<string, unknown> =
+			options.meta && typeof options.meta === "object" && !Array.isArray(options.meta) ? { ...options.meta } : {};
+		if (options.paths && options.paths.length > 0) {
+			meta.reservation = {
+				repo: normalizeRepoKey(options.repo),
+				paths: normalizeReservationPaths(options.paths),
+				exclusive: options.exclusive !== false,
+			} satisfies TaskReservationMeta;
+		}
 		const now = canonicalIso();
 
 		return this.runImmediateSync(() => {
@@ -1377,6 +1394,54 @@ export class SqliteBusStore implements BusStore {
 				channel: created.channel,
 				actor: me,
 				payload: { id, title: created.title, status: created.status, epoch: created.epoch, needs: created.needs },
+			});
+			return created;
+		});
+	}
+
+	async reserveTask(me: { id: string; name: string }, options: ReserveTaskOptions): Promise<TaskRow> {
+		const paths = normalizeReservationPaths(options.paths);
+		if (paths.length === 0) {
+			throw new BusError("validation_error", "reserve requires at least one repo-relative path");
+		}
+		const reservation: TaskReservationMeta = {
+			repo: normalizeRepoKey(options.repo),
+			paths,
+			exclusive: options.exclusive !== false,
+		};
+		const title = validateTaskTitle(options.title?.trim() || `Reserve ${paths.slice(0, 3).join(", ")}${paths.length > 3 ? ` (+${paths.length - 3})` : ""}`);
+		const body = (options.body ?? "").trim();
+		const channel = normalizeChannel(options.channel);
+		const labels = normalizeLabels(options.labels);
+		const leaseSec = clampLeaseSeconds(options.leaseSeconds);
+		const nowMs = options.nowMs ?? Date.now();
+		const nowIso = canonicalIso(nowMs);
+		const expiresIso = canonicalIso(nowMs + leaseSec * 1000);
+		const meta: Record<string, unknown> = { reservation };
+
+		return this.runImmediateSync(() => {
+			const all = this.loadAllTasksSync();
+			const conflicts = findReservationConflicts(all, reservation, me.id, nowMs);
+			if (conflicts.length > 0) {
+				throw new BusError("conflict", formatReservationConflictError(conflicts));
+			}
+			const res = this.db
+				.prepare(
+					`INSERT INTO tasks (ts, updated_at, title, body, channel, labels, status,
+					                    created_by_id, created_by_name, claimed_by_id, claimed_by_name,
+					                    lease_expires_at, epoch, needs, result, meta)
+					 VALUES (?1, ?1, ?2, ?3, ?4, ?5, 'claimed', ?6, ?7, ?6, ?7, ?8, 1, '[]', NULL, ?9)`,
+				)
+				.run(nowIso, title, body, channel, JSON.stringify(labels), me.id, me.name, expiresIso, JSON.stringify(meta));
+			const id = Number(res.lastInsertRowid);
+			const created = this.getTaskSync(id)!;
+			this.emitEventSync({
+				ts: nowIso,
+				type: "task.claimed",
+				entityId: id,
+				channel: created.channel,
+				actor: me,
+				payload: { id, title: created.title, status: created.status, epoch: created.epoch, reservation },
 			});
 			return created;
 		});
@@ -1442,6 +1507,25 @@ export class SqliteBusStore implements BusStore {
 				if (!candidate) return null;
 			}
 
+			const explicitReservation: TaskReservationMeta | null =
+				options.paths && options.paths.length > 0
+					? {
+							repo: normalizeRepoKey(options.repo),
+							paths: normalizeReservationPaths(options.paths),
+							exclusive: options.exclusive !== false,
+						}
+					: null;
+			const effectiveReservation = explicitReservation ?? extractTaskReservation(candidate.meta);
+			if (effectiveReservation) {
+				const conflicts = findReservationConflicts(all, effectiveReservation, me.id, nowMs, candidate.id);
+				if (conflicts.length > 0) {
+					throw new BusError("conflict", formatReservationConflictError(conflicts));
+				}
+			}
+			const nextMetaJson = explicitReservation
+				? JSON.stringify({ ...candidate.meta, reservation: explicitReservation })
+				: JSON.stringify(candidate.meta);
+
 			const res = this.db
 				.prepare(
 					`UPDATE tasks
@@ -1450,11 +1534,12 @@ export class SqliteBusStore implements BusStore {
 					        claimed_by_name = ?3,
 					        lease_expires_at = ?4,
 					        epoch = epoch + 1,
-					        updated_at = ?5
+					        updated_at = ?5,
+					        meta = ?6
 					  WHERE id = ?1
 					    AND (status = 'open' OR (status = 'claimed' AND (lease_expires_at IS NULL OR lease_expires_at <= ?5)))`,
 				)
-				.run(candidate.id, me.id, me.name, expiresIso, nowIso);
+				.run(candidate.id, me.id, me.name, expiresIso, nowIso, nextMetaJson);
 			if (Number(res.changes ?? 0) !== 1) {
 				if (options.id !== undefined && options.id !== null) {
 					throw new BusError("task_already_claimed", `task #${candidate.id} was claimed concurrently`);

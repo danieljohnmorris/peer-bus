@@ -3,6 +3,7 @@
  * MCP server, and omp extension.
  */
 import { extractAttachmentsFromMeta, formatAttachmentSummary } from "./attachments.ts";
+import { extractTaskReservation } from "./reservations.ts";
 import {
 	extractTaskApproval,
 	taskEffectiveState,
@@ -193,6 +194,12 @@ export function formatTaskDetail(task: TaskRow, allTasks?: TaskRow[], nowMs = Da
 	if (task.claimed_by_id) {
 		const leaseLabel = eff === "waiting_human" ? "paused — waiting_human" : formatLeaseRemaining(task, nowMs);
 		lines.push(`  claimed_by: ${task.claimed_by_name ?? task.claimed_by_id} (${leaseLabel})`);
+	}
+	const reservation = extractTaskReservation(task.meta);
+	if (reservation) {
+		lines.push(
+			`  reservation: ${reservation.exclusive ? "exclusive" : "shared"} [${reservation.repo}] ${reservation.paths.join(", ")}`,
+		);
 	}
 	const approval = extractTaskApproval(task.meta);
 	if (approval) {
