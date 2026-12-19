@@ -18,6 +18,7 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { startBoardCompatServer } from "../src/board-compat.ts";
 import { runAgyHook, runAgySidecar, runAgyWatch } from "../src/agy.ts";
 import { runClaudeFastPreToolUse, runClaudeHook, runClaudeWatch } from "../src/claude.ts";
 import { runCodexHook } from "../src/codex.ts";
@@ -567,6 +568,8 @@ const USAGE = [
 	"  tasks stalled [--stale-ready <mins>] [--json]                  run swarm stall watchdog",
 	"  tasks run [<id>] [--channel <ch>] [--label k=v] [--lease 15m] -- <command...>",
 	"  ui [--port 4173] [--host 127.0.0.1] [--supervisor] [--trust-tailscale] [--allow-user <login>] [--token <secret>] [--allow-remote] [--open]",
+	"  serve --board-compat [--port 4100] [--host 127.0.0.1] [--token <secret>] [--connect-secret <secret>] [--allow-remote]",
+	"                           run vercel/board wire-compatible loopback HTTP + SSE + HMAC /connect adapter",
 	"  migrate | stats",
 	"  prune [--days n]         old messages, unreferenced terminal tasks, and gone sessions",
 	"",
@@ -1240,6 +1243,40 @@ async function main(argv: string[]): Promise<number> {
 					// best effort
 				}
 			}
+			await stopped;
+			return 0;
+		}
+		case "serve": {
+			if (!args.flags["board-compat"]) {
+				throw new Error("serve currently requires --board-compat: `peer-bus serve --board-compat [--port 4100]`");
+			}
+			const portFlag = flagString(args, "port");
+			const port = portFlag !== undefined ? Number(portFlag) : 4100;
+			if (!Number.isInteger(port) || port < 0 || port > 65535) {
+				throw new BusError("validation_error", `invalid port '${portFlag}'`);
+			}
+			const host = flagString(args, "host") ?? "127.0.0.1";
+			const allowRemote = Boolean(args.flags["allow-remote"]);
+			const token = flagString(args, "token") ?? process.env.PEER_BUS_BOARD_TOKEN?.trim() ?? undefined;
+			const connectSecret =
+				flagString(args, "connect-secret") ?? process.env.PEER_BUS_CONNECT_SECRET?.trim() ?? undefined;
+			const handle = await startBoardCompatServer(bus, {
+				host,
+				port,
+				allowRemote,
+				token,
+				connectSecret,
+			});
+			const stopped = new Promise<void>((resolveStop) => {
+				const shutdown = () => {
+					void handle.close().finally(resolveStop);
+				};
+				process.once("SIGINT", shutdown);
+				process.once("SIGTERM", shutdown);
+			});
+			console.log(
+				`peer-bus board-compat listening at ${handle.url} (backend: ${bus.kind}${token ? "; bearer-auth" : ""}${connectSecret ? "; hmac-connect" : ""}; ctrl-c to stop)`,
+			);
 			await stopped;
 			return 0;
 		}
