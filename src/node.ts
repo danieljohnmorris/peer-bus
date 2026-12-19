@@ -1118,7 +1118,11 @@ export async function runNodeTick(store: BusStore, state: NodeRuntimeState, nowM
 				// Another node may have claimed, completed, or cancelled this task during headroom jitter
 				if (
 					err instanceof BusError &&
-					(err.code === "validation_error" || err.code === "claim_lost" || err.code === "task_not_found")
+					(err.code === "task_already_claimed" ||
+						err.code === "invalid_state" ||
+						err.code === "validation_error" ||
+						err.code === "claim_lost" ||
+						err.code === "task_not_found")
 				) {
 					claimed = null;
 				} else {

@@ -300,7 +300,11 @@ export async function runOffload(store: BusStore, options: OffloadOptions): Prom
 				} catch (err) {
 					if (
 						err instanceof BusError &&
-						(err.code === "validation_error" || err.code === "claim_lost" || err.code === "task_not_found")
+						(err.code === "task_already_claimed" ||
+							err.code === "invalid_state" ||
+							err.code === "validation_error" ||
+							err.code === "claim_lost" ||
+							err.code === "task_not_found")
 					) {
 						localLock = null;
 					} else {
