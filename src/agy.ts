@@ -35,7 +35,8 @@ import {
 } from "./claude.ts";
 import { detectEnvironmentMeta } from "./context.ts";
 import { formatMessage } from "./format.ts";
-import { scanTextForInjection, wrapUntrustedPeerEnvelope } from "./security.ts";
+import { isWakeSuppressed, scanTextForInjection, wrapUntrustedPeerEnvelope } from "./security.ts";
+import { syncCrossMachineReservations, type ReservationSyncTracker } from "./wake-dispatch.ts";
 import { EXCERPT_CHARS, REQUEST_CHARS, STATE_DIR, excerpt } from "./protocol.ts";
 import {
 	drainSpoolMessages,
@@ -1079,8 +1080,7 @@ export function shouldPushAgyMessage(
 	pushBroadcasts = false,
 ): boolean {
 	if (row.from_id === sessionId) return false;
-	const loopGuard = row.meta?.loop_guard as { suppressWake?: boolean } | undefined;
-	if (loopGuard?.suppressWake === true) return false;
+	if (isWakeSuppressed(row)) return false;
 	if (row.to_id === sessionId) return true;
 	if (row.kind === "ask" || row.kind === "steer") return true;
 	if (
@@ -1400,7 +1400,7 @@ export async function handleAgyHookPayload(
 				for (const row of unread) {
 					if (row.from_id === me.id || seenIds.has(row.id)) continue;
 					seenIds.add(row.id);
-					if (row.to_id === me.id || row.kind === "ask" || row.kind === "steer") {
+					if (!isWakeSuppressed(row) && (row.to_id === me.id || row.kind === "ask" || row.kind === "steer")) {
 						urgentLines.push(formatMessage(row, me.id));
 					} else {
 						nonUrgent.push(row);
@@ -2105,6 +2105,7 @@ export async function runAgySidecar(
 		let lastActiveAt = Date.now();
 		let lastGcAt = 0;
 		let lastRebuildCheckAt = Date.now();
+		const resSyncTracker: ReservationSyncTracker = { lastSyncMs: 0 };
 
 		while (!stopping) {
 			const now = Date.now();
@@ -2137,6 +2138,7 @@ export async function runAgySidecar(
 					);
 					if (activeCount > 0) {
 						lastActiveAt = Date.now();
+						await syncCrossMachineReservations(store, stateDir, { tracker: resSyncTracker });
 					} else if (idleExitMs > 0 && Date.now() - lastActiveAt >= idleExitMs) {
 						logAgyDebug(stateDir, `sidecar-idle-exit after=${Math.round(idleExitMs / 1000)}s`);
 						break;

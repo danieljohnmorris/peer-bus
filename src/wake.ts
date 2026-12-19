@@ -8,7 +8,7 @@
  */
 import { deliverViaCodexQueue } from "./codex.ts";
 import { deliverViaRexDoorbell } from "./rex.ts";
-import { scanTextForInjection, wrapUntrustedPeerEnvelope } from "./security.ts";
+import { isWakeSuppressed, scanTextForInjection, wrapUntrustedPeerEnvelope } from "./security.ts";
 import { sleep, type BusStore, type MessageRow } from "./store/index.ts";
 
 export interface WaitWakeOptions {
@@ -30,8 +30,7 @@ export interface WaitWakeResult {
 
 export function isWakeableUrgentMessage(row: MessageRow, sessionId: string): boolean {
 	if (row.from_id === sessionId) return false;
-	const loopGuard = row.meta?.loop_guard as { suppressWake?: boolean } | undefined;
-	if (loopGuard?.suppressWake) return false;
+	if (isWakeSuppressed(row)) return false;
 	return row.to_id === sessionId || row.kind === "ask" || row.kind === "steer";
 }
 
