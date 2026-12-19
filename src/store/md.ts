@@ -1859,6 +1859,7 @@ export class MarkdownBusStore implements BusStore {
 		me: { id: string; name: string },
 		result?: string | null,
 		nowMs = Date.now(),
+		metaPatch?: Record<string, unknown> | null,
 	): Promise<TaskRow> {
 		const cleanResult = validateTaskResult(result);
 		const updated = await this.updateClaimedTask(id, epoch, me, nowMs, (task, nowIso) => {
@@ -1866,6 +1867,9 @@ export class MarkdownBusStore implements BusStore {
 			task.lease_expires_at = null;
 			task.result = cleanResult;
 			task.updated_at = nowIso;
+			if (metaPatch && Object.keys(metaPatch).length > 0) {
+				task.meta = { ...task.meta, ...metaPatch };
+			}
 		});
 		await this.appendEvent({
 			ts: updated.updated_at,
@@ -1884,6 +1888,7 @@ export class MarkdownBusStore implements BusStore {
 		me: { id: string; name: string },
 		result?: string | null,
 		nowMs = Date.now(),
+		metaPatch?: Record<string, unknown> | null,
 	): Promise<TaskRow> {
 		const cleanResult = validateTaskResult(result);
 		const updated = await this.updateClaimedTask(id, epoch, me, nowMs, (task, nowIso) => {
@@ -1891,6 +1896,9 @@ export class MarkdownBusStore implements BusStore {
 			task.lease_expires_at = null;
 			task.result = cleanResult;
 			task.updated_at = nowIso;
+			if (metaPatch && Object.keys(metaPatch).length > 0) {
+				task.meta = { ...task.meta, ...metaPatch };
+			}
 		});
 		await this.appendEvent({
 			ts: updated.updated_at,

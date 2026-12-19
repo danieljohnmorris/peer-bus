@@ -1,9 +1,12 @@
 import { BusError, DEFAULT_LEASE_SECONDS, type BusStore } from "./store/index.ts";
 
+export type LeaseLossReason = "claim_lost" | "cancelled" | "owner_changed" | "not_found" | "invalid_state";
+
 export interface TrackedLease {
 	taskId: number;
 	owner: { id: string; name: string };
 	leaseSeconds: number;
+	expectedEpoch?: number;
 	lastRenewedAt: number;
 }
 
@@ -14,16 +17,18 @@ export interface LeaseKeeperOptions {
 	minRenewMs?: number;
 	/** Whether to run an internal unref'd setInterval while tracked.size > 0 (default false). */
 	autoTimer?: boolean;
+	/** Optional callback invoked immediately when a tracked lease is lost or cancelled. */
+	onClaimLost?: (taskId: number, reason: LeaseLossReason) => void;
 	now?: () => number;
 }
 
 /**
- * Demand-driven lease auto-renewer for live MCP and omp daemon sessions.
+ * Demand-driven lease auto-renewer for live MCP, omp daemon, and peer-bus node sessions.
  *
  * Keeps claimed tasks alive while the owning session is alive so long LLM turns
- * do not lose their lease mid-work. Zero DB queries when no tasks are tracked,
- * and stops immediately when the session detaches or exits so crashed sessions
- * still expire normally.
+ * or offloaded jobs do not lose their lease mid-work. Zero DB queries when no tasks
+ * are tracked, and stops immediately when the session detaches or exits so crashed
+ * sessions still expire normally.
  */
 export class LeaseKeeper {
 	private readonly store: BusStore;
@@ -31,6 +36,7 @@ export class LeaseKeeper {
 	private readonly intervalMs: number;
 	private readonly minRenewMs: number;
 	private readonly autoTimer: boolean;
+	private readonly onClaimLost?: (taskId: number, reason: LeaseLossReason) => void;
 	private readonly now: () => number;
 	private timer: ReturnType<typeof setInterval> | null = null;
 	private inFlight = false;
@@ -40,6 +46,7 @@ export class LeaseKeeper {
 		this.intervalMs = Math.max(20, options.intervalMs ?? 10_000);
 		this.minRenewMs = Math.max(0, options.minRenewMs ?? 10_000);
 		this.autoTimer = options.autoTimer ?? false;
+		this.onClaimLost = options.onClaimLost;
 		this.now = options.now ?? (() => Date.now());
 	}
 
@@ -47,7 +54,12 @@ export class LeaseKeeper {
 		return this.tracked.size;
 	}
 
-	track(taskId: number, owner: { id: string; name: string }, leaseSeconds?: number | null): void {
+	track(
+		taskId: number,
+		owner: { id: string; name: string },
+		leaseSeconds?: number | null,
+		expectedEpoch?: number,
+	): void {
 		const normalizedLease =
 			typeof leaseSeconds === "number" && Number.isFinite(leaseSeconds) && leaseSeconds > 0
 				? Math.floor(leaseSeconds)
@@ -56,6 +68,7 @@ export class LeaseKeeper {
 			taskId,
 			owner: { id: owner.id, name: owner.name },
 			leaseSeconds: normalizedLease,
+			...(typeof expectedEpoch === "number" && Number.isInteger(expectedEpoch) ? { expectedEpoch } : {}),
 			lastRenewedAt: this.now(),
 		});
 		this.syncTimer();
@@ -78,6 +91,17 @@ export class LeaseKeeper {
 		if (this.timer) {
 			clearInterval(this.timer);
 			this.timer = null;
+		}
+	}
+
+	private notifyLost(taskId: number, reason: LeaseLossReason): void {
+		this.tracked.delete(taskId);
+		if (this.onClaimLost) {
+			try {
+				this.onClaimLost(taskId, reason);
+			} catch {
+				// listener errors must not crash renewal loop
+			}
 		}
 	}
 
@@ -105,12 +129,24 @@ export class LeaseKeeper {
 
 				try {
 					const task = await this.store.getTask(taskId);
-					if (
-						!task ||
-						task.claimed_by_id !== entry.owner.id ||
-						(task.status !== "claimed" && task.status !== "waiting_human")
-					) {
-						this.tracked.delete(taskId);
+					if (!task) {
+						this.notifyLost(taskId, "not_found");
+						continue;
+					}
+					if (task.status === "cancelled") {
+						this.notifyLost(taskId, "cancelled");
+						continue;
+					}
+					if (task.claimed_by_id !== entry.owner.id) {
+						this.notifyLost(taskId, "owner_changed");
+						continue;
+					}
+					if (task.status !== "claimed" && task.status !== "waiting_human") {
+						this.notifyLost(taskId, "invalid_state");
+						continue;
+					}
+					if (entry.expectedEpoch !== undefined && task.epoch !== entry.expectedEpoch) {
+						this.notifyLost(taskId, "claim_lost");
 						continue;
 					}
 					// While held for human approval, lease is paused; keep tracking so renewal
@@ -121,11 +157,10 @@ export class LeaseKeeper {
 					entry.lastRenewedAt = nowMs;
 					renewed++;
 				} catch (err) {
-					if (
-						err instanceof BusError &&
-						(err.code === "claim_lost" || err.code === "invalid_state" || err.code === "task_not_found")
-					) {
-						this.tracked.delete(taskId);
+					if (err instanceof BusError) {
+						if (err.code === "claim_lost") this.notifyLost(taskId, "claim_lost");
+						else if (err.code === "invalid_state") this.notifyLost(taskId, "invalid_state");
+						else if (err.code === "task_not_found") this.notifyLost(taskId, "not_found");
 					}
 					// Transient storage errors are retried on the next tick.
 				}

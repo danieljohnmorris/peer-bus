@@ -225,7 +225,7 @@ export function scanValueForInjection(value: unknown, maxDepth = MAX_SCAN_DEPTH)
 
 // ── 2. Inline Secret Scanner ─────────────────────────────────────────────────
 
-const INLINE_SECRET_PATTERNS: ReadonlyArray<{ name: string; re: RegExp }> = [
+export const INLINE_SECRET_PATTERNS: ReadonlyArray<{ name: string; re: RegExp }> = [
 	{ name: "aws_access_key", re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/ },
 	{ name: "github_token", re: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{22,}\b/ },
 	{ name: "anthropic_api_key", re: /\bsk-ant-[A-Za-z0-9_-]{20,}\b/ },

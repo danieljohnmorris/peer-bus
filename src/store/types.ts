@@ -468,6 +468,7 @@ export interface BusStore {
 		me: { id: string; name: string },
 		result?: string | null,
 		nowMs?: number,
+		metaPatch?: Record<string, unknown> | null,
 	): Promise<TaskRow>;
 	failTask(
 		id: number,
@@ -475,6 +476,7 @@ export interface BusStore {
 		me: { id: string; name: string },
 		result?: string | null,
 		nowMs?: number,
+		metaPatch?: Record<string, unknown> | null,
 	): Promise<TaskRow>;
 	releaseTask(id: number, epoch: number, me: { id: string; name: string }, nowMs?: number): Promise<TaskRow>;
 	holdTask(

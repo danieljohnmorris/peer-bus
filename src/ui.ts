@@ -19,6 +19,8 @@ import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { INLINE_IMAGE_MIMES, sanitizeAttachmentName } from "./attachments.ts";
+import { sendNodeControl } from "./node.ts";
+import { extractNodeTelemetry, extractOffloadSpec } from "./node-spec.ts";
 import {
 	BusError,
 	isLeaseActive,
@@ -253,10 +255,44 @@ async function computeSnapshot(
 	}));
 	const reactions = await store.listReactions(messages.map((m) => m.id));
 
+	const nodes = [];
+	for (const s of sessions) {
+		const tel = extractNodeTelemetry(s);
+		if (!tel) continue;
+		const caps = Array.isArray(s.capabilities)
+			? s.capabilities
+			: Array.isArray(s.meta?.capabilities)
+				? (s.meta.capabilities as unknown[]).filter((c): c is string => typeof c === "string")
+				: [];
+		const activeTasks = allTasks
+			.filter((t) => t.status === "claimed" && (t.claimed_by_id === s.id || tel.active_task_ids.includes(t.id)))
+			.map((t) => {
+				const spec = extractOffloadSpec(t);
+				return {
+					id: t.id,
+					title: t.title,
+					mode: spec?.mode ?? "compute",
+					epoch: t.epoch,
+					lease_expires_at: t.lease_expires_at,
+				};
+			});
+		nodes.push({
+			id: s.id,
+			name: s.name,
+			host: s.host,
+			status: s.status,
+			age_seconds: s.age_seconds,
+			capabilities: caps,
+			telemetry: tel,
+			active_tasks: activeTasks,
+		});
+	}
+
 	const revSource = JSON.stringify({
 		seq: latestEventSeq,
 		stats,
 		s: sessions.map((x) => [x.id, x.status, x.label, x.channels]),
+		n: nodes.map((x) => [x.id, x.telemetry.slots_busy, x.telemetry.load_ratio, x.telemetry.mem_free_mb, x.telemetry.draining, x.telemetry.active_task_ids]),
 		m: messages.map((x) => [x.id, x.labels ?? {}]),
 		r: reactions,
 		t: allTasks.map((x) => [x.id, x.status, x.epoch, x.updated_at]),
@@ -274,6 +310,7 @@ async function computeSnapshot(
 		latest_event_seq: latestEventSeq,
 		stats,
 		sessions,
+		nodes,
 		channels,
 		messages,
 		tasks,
@@ -285,8 +322,20 @@ async function computeSnapshot(
 
 async function computeLightweightRevision(store: BusStore, localMutationSeq: number): Promise<string> {
 	await store.materializeDue();
-	const [latestSeq, stats] = await Promise.all([store.latestEventSeq(), store.stats()]);
-	const src = JSON.stringify({ latestSeq, stats, localMutationSeq });
+	const [latestSeq, stats, sessions] = await Promise.all([
+		store.latestEventSeq(),
+		store.stats(),
+		store.listSessions(100),
+	]);
+	const nodeSig = sessions
+		.map((s) => {
+			const tel = extractNodeTelemetry(s);
+			return tel
+				? [s.id, s.status, tel.slots_busy, tel.load_ratio, tel.mem_free_mb, tel.draining, tel.active_task_ids]
+				: null;
+		})
+		.filter(Boolean);
+	const src = JSON.stringify({ latestSeq, stats, nodeSig, localMutationSeq });
 	return createHash("sha1").update(src).digest("hex").slice(0, 12);
 }
 
@@ -821,7 +870,7 @@ export function createUiHandler(store: BusStore, options: UiServerOptions = {}):
 				return;
 			}
 
-			const taskActionMatch = /^\/api\/tasks\/([^/]+)\/(approve|reject|release)$/.exec(pathname);
+			const taskActionMatch = /^\/api\/tasks\/([^/]+)\/(approve|reject|release|cancel)$/.exec(pathname);
 			if (taskActionMatch) {
 				const rawId = taskActionMatch[1]!;
 				const action = taskActionMatch[2]!;
@@ -898,6 +947,40 @@ export function createUiHandler(store: BusStore, options: UiServerOptions = {}):
 					);
 					return;
 				}
+
+				if (action === "cancel") {
+					const task = await store.cancelTask(id, actor);
+					notifyMutation();
+					sendResponse(
+						res,
+						200,
+						"application/json; charset=utf-8",
+						JSON.stringify({ ok: true, task }),
+						{ "Cache-Control": "no-store" },
+					);
+					return;
+				}
+			}
+
+			const nodeActionMatch = /^\/api\/nodes\/([^/]+)\/(drain|resume)$/.exec(pathname);
+			if (nodeActionMatch) {
+				let nodeRef: string;
+				try {
+					nodeRef = decodeURIComponent(nodeActionMatch[1]!);
+				} catch {
+					throw new BusError("validation_error", "invalid node id");
+				}
+				const action = nodeActionMatch[2] as "drain" | "resume";
+				const sent = await sendNodeControl(store, actor, nodeRef, action);
+				notifyMutation();
+				sendResponse(
+					res,
+					200,
+					"application/json; charset=utf-8",
+					JSON.stringify({ ok: true, action, message_id: sent.messageId, target: sent.targetName }),
+					{ "Cache-Control": "no-store" },
+				);
+				return;
 			}
 
 			if (pathname === "/api/schedule") {
