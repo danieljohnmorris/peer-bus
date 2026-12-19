@@ -21,7 +21,7 @@ import { dirname } from "node:path";
 import { startBoardCompatServer } from "../src/board-compat.ts";
 import { runAgyHook, runAgySidecar, runAgyWatch } from "../src/agy.ts";
 import { runClaudeFastPreToolUse, runClaudeHook, runClaudeWatch } from "../src/claude.ts";
-import { runCodexHook } from "../src/codex.ts";
+import { runCodexHook, runCodexWatch } from "../src/codex.ts";
 import {
 	initNodeSecret,
 	installNodeLaunchd,
@@ -847,6 +847,17 @@ async function main(argv: string[]): Promise<number> {
 		const parentPidRaw = flagString(args, "parent-pid");
 		const parentPid = parentPidRaw ? Number(parentPidRaw) : null;
 		return await runClaudeWatch({
+			sessionId,
+			cwd: flagString(args, "cwd") ?? process.cwd(),
+			parentPid: parentPid && Number.isInteger(parentPid) && parentPid > 0 ? parentPid : null,
+			storeConfig,
+		});
+	}
+	if (args.command === "codex-watch") {
+		const sessionId = flagString(args, "session") ?? process.env.CODEX_SESSION_ID ?? "";
+		const parentPidRaw = flagString(args, "parent-pid");
+		const parentPid = parentPidRaw ? Number(parentPidRaw) : null;
+		return await runCodexWatch({
 			sessionId,
 			cwd: flagString(args, "cwd") ?? process.cwd(),
 			parentPid: parentPid && Number.isInteger(parentPid) && parentPid > 0 ? parentPid : null,

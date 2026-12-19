@@ -633,7 +633,7 @@ export async function handleClaudeHookEvent(
 	const stateDir = options.stateDir ?? STATE_DIR;
 	const baseDir = claudeStateDir(stateDir);
 	const claudePid = findClaudeAncestorPid(options.startPid ?? process.pid, options.processTable);
-	const identity = claudeSessionIdentity(sessionId, cwd, localHost(), claudePid ?? process.pid);
+	const identity = claudeSessionIdentity(sessionId, cwd, localHost(), claudePid);
 
 	const ownsStore = !options.store;
 	const store = options.store ?? createStore(options.storeConfig ?? {});

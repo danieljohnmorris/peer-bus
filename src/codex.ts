@@ -8,9 +8,10 @@
  *   - `Stop` emits ONLY `{ decision: "block", reason }` or `{}` (NO `hookSpecificOutput` field!).
  *   - `Interrupt` records a 60s `interrupted_hold_until` cooldown so the bus never auto-wakes right after Ctrl-C.
  */
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { readUnixProcessTable, type ProcessEntry } from "./claude.ts";
 import { detectEnvironmentMeta } from "./context.ts";
 import { EXCERPT_CHARS, REQUEST_CHARS, STATE_DIR, excerpt } from "./protocol.ts";
 import {
@@ -28,6 +29,8 @@ import {
 import {
 	createStore,
 	localHost,
+	pidAlive,
+	sleep,
 	type BusStore,
 	type Identity,
 	type MessageRow,
@@ -36,6 +39,13 @@ import {
 
 export const CODEX_READER = "codex";
 export const DEFAULT_INTERRUPT_HOLD_MS = 60_000;
+const CODEX_ANCESTOR_RE = /(?:^|\/)codex(?:\.exe)?$/i;
+const CODEX_WATCH_POLL_MS = Math.min(30_000, Math.max(200, Number(process.env.PEER_BUS_POLL_MS ?? 2500) || 2500));
+const CODEX_WATCH_BEAT_MS = Math.min(300_000, Math.max(2000, Number(process.env.PEER_BUS_BEAT_MS ?? 20_000) || 20_000));
+const CODEX_WATCH_IDLE_MS = Math.min(
+	24 * 60 * 60 * 1000,
+	Math.max(60_000, Number(process.env.PEER_BUS_CODEX_IDLE_MS ?? 2 * 60 * 60 * 1000) || 2 * 60 * 60 * 1000),
+);
 
 export interface CodexHookInput {
 	session_id?: string;
@@ -70,6 +80,76 @@ export function codexStateDir(stateDir = STATE_DIR): string {
 
 function codexSessionStatePath(sessionId: string, stateDir = STATE_DIR): string {
 	return join(codexStateDir(stateDir), "sessions", `${safeSpoolId(sessionId)}.json`);
+}
+
+function codexWatcherPidPath(sessionId: string, stateDir = STATE_DIR): string {
+	return join(codexStateDir(stateDir), "watchers", `${safeSpoolId(sessionId)}.pid`);
+}
+
+function readPidFile(filePath: string): number | null {
+	try {
+		if (!existsSync(filePath)) return null;
+		const pid = Number(readFileSync(filePath, "utf8").trim());
+		return Number.isInteger(pid) && pid > 0 ? pid : null;
+	} catch {
+		return null;
+	}
+}
+
+export function findCodexAncestorPid(
+	startPid = process.pid,
+	table?: Map<number, ProcessEntry>,
+): number | null {
+	if (process.platform === "win32" && !table) return null;
+	const procs = table ?? readUnixProcessTable();
+	let cur = startPid;
+	const visited = new Set<number>();
+	for (let depth = 0; depth < 24 && cur > 1; depth++) {
+		if (visited.has(cur)) break;
+		visited.add(cur);
+		const entry = procs.get(cur);
+		if (!entry) break;
+		if (cur !== startPid && CODEX_ANCESTOR_RE.test(entry.comm)) {
+			return entry.pid;
+		}
+		if (entry.ppid === cur || entry.ppid <= 1) break;
+		cur = entry.ppid;
+	}
+	return null;
+}
+
+function spawnCodexWatcher(
+	sessionId: string,
+	cwd: string,
+	parentPid: number | null,
+	storeConfig: StoreConfig,
+	stateDir = STATE_DIR,
+): void {
+	const pidFile = codexWatcherPidPath(sessionId, stateDir);
+	const existing = readPidFile(pidFile);
+	if (existing && pidAlive(existing)) return;
+	const entry = process.argv[1];
+	if (!entry) return;
+
+	const args = [entry, "codex-watch", "--session", sessionId, "--cwd", cwd];
+	if (parentPid && Number.isInteger(parentPid) && parentPid > 0) {
+		args.push("--parent-pid", String(parentPid));
+	}
+	if (storeConfig.backend) args.push("--backend", storeConfig.backend);
+	if (storeConfig.path) args.push("--path", storeConfig.path);
+	if (storeConfig.url) args.push("--url", storeConfig.url);
+	if (storeConfig.envFile) args.push("--env-file", storeConfig.envFile);
+
+	try {
+		const child = spawn(process.execPath, args, {
+			detached: true,
+			stdio: "ignore",
+			env: { ...process.env, PEER_BUS_STATE_DIR: stateDir },
+		});
+		child.unref();
+	} catch {
+		// fail open
+	}
 }
 
 function readJsonSafe<T>(file: string): T | null {
@@ -168,6 +248,9 @@ export interface HandleCodexHookOptions {
 	env?: NodeJS.ProcessEnv;
 	nowMs?: number;
 	interruptHoldMs?: number;
+	startPid?: number;
+	processTable?: Map<number, ProcessEntry>;
+	spawnWatcher?: (sessionId: string, cwd: string, parentPid: number | null) => void;
 }
 
 /**
@@ -289,9 +372,16 @@ export async function handleCodexHookEvent(
 		}
 
 		if (eventName === "SessionStart") {
-			await store.heartbeat(identity, { status: "idle", label: prevState?.label ?? null, meta: envMeta });
+			const codexPid = findCodexAncestorPid(options.startPid ?? process.pid, options.processTable);
+			const sessionIdent = codexPid ? { ...identity, pid: codexPid } : identity;
+			await store.heartbeat(sessionIdent, { status: "idle", label: prevState?.label ?? null, meta: envMeta });
 			await store.initCursor(CODEX_READER, identity.id);
 			saveState({ interruptedHoldUntil: 0 });
+			if (options.spawnWatcher) {
+				options.spawnWatcher(sessionId, cwd, codexPid);
+			} else if (ownsStore) {
+				spawnCodexWatcher(sessionId, cwd, codexPid, options.storeConfig ?? {}, stateDir);
+			}
 			return {
 				hookSpecificOutput: {
 					hookEventName: "SessionStart",
@@ -302,6 +392,14 @@ export async function handleCodexHookEvent(
 
 		if (eventName === "SessionEnd") {
 			await store.setStatus(identity.id, "offline");
+			const wPid = readPidFile(codexWatcherPidPath(sessionId, stateDir));
+			if (wPid && wPid !== process.pid && pidAlive(wPid)) {
+				try {
+					process.kill(wPid, "SIGTERM");
+				} catch {
+					// best effort
+				}
+			}
 			try {
 				rmSync(stateFile, { force: true });
 			} catch {
@@ -484,6 +582,137 @@ export async function runCodexHook(storeConfig: StoreConfig = {}): Promise<numbe
 		process.stdout.write(`${JSON.stringify(out)}\n`);
 	} catch {
 		process.stdout.write("{}\n");
+	}
+	return 0;
+}
+
+/**
+ * Single poll tick for `codex-watch`, separated for deterministic unit tests.
+ * Routes incoming `steer` messages into the `steer` spool so Codex `PreToolUse` /
+ * `PostToolUse` inject them mid-turn as they happen, and spools `ask`/`note` for
+ * `Stop` / `UserPromptSubmit`.
+ */
+export async function codexWatchTick(
+	store: BusStore,
+	identity: Identity,
+	sessionId: string,
+	stateDir = STATE_DIR,
+	options: { tryQueue?: boolean; codexBin?: string } = {},
+): Promise<{ steers: number; pending: number; queued: number }> {
+	const baseDir = codexStateDir(stateDir);
+	await store.materializeDue();
+	const rows = await store.poll(CODEX_READER, identity.id, 25, { materialize: false });
+	if (rows.length === 0) return { steers: 0, pending: 0, queued: 0 };
+
+	const steers: SpoolMessage[] = [];
+	const pending: SpoolMessage[] = [];
+	let queued = 0;
+	for (const row of rows) {
+		if (row.from_id === identity.id) continue;
+		const sp = toCodexSpoolMessage(row, identity.id);
+		if (row.kind === "steer" && !sp.suppress_wake) {
+			steers.push(sp);
+		} else {
+			pending.push(sp);
+		}
+		if (options.tryQueue && !sp.suppress_wake && (row.kind === "steer" || row.kind === "ask")) {
+			const q = deliverViaCodexQueue(sessionId, row, { codexBin: options.codexBin, stateDir });
+			if (q.delivered) queued++;
+		}
+	}
+	if (steers.length > 0) enqueueSpoolMessages(baseDir, "steer", sessionId, steers);
+	if (pending.length > 0) enqueueSpoolMessages(baseDir, "pending", sessionId, pending);
+	return { steers: steers.length, pending: pending.length, queued };
+}
+
+export interface RunCodexWatchOptions {
+	sessionId: string;
+	cwd: string;
+	parentPid?: number | null;
+	storeConfig?: StoreConfig;
+	stateDir?: string;
+}
+
+export async function runCodexWatch(options: RunCodexWatchOptions): Promise<number> {
+	const sessionId = options.sessionId.trim();
+	if (!sessionId) return 0;
+	const stateDir = options.stateDir ?? STATE_DIR;
+	const pidFile = codexWatcherPidPath(sessionId, stateDir);
+	mkdirSync(dirname(pidFile), { recursive: true, mode: 0o700 });
+
+	const existingPid = readPidFile(pidFile);
+	if (existingPid && existingPid !== process.pid && pidAlive(existingPid)) {
+		return 0;
+	}
+	writeFileSync(pidFile, `${process.pid}\n`, { encoding: "utf8", mode: 0o600 });
+
+	const parentPid =
+		options.parentPid && Number.isInteger(options.parentPid) && options.parentPid > 0 ? options.parentPid : null;
+	const identity = {
+		...codexSessionIdentity(sessionId, options.cwd, null, localHost()),
+		pid: parentPid ?? process.pid,
+	};
+	const store = createStore(options.storeConfig ?? {});
+
+	// Probe once whether installed Codex CLI supports `codex queue`
+	let supportsQueue = false;
+	try {
+		execFileSync("codex", ["queue", "--help"], { encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "pipe"] });
+		supportsQueue = true;
+	} catch {
+		supportsQueue = false;
+	}
+
+	let stopping = false;
+	const onSignal = () => {
+		stopping = true;
+	};
+	process.once("SIGINT", onSignal);
+	process.once("SIGTERM", onSignal);
+
+	try {
+		await store.migrate();
+		await store.initCursor(CODEX_READER, identity.id);
+		let lastBeat = Date.now();
+		let lastActivity = Date.now();
+
+		while (!stopping) {
+			if (parentPid && !pidAlive(parentPid)) break;
+			if (!parentPid && Date.now() - lastActivity > CODEX_WATCH_IDLE_MS) break;
+
+			try {
+				const res = await codexWatchTick(store, identity, sessionId, stateDir, { tryQueue: supportsQueue });
+				if (res.steers > 0 || res.pending > 0) lastActivity = Date.now();
+			} catch {
+				// transient error; retry next tick
+			}
+
+			const now = Date.now();
+			if (now - lastBeat >= CODEX_WATCH_BEAT_MS) {
+				lastBeat = now;
+				const saved = readJsonSafe<CodexSessionState>(codexSessionStatePath(sessionId, stateDir));
+				if (saved && saved.updatedAt > lastActivity) lastActivity = saved.updatedAt;
+				try {
+					await store.heartbeat(identity, { label: saved?.label ?? null });
+				} catch {
+					// transient
+				}
+			}
+
+			await sleep(CODEX_WATCH_POLL_MS);
+		}
+	} finally {
+		try {
+			await store.setStatus(identity.id, "offline");
+		} catch {
+			// best effort
+		}
+		await store.close().catch(() => {});
+		try {
+			if (readPidFile(pidFile) === process.pid) rmSync(pidFile, { force: true });
+		} catch {
+			// ignore
+		}
 	}
 	return 0;
 }

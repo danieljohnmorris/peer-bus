@@ -3,7 +3,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+	codexSessionIdentity,
 	codexStateDir,
+	codexWatchTick,
 	deliverViaCodexQueue,
 	handleCodexHookEvent,
 } from "../src/codex.ts";
@@ -384,6 +386,49 @@ describe("Zero-CPU wait-wake (`src/wake.ts` / Claude asyncRewake contract)", () 
 			expect(woke.exitCode).toBe(2);
 			expect(woke.stderrText).toContain("<peer-bus-message");
 			expect(woke.stderrText).toContain("Need review on PR #77");
+		} finally {
+			await store.close();
+		}
+	});
+
+	it("codexWatchTick proactively spools steers for mid-turn PreToolUse and urgent asks for Stop", async () => {
+		const dir = makeTmp();
+		const stateDir = join(dir, "state");
+		const store = new SqliteBusStore(join(dir, "bus.sqlite"));
+		const sessionId = "019d837d-codex-watch";
+		try {
+			await store.migrate();
+			await store.heartbeat(PEER, { status: "idle" });
+			const spawned: string[] = [];
+			await handleCodexHookEvent(
+				{ hook_event_name: "SessionStart", session_id: sessionId, cwd: dir },
+				{ store, stateDir, env: {}, spawnWatcher: (sid) => spawned.push(sid) },
+			);
+			expect(spawned).toEqual([sessionId]);
+
+			await store.send(PEER, `codex:${sessionId}`, "steer", "Switch to branch v2 now");
+			await store.send(PEER, `codex:${sessionId}`, "ask", "Did typecheck pass?");
+
+			const ident = codexSessionIdentity(sessionId, dir);
+			const res = await codexWatchTick(store, ident, sessionId, stateDir);
+			expect(res).toEqual({ steers: 1, pending: 1, queued: 0 });
+
+			// Next PreToolUse picks up the steer proactively mid-turn
+			const pre = await handleCodexHookEvent(
+				{ hook_event_name: "PreToolUse", session_id: sessionId, cwd: dir, tool_name: "Bash" },
+				{ store, stateDir, env: {} },
+			);
+			expect(String((pre.hookSpecificOutput as Record<string, unknown>).additionalContext)).toContain(
+				"Switch to branch v2 now",
+			);
+
+			// Stop catches the spooled urgent ask before Codex goes idle
+			const stop = await handleCodexHookEvent(
+				{ hook_event_name: "Stop", session_id: sessionId, cwd: dir, stop_hook_active: false },
+				{ store, stateDir, env: {} },
+			);
+			expect(stop.decision).toBe("block");
+			expect(String(stop.reason)).toContain("Did typecheck pass?");
 		} finally {
 			await store.close();
 		}

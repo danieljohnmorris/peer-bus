@@ -11,7 +11,8 @@
  *   bun scripts/e2e-harnesses.ts [--only core,claude,codex,omp,opencode,agy,hermes] [--timeout 90] [--keep-tmp] [--allow-postgres]
  */
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createConnection } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,6 +22,7 @@ import { SqliteBusStore, resolveStoreConfig, type BusEventRow } from "../src/sto
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const DIST_BUS = join(ROOT, "dist", "bus.js");
 const DIST_MCP = join(ROOT, "dist", "mcp.js");
+const DIST_DAEMON = join(ROOT, "dist", "daemon.js");
 
 interface CheckResult {
 	name: string;
@@ -151,6 +153,26 @@ function detectDefaultOmpModel(): string | null {
 		const raw = readFileSync(modelsYml, "utf8");
 		if (raw.includes("sparks:") && raw.includes("deepseek-v4.1-flash")) {
 			return "sparks/deepseek-v4.1-flash";
+		}
+	}
+	return null;
+}
+
+function detectDefaultCodexModel(): string | null {
+	if (process.env.E2E_CODEX_MODEL) return process.env.E2E_CODEX_MODEL;
+	const cachePath = join(homedir(), ".codex", "models_cache.json");
+	if (existsSync(cachePath)) {
+		try {
+			const parsed = JSON.parse(readFileSync(cachePath, "utf8")) as {
+				models?: Array<{ slug?: string; id?: string }>;
+			};
+			const slugs = (parsed.models ?? [])
+				.map((m) => m.slug || m.id || "")
+				.filter((s) => s && !/auto-review|reserve/i.test(s));
+			const fast = slugs.find((s) => /luna|mini|flash/i.test(s));
+			return fast ?? slugs[0] ?? null;
+		} catch {
+			// ignore
 		}
 	}
 	return null;
@@ -538,7 +560,7 @@ async function main(): Promise<number> {
 			}
 		}
 
-		// 3. Codex CLI live isolated E2E
+		// 3. Codex CLI live isolated E2E (live LLM + MCP + codex-watch proactive steer)
 		if (wanted("codex")) {
 			const t0 = performance.now();
 			const codexBin = whichBin("codex");
@@ -546,12 +568,14 @@ async function main(): Promise<number> {
 				record({ name: "codex", status: "SKIP", ms: 0, detail: "codex binary not installed" });
 			} else {
 				try {
+					const codexModel = typeof flags["codex-model"] === "string" ? flags["codex-model"] : detectDefaultCodexModel();
 					const marker = `hello-from-codex-${Date.now()}`;
 					const mcpArgsJson = JSON.stringify([DIST_MCP, "--backend", "sqlite", "--path", dbPath, "--agent", "codex"]);
 					const run = await runCmdAsync(
 						codexBin,
 						[
 							"exec",
+							...(codexModel ? ["-m", codexModel] : []),
 							"--skip-git-repo-check",
 							"--dangerously-bypass-approvals-and-sandbox",
 							"-C",
@@ -573,7 +597,7 @@ async function main(): Promise<number> {
 							name: "codex",
 							status: "PASS",
 							ms: Math.round(performance.now() - t0),
-							detail: `live LLM + MCP tool call verified (msg #${hit.id} from ${hit.from_name})`,
+							detail: `live LLM + MCP (${codexModel ?? "default"}) tool call verified (msg #${hit.id} from ${hit.from_name})`,
 						});
 					} else {
 						const upstream = isUpstreamAuthOrQuotaError(run.stdout, run.stderr);
@@ -593,7 +617,7 @@ async function main(): Promise<number> {
 							});
 						} else {
 							throw new Error(
-								`codex did not deliver marker (exit=${run.status}, timedOut=${run.timedOut}): ${run.stderr.slice(0, 240) || run.stdout.slice(0, 240)}`,
+								`codex did not deliver marker (exit=${run.status}, timedOut=${run.timedOut}): ${run.stderr.slice(-320) || run.stdout.slice(-320)}`,
 							);
 						}
 					}
@@ -933,6 +957,349 @@ After all 3 succeed, reply with only OK.`
 					ms: Math.round(performance.now() - t0),
 					detail: err instanceof Error ? err.message : String(err),
 				});
+			}
+		}
+		// 8. Proactive real-time push & mid-turn delivery verification across omp, agy, claude-watch, codex-watch & GUI MCP hosts
+		if (wanted("push")) {
+			// 8a. omp live unix-socket PeerPush (as messages happen, zero polling by client)
+			{
+				const t0 = performance.now();
+				const pushSock = join(stateDir, "push-daemon.sock");
+				const daemonProc = spawn(runtime, [DIST_DAEMON, "serve"], {
+					env: { ...env, PEER_BUS_SOCKET: pushSock, PEER_BUS_POLL_MS: "200" },
+					stdio: ["ignore", "pipe", "pipe"],
+				});
+				try {
+					const deadline = Date.now() + 6000;
+					while (Date.now() < deadline && !existsSync(pushSock)) {
+						await new Promise((r) => setTimeout(r, 50));
+					}
+					if (!existsSync(pushSock)) throw new Error("omp daemon socket did not start");
+
+					const pushReceived = await new Promise<string>((resolvePush, rejectPush) => {
+						const sock = createConnection(pushSock);
+						let buf = "";
+						const timer = setTimeout(() => {
+							sock.destroy();
+							rejectPush(new Error("timed out waiting for omp PeerPush"));
+						}, 6000);
+						sock.setEncoding("utf8");
+						sock.on("connect", () => {
+							sock.write(
+								`${JSON.stringify({
+									t: "hello",
+									session: {
+										id: "e2e-omp-push",
+										name: "omp-push@e2e#1",
+										host: "e2e",
+										agent: "omp",
+										cwd: workDir,
+										pid: process.pid,
+									},
+								})}\n`,
+							);
+						});
+						let sentTrigger = false;
+						sock.on("data", (chunk: string) => {
+							buf += chunk;
+							let idx = buf.indexOf("\n");
+							while (idx !== -1) {
+								const line = buf.slice(0, idx).trim();
+								buf = buf.slice(idx + 1);
+								if (line) {
+									const msg = JSON.parse(line) as { t?: string; excerpt?: string };
+									if (msg.t === "hello" && !sentTrigger) {
+										sentTrigger = true;
+										void (async () => {
+											const st = new SqliteBusStore(dbPath);
+											await st.send({ id: "e2e-sender", name: "sender@e2e" }, "e2e-omp-push", "ask", "omp-realtime-push-ok");
+											await st.close();
+										})();
+									}
+									if (msg.t === "msg" && msg.excerpt?.includes("omp-realtime-push-ok")) {
+										clearTimeout(timer);
+										sock.end();
+										resolvePush(msg.excerpt);
+										return;
+									}
+								}
+								idx = buf.indexOf("\n");
+							}
+						});
+						sock.on("error", (err) => {
+							clearTimeout(timer);
+							rejectPush(err);
+						});
+					});
+					record({
+						name: "push-omp",
+						status: "PASS",
+						ms: Math.round(performance.now() - t0),
+						detail: `real-time unix socket PeerPush delivered (${pushReceived})`,
+					});
+				} catch (err) {
+					record({
+						name: "push-omp",
+						status: "FAIL",
+						ms: Math.round(performance.now() - t0),
+						detail: err instanceof Error ? err.message : String(err),
+					});
+				} finally {
+					daemonProc.kill("SIGTERM");
+				}
+			}
+
+			// 8b. agy live agy-sidecar proactive daemon discovery + agentapi send-message push
+			{
+				const t0 = performance.now();
+				const agyFakeHome = join(runDir, "agy-push-home");
+				const agyBinDir = join(agyFakeHome, ".gemini", "antigravity-cli", "bin");
+				const agyDaemonDir = join(agyFakeHome, ".gemini", "antigravity-cli", "daemon");
+				const agyState = join(runDir, "agy-push-state");
+				const deliverLog = join(runDir, "agy-agentapi-delivered.log");
+				mkdirSync(agyBinDir, { recursive: true });
+				mkdirSync(agyDaemonDir, { recursive: true });
+				mkdirSync(agyState, { recursive: true });
+
+				const fakeAgentApi = join(agyBinDir, "agentapi");
+				writeFileSync(
+					fakeAgentApi,
+					`#!/usr/bin/env node\nconst fs = require("node:fs");\nfs.appendFileSync(${JSON.stringify(deliverLog)}, JSON.stringify({ argv: process.argv.slice(2), addr: process.env.ANTIGRAVITY_LS_ADDRESS, csrf: process.env.ANTIGRAVITY_CSRF_TOKEN }) + "\\n");\n`,
+					{ mode: 0o755 },
+				);
+				chmodSync(fakeAgentApi, 0o755);
+
+				const convId = "11111111-2222-3333-4444-555555555555";
+				writeFileSync(
+					join(agyDaemonDir, `cli_${process.pid}.json`),
+					JSON.stringify({ pid: process.pid, port: 49991, csrf_token: "e2e-csrf", conversation_id: convId }),
+				);
+				const agyEnv = {
+					...env,
+					HOME: agyFakeHome,
+					PATH: `${agyBinDir}:${process.env.PATH ?? ""}`,
+					PEER_BUS_STATE_DIR: agyState,
+					PEER_BUS_POLL_MS: "500",
+				};
+
+				const st = new SqliteBusStore(dbPath);
+				await st.heartbeat({ id: `agy:${convId}`, name: "agy-push@e2e#1111", host: "e2e", agent: "agy", pid: process.pid }, { status: "idle" });
+				await st.close();
+
+				// Write session state so agy-sidecar recognizes our isolated conversation immediately
+				const startRes = spawnSync(runtime, [DIST_BUS, "hook", "agy", "--backend", "sqlite", "--path", dbPath], {
+					input: JSON.stringify({ conversationId: convId, cwd: workDir, hookEventName: "SessionStart", modelName: "gemini" }),
+					encoding: "utf8",
+					env: agyEnv,
+				});
+				if (startRes.status !== 0) {
+					record({ name: "push-agy", status: "FAIL", ms: Math.round(performance.now() - t0), detail: startRes.stderr });
+				} else {
+					const sidecar = spawn(runtime, [DIST_BUS, "agy-sidecar", "--backend", "sqlite", "--path", dbPath], {
+						env: agyEnv,
+						stdio: ["ignore", "pipe", "pipe"],
+					});
+					try {
+						await new Promise((r) => setTimeout(r, 600));
+						const st2 = new SqliteBusStore(dbPath);
+						await st2.send({ id: "e2e-sender", name: "sender@e2e" }, `agy:${convId}`, "ask", "agy-realtime-push-ok");
+						await st2.close();
+
+						const deadline = Date.now() + 6000;
+						let payload = "";
+						while (Date.now() < deadline) {
+							if (existsSync(deliverLog)) {
+								payload = readFileSync(deliverLog, "utf8");
+								if (payload.includes("agy-realtime-push-ok")) break;
+							}
+							await new Promise((r) => setTimeout(r, 100));
+						}
+						if (!payload.includes("agy-realtime-push-ok")) {
+							throw new Error(`agy-sidecar did not push via agentapi within 6s (log=${payload})`);
+						}
+						record({
+							name: "push-agy",
+							status: "PASS",
+							ms: Math.round(performance.now() - t0),
+							detail: "live agy-sidecar proactively pushed DM via daemon cli_*.json + agentapi send-message",
+						});
+					} catch (err) {
+						record({
+							name: "push-agy",
+							status: "FAIL",
+							ms: Math.round(performance.now() - t0),
+							detail: err instanceof Error ? err.message : String(err),
+						});
+					} finally {
+						sidecar.kill("SIGTERM");
+					}
+				}
+			}
+
+			// 8c. claude-watch + PreToolUse mid-turn steer + Stop urgent ask (proactive mid-turn pickup)
+			{
+				const t0 = performance.now();
+				const cState = join(runDir, "claude-push-state");
+				mkdirSync(cState, { recursive: true });
+				const sid = `e2e-cc-${Date.now()}`;
+				const cEnv: NodeJS.ProcessEnv = { ...env, PEER_BUS_STATE_DIR: cState, PEER_BUS_POLL_MS: "250" };
+				delete cEnv.PEER_BUS_CLAUDE_NO_WATCH;
+
+				const cStart = spawnSync(runtime, [DIST_BUS, "hook", "claude", "--backend", "sqlite", "--path", dbPath], {
+					input: JSON.stringify({ hook_event_name: "SessionStart", session_id: sid, cwd: workDir }),
+					encoding: "utf8",
+					env: { ...cEnv, PEER_BUS_CLAUDE_NO_WATCH: "1" },
+				});
+				if (cStart.status !== 0) throw new Error(`claude SessionStart failed: ${cStart.stderr}`);
+
+				const watcher = spawn(
+					runtime,
+					[DIST_BUS, "claude-watch", "--session", sid, "--cwd", workDir, "--parent-pid", String(process.pid), "--backend", "sqlite", "--path", dbPath],
+					{ env: cEnv, stdio: ["ignore", "pipe", "pipe"] },
+				);
+				try {
+					await new Promise((r) => setTimeout(r, 500));
+					const st = new SqliteBusStore(dbPath);
+					await st.send({ id: "e2e-sender", name: "sender@e2e" }, `claude:${sid}`, "steer", "claude-live-steer-ok");
+					await st.send({ id: "e2e-sender", name: "sender@e2e" }, `claude:${sid}`, "ask", "claude-live-stop-ok");
+					await st.close();
+
+					const deadline = Date.now() + 5000;
+					let preOut = "";
+					while (Date.now() < deadline) {
+						const pre = spawnSync(runtime, [DIST_BUS, "hook", "claude", "--fast-pretool"], {
+							input: JSON.stringify({ hook_event_name: "PreToolUse", session_id: sid, cwd: workDir, tool_name: "Bash" }),
+							encoding: "utf8",
+							env: cEnv,
+						});
+						if (pre.stdout.includes("claude-live-steer-ok")) {
+							preOut = pre.stdout;
+							break;
+						}
+						await new Promise((r) => setTimeout(r, 150));
+					}
+					if (!preOut) throw new Error("claude-watch did not spool steer for PreToolUse within 5s");
+
+					const stop = spawnSync(runtime, [DIST_BUS, "hook", "claude", "--backend", "sqlite", "--path", dbPath], {
+						input: JSON.stringify({ hook_event_name: "Stop", session_id: sid, cwd: workDir, stop_hook_active: false }),
+						encoding: "utf8",
+						env: cEnv,
+					});
+					if (!stop.stdout.includes("claude-live-stop-ok") || !stop.stdout.includes('"block"')) {
+						throw new Error(`claude Stop did not block on urgent ask: ${stop.stdout}`);
+					}
+					record({
+						name: "push-claude",
+						status: "PASS",
+						ms: Math.round(performance.now() - t0),
+						detail: "live claude-watch spooled mid-turn steer -> PreToolUse + urgent ask -> Stop block",
+					});
+				} catch (err) {
+					record({
+						name: "push-claude",
+						status: "FAIL",
+						ms: Math.round(performance.now() - t0),
+						detail: err instanceof Error ? err.message : String(err),
+					});
+				} finally {
+					watcher.kill("SIGTERM");
+				}
+			}
+
+			// 8d. codex-watch + PreToolUse mid-turn steer + Stop urgent ask (proactive mid-turn pickup)
+			{
+				const t0 = performance.now();
+				const xState = join(runDir, "codex-push-state");
+				mkdirSync(xState, { recursive: true });
+				const sid = `e2e-cx-${Date.now()}`;
+				const xEnv = { ...env, PEER_BUS_STATE_DIR: xState, PEER_BUS_POLL_MS: "250" };
+
+				const xStart = spawnSync(runtime, [DIST_BUS, "hook", "codex", "--backend", "sqlite", "--path", dbPath], {
+					input: JSON.stringify({ hook_event_name: "SessionStart", session_id: sid, cwd: workDir }),
+					encoding: "utf8",
+					env: xEnv,
+				});
+				if (xStart.status !== 0) throw new Error(`codex SessionStart failed: ${xStart.stderr}`);
+
+				const watcher = spawn(
+					runtime,
+					[DIST_BUS, "codex-watch", "--session", sid, "--cwd", workDir, "--parent-pid", String(process.pid), "--backend", "sqlite", "--path", dbPath],
+					{ env: xEnv, stdio: ["ignore", "pipe", "pipe"] },
+				);
+				try {
+					await new Promise((r) => setTimeout(r, 500));
+					const st = new SqliteBusStore(dbPath);
+					await st.send({ id: "e2e-sender", name: "sender@e2e" }, `codex:${sid}`, "steer", "codex-live-steer-ok");
+					await st.send({ id: "e2e-sender", name: "sender@e2e" }, `codex:${sid}`, "ask", "codex-live-stop-ok");
+					await st.close();
+
+					const deadline = Date.now() + 5000;
+					let preOut = "";
+					while (Date.now() < deadline) {
+						const pre = spawnSync(runtime, [DIST_BUS, "hook", "codex"], {
+							input: JSON.stringify({ hook_event_name: "PreToolUse", session_id: sid, cwd: workDir, tool_name: "exec_command" }),
+							encoding: "utf8",
+							env: xEnv,
+						});
+						if (pre.stdout.includes("codex-live-steer-ok")) {
+							preOut = pre.stdout;
+							break;
+						}
+						await new Promise((r) => setTimeout(r, 150));
+					}
+					if (!preOut) throw new Error("codex-watch did not spool steer for PreToolUse within 5s");
+
+					const stop = spawnSync(runtime, [DIST_BUS, "hook", "codex", "--backend", "sqlite", "--path", dbPath], {
+						input: JSON.stringify({ hook_event_name: "Stop", session_id: sid, cwd: workDir, stop_hook_active: false }),
+						encoding: "utf8",
+						env: xEnv,
+					});
+					if (!stop.stdout.includes("codex-live-stop-ok") || !stop.stdout.includes('"block"')) {
+						throw new Error(`codex Stop did not block on urgent ask: ${stop.stdout}`);
+					}
+					record({
+						name: "push-codex",
+						status: "PASS",
+						ms: Math.round(performance.now() - t0),
+						detail: "live codex-watch spooled mid-turn steer -> PreToolUse + urgent ask -> Stop block",
+					});
+				} catch (err) {
+					record({
+						name: "push-codex",
+						status: "FAIL",
+						ms: Math.round(performance.now() - t0),
+						detail: err instanceof Error ? err.message : String(err),
+					});
+				} finally {
+					watcher.kill("SIGTERM");
+				}
+			}
+
+			// 8e. MCP stdio hosts (cursor, vscode, claude-desktop) 8-tool handshake & send verification
+			for (const agentName of ["cursor", "vscode", "claude-desktop"] as const) {
+				const t0 = performance.now();
+				try {
+					const mcp = await verifyMcpRoundTrip(
+						runtime,
+						[DIST_MCP, "--backend", "sqlite", "--path", dbPath, "--agent", agentName, "--cwd", workDir],
+						env,
+						`hello-from-${agentName}-${Date.now()}`,
+					);
+					if (mcp.toolCount !== 8) throw new Error(`expected 8 MCP tools, got ${mcp.toolCount}`);
+					record({
+						name: `mcp-${agentName}`,
+						status: "PASS",
+						ms: Math.round(performance.now() - t0),
+						detail: `8-tool stdio MCP round-trip verified (${mcp.sendText.trim().slice(0, 60)})`,
+					});
+				} catch (err) {
+					record({
+						name: `mcp-${agentName}`,
+						status: "FAIL",
+						ms: Math.round(performance.now() - t0),
+						detail: err instanceof Error ? err.message : String(err),
+					});
+				}
 			}
 		}
 	} finally {
