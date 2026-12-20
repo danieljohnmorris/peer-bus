@@ -350,7 +350,7 @@ peer-bus stats --backend md --path /tmp/bus.md
 | `PEER_BUS_UI_TOKEN` | Bearer/cookie auth token for `peer-bus ui --supervisor` / `--transcripts` (auto-generated one-time token if unset) |
 | `PEER_BUS_UI_ALLOW_USER` | Comma-separated Tailscale login(s) allowed when running `peer-bus ui --trust-tailscale` |
 | `PEER_BUS_NODE_SECRET` | Shared HMAC-SHA256 cluster secret for signing & verifying cross-machine `peer-bus offload` specs (also read from `~/.config/peer-bus/postgres.env`) |
-| `T3CODE_HOME` | Override `~/.t3` home directory used by `peer-bus setup`, `doctor`, and `uninstall` for T3 Code (`<T3CODE_HOME>/userdata/settings.json`) |
+| `T3CODE_HOME` | Override `~/.t3` home directory used by `peer-bus setup`, `doctor`, `uninstall` (`settings.json`), and `peer-bus ui` local chat logs (`statev2.sqlite`) |
 
 ## Security & trust model
 

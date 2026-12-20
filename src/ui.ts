@@ -138,9 +138,12 @@ function isStaticShellPath(pathname: string): boolean {
 	);
 }
 
+const socketPeerCache = new WeakMap<object, string>();
+
 function isLoopbackRemoteSocket(req: IncomingMessage): boolean {
-	const addr = req.socket?.remoteAddress;
-	if (!addr) return true; // mocked unit-test IncomingMessage without real socket
+	if (!req.socket) return true; // unit-test mock IncomingMessage without socket
+	const addr = socketPeerCache.get(req.socket) ?? req.socket.remoteAddress;
+	if (!addr) return false; // fail closed if socket peer address is unavailable (e.g. post-RST)
 	return LOOPBACK_REMOTE_ADDRS.has(addr.trim().toLowerCase());
 }
 
@@ -633,10 +636,18 @@ export function createUiHandler(store: BusStore, options: UiServerOptions = {}):
 		return false;
 	};
 
+	const urlBase = `http://${host.includes(":") && !host.startsWith("[") ? `[${host}]` : host}`;
+
 	const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
 		const method = (req.method ?? "GET").toUpperCase();
 		const hostHeader = String(req.headers.host ?? "").trim();
-		const url = new URL(req.url ?? "/", `http://${host}`);
+		let url: URL;
+		try {
+			url = new URL(req.url ?? "/", urlBase);
+		} catch {
+			sendResponse(res, 400, "application/json; charset=utf-8", JSON.stringify({ error: "Invalid request URL" }));
+			return;
+		}
 		const pathname = url.pathname;
 		const isAuthPost = method === "POST" && Boolean(token) && (pathname === "/api/auth" || pathname === "/api/logout");
 		const allowedMethods = supervisor ? "GET, HEAD, POST, PATCH" : isAuthPost ? "GET, HEAD, POST" : "GET, HEAD";
@@ -705,8 +716,31 @@ export function createUiHandler(store: BusStore, options: UiServerOptions = {}):
 			}
 
 			if (method === "POST" && pathname === "/api/logout") {
+				if (!token || !expectedCookie) {
+					sendResponse(res, 400, "application/json; charset=utf-8", JSON.stringify({ error: "Token auth is not enabled" }));
+					return;
+				}
+				if (trustTailscale) {
+					const ts = resolveTailscaleIdentity(req);
+					if (!ts.ok) {
+						sendResponse(res, ts.status, "application/json; charset=utf-8", JSON.stringify({ error: ts.error }), {
+							"Cache-Control": "no-store",
+						});
+						return;
+					}
+				}
+				const xfProto = String(req.headers["x-forwarded-proto"] ?? "").trim().toLowerCase();
+				const isSecure = xfProto === "https" || trustTailscale || Boolean(tailscaleHost);
+				const clearParts = [
+					`${SESSION_COOKIE_NAME}=`,
+					"Path=/",
+					"HttpOnly",
+					"SameSite=Strict",
+					...(isSecure ? ["Secure"] : []),
+					"Max-Age=0",
+				];
 				sendResponse(res, 200, "application/json; charset=utf-8", JSON.stringify({ ok: true }), {
-					"Set-Cookie": `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0`,
+					"Set-Cookie": clearParts.join("; "),
 					"Cache-Control": "no-store",
 				});
 				return;
@@ -1037,7 +1071,14 @@ export function createUiHandler(store: BusStore, options: UiServerOptions = {}):
 				return;
 			}
 
-			const pinMatch = method === "POST" ? /^\/api\/messages\/([^/]+)\/pin$/.exec(pathname) : null;
+			if (method !== "POST") {
+				sendResponse(res, 405, "application/json; charset=utf-8", JSON.stringify({ error: "Method Not Allowed" }), {
+					Allow: "POST",
+				});
+				return;
+			}
+
+			const pinMatch = /^\/api\/messages\/([^/]+)\/pin$/.exec(pathname);
 			if (pinMatch) {
 				const rawId = pinMatch[1]!;
 				if (!/^\d+$/.test(rawId)) throw new BusError("validation_error", "invalid message id");
@@ -1369,6 +1410,9 @@ export async function startUiServer(store: BusStore, options: UiServerOptions = 
 	});
 	const server = createServer((req, res) => {
 		void handler.handleRequest(req, res);
+	});
+	server.on("connection", (socket) => {
+		if (socket.remoteAddress) socketPeerCache.set(socket, socket.remoteAddress);
 	});
 
 	await new Promise<void>((resolveListen, rejectListen) => {

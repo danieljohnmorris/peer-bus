@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -377,5 +377,132 @@ describe("6-harness local transcript reader (src/transcript.ts)", () => {
 		expect(
 			readLocalSessionTranscript({ id: "codex:12345678", host: "spark3", agent: "codex" }, { localHost: "Hades" }),
 		).toMatchObject({ available: false, reason: "remote_host" });
+	});
+
+	test("security & edge-case hardening: symlink escape, OpenCode raw.id traversal & byte cap, T3 thinking non-leak, unclosed <think>, Codex exec_command + tail exit_code + retry recovery", () => {
+		const home = makeTempDir("peer-bus-tr-sec-");
+		const secretFile = join(home, "outside-secret.jsonl");
+		writeFileSync(
+			secretFile,
+			JSON.stringify({ type: "message", timestamp: "2026-12-20T10:00:00Z", message: { role: "assistant", content: "OUTSIDE_SECRET" } }) + "\n",
+		);
+
+		// 1. Symlink inside ~/.omp/agent/sessions pointing outside root MUST be ignored
+		const ompDir = join(home, ".omp", "agent", "sessions", "proj");
+		mkdirSync(ompDir, { recursive: true });
+		symlinkSync(secretFile, join(ompDir, "2026-12-20_sym-sess-1.jsonl"));
+		expect(
+			readLocalSessionTranscript({ id: "sym-sess-1", host: "Hades", agent: "omp" }, { localHost: "Hades", homeDir: home }),
+		).toMatchObject({ available: false, reason: "not_found" });
+
+		// 2. OpenCode raw.id path traversal + oversized part cap
+		const sesId = "ses_sec_0001";
+		const msgDir = join(home, ".local", "share", "opencode", "storage", "message", sesId);
+		const partRoot = join(home, ".local", "share", "opencode", "storage", "part");
+		const escapeDir = join(home, "escaped-parts");
+		mkdirSync(msgDir, { recursive: true });
+		mkdirSync(join(partRoot, "msg_ok"), { recursive: true });
+		mkdirSync(escapeDir, { recursive: true });
+		writeFileSync(join(escapeDir, "p1.json"), JSON.stringify({ type: "text", text: "ESCAPED_PART_SECRET" }));
+		writeFileSync(
+			join(msgDir, "msg_evil.json"),
+			JSON.stringify({ id: "../../../../../../escaped-parts", role: "assistant", time: { created: 1797735070000 } }),
+		);
+		writeFileSync(
+			join(msgDir, "msg_ok.json"),
+			JSON.stringify({ id: "msg_ok", role: "assistant", time: { created: 1797735080000 } }),
+		);
+		writeFileSync(join(partRoot, "msg_ok", "p1.json"), JSON.stringify({ type: "text", text: "Safe OpenCode reply" }));
+		writeFileSync(
+			join(partRoot, "msg_ok", "p2.json"),
+			JSON.stringify({ type: "text", text: "X".repeat(300 * 1024) }),
+		);
+		const ocRes = readLocalSessionTranscript(
+			{ id: `opencode:${sesId}`, host: "Hades", agent: "opencode" },
+			{ localHost: "Hades", homeDir: home, order: "asc" },
+		);
+		expect(ocRes.available).toBe(true);
+		expect(ocRes.turns).toHaveLength(1);
+		expect(ocRes.turns[0]!.text).toBe("Safe OpenCode reply");
+		expect(JSON.stringify(ocRes)).not.toContain("ESCAPED_PART_SECRET");
+
+		// 3. T3 Code thinking-only JSON content array MUST NOT leak raw JSON
+		const t3Home = join(home, "t3");
+		mkdirSync(join(t3Home, "userdata"), { recursive: true });
+		createSqliteTestDb(
+			join(t3Home, "userdata", "statev2.sqlite"),
+			`
+			CREATE TABLE projection_thread_messages (id TEXT, thread_id TEXT, role TEXT, text TEXT, created_at TEXT);
+			INSERT INTO projection_thread_messages VALUES
+				('m1', 'thr_sec', 'assistant', '[{"type":"thinking","thinking":"PRIVATE_T3_THOUGHT"}]', '2026-12-20T10:00:00Z'),
+				('m2', 'thr_sec', 'assistant', '[{"type":"text","text":"Visible T3 reply"}]', '2026-12-20T10:00:05Z');
+			`,
+		);
+		const t3Res = readLocalSessionTranscript(
+			{ id: "t3-code:thr_sec", host: "Hades", agent: "t3-code" },
+			{ localHost: "Hades", homeDir: home, t3CodeHome: t3Home, order: "asc" },
+		);
+		expect(t3Res.available).toBe(true);
+		expect(t3Res.turns).toHaveLength(1);
+		expect(t3Res.turns[0]!.text).toBe("Visible T3 reply");
+		expect(JSON.stringify(t3Res)).not.toContain("PRIVATE_T3_THOUGHT");
+
+		// 4. cleanHarnessText strips <think>, <reasoning>, attributed tags, and unclosed <think>
+		expect(cleanHarnessText('<think mode="deep">HIDDEN</think>Clean answer<reasoning>HIDDEN2</reasoning>', "assistant")).toBe(
+			"Clean answer",
+		);
+		expect(cleanHarnessText("Partial answer\n<think>TRUNCATED_PRIVATE_THOUGHT", "assistant")).toBe("Partial answer");
+
+		// 5. Codex exec_command + tail exit_code + non-error after retry succeeds
+		const codexSid = "01a2913a-9999-8888-7777-666655554444";
+		const dayDir = join(home, ".codex", "sessions", "2026", "12", "20");
+		mkdirSync(dayDir, { recursive: true });
+		writeFileSync(
+			join(dayDir, `rollout-2026-12-20T11-00-00-${codexSid}.jsonl`),
+			[
+				JSON.stringify({
+					timestamp: "2026-12-20T11:00:00Z",
+					type: "response_item",
+					payload: { type: "function_call", call_id: "c1", name: "exec_command", arguments: JSON.stringify({ cmd: "bun test" }) },
+				}),
+				JSON.stringify({
+					timestamp: "2026-12-20T11:00:01Z",
+					type: "response_item",
+					payload: {
+						type: "function_call_output",
+						call_id: "c1",
+						output: JSON.stringify({ output: "A".repeat(700), metadata: { exit_code: 1 } }),
+					},
+				}),
+				JSON.stringify({
+					timestamp: "2026-12-20T11:00:02Z",
+					type: "response_item",
+					payload: { type: "function_call", call_id: "c2", name: "shell_command", arguments: JSON.stringify({ command: "bun test" }) },
+				}),
+				JSON.stringify({
+					timestamp: "2026-12-20T11:00:03Z",
+					type: "response_item",
+					payload: {
+						type: "function_call_output",
+						call_id: "c2",
+						output: JSON.stringify({ output: "all green", metadata: { exit_code: 0 } }),
+					},
+				}),
+				JSON.stringify({
+					timestamp: "2026-12-20T11:00:04Z",
+					type: "event_msg",
+					payload: { type: "agent_message", message: "Fixed the flaky test; all tests pass now." },
+				}),
+			].join("\n") + "\n",
+		);
+		const cxRes = readLocalSessionTranscript(
+			{ id: `codex:${codexSid}`, host: "Hades", agent: "codex" },
+			{ localHost: "Hades", homeDir: home, order: "asc" },
+		);
+		expect(cxRes.available).toBe(true);
+		expect(cxRes.turns).toHaveLength(1);
+		expect(cxRes.turns[0]!.tool_calls?.[0]).toMatchObject({ label: "Ran bun test", status: "error" });
+		expect(cxRes.turns[0]!.tool_calls?.[1]).toMatchObject({ label: "Ran bun test", status: "ok" });
+		expect(cxRes.turns[0]!.is_error).toBeUndefined();
 	});
 });

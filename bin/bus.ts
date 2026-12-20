@@ -1619,7 +1619,7 @@ async function main(argv: string[]): Promise<number> {
 				.flatMap((entry) => entry.split(","))
 				.map((s) => s.trim())
 				.filter(Boolean);
-			const token = flagString(args, "token") ?? process.env.PEER_BUS_UI_TOKEN?.trim() ?? undefined;
+			const token = (flagString(args, "token") ?? process.env.PEER_BUS_UI_TOKEN)?.trim() || undefined;
 			const handle = await startUiServer(bus, {
 				host,
 				port,

@@ -2710,11 +2710,33 @@ describe("Local Web Inspector (peer-bus ui, FR-18..FR-21)", () => {
 			expect(
 				helpers.detectSessionError({ age_seconds: 999, label: "✘ Retry failed" }),
 			).toMatchObject({ isError: false });
+			// Zero false positives on normal engineering task descriptions!
+			for (const benign of [
+				"Fix crash on empty JSON",
+				"Add rate limit middleware",
+				"Handle unhandled rejection",
+				"Review PR #429",
+				"Issue 502 investigation",
+			]) {
+				expect(helpers.detectSessionError({ age_seconds: 10, label: benign })).toMatchObject({ isError: false });
+			}
 			expect(
 				helpers.parseHumanMessage({
 					text: "CLAIM Pixel 6a (bluejay, 24031JEGR03348) — flashing test build",
 				}),
 			).toMatchObject({ badge: "claimed", title: "Claimed Pixel 6a", summary: "flashing test build" });
+			expect(
+				helpers.parseHumanMessage({
+					text: "CLAIM peer-bus-worker — running benchmarks",
+				}),
+			).toMatchObject({ badge: "claimed", title: "Claimed peer-bus-worker", summary: "running benchmarks" });
+			expect(helpers.parseHumanMessage({ text: "Release notes for v1.8.2" })).toBeNull();
+			expect(
+				helpers.parseHumanMessage({
+					text: "done",
+					meta: { data: { schema: "handoff/v1", status: "ready", summary: "Auth tests green", branch: "feat/auth" } },
+				}),
+			).toMatchObject({ badge: "handoff · ready", title: "Auth tests green", summary: "branch feat/auth" });
 			expect(helpers.parseHumanMessage({ text: "Looks good to merge." })).toBeNull();
 
 			// Errored session card rendered in #inbox-errors
@@ -2978,6 +3000,82 @@ describe("Local Web Inspector (peer-bus ui, FR-18..FR-21)", () => {
 				expect(srv.generatedToken).toMatch(/^[a-f0-9]{48}$/);
 			} finally {
 				await srv.close();
+			}
+
+			// 7. IPv6 loopback (--host ::1), malformed URL -> 400, PATCH on POST-only route -> 405,
+			//    logout respects Tailscale+token & sets Secure, and socket with missing remoteAddress fails closed!
+			const v6Handler = createUiHandler(store, { host: "::1", supervisor: true, allowUnauthenticatedLocal: true });
+			try {
+				expect((await invokeUi(v6Handler, "/api/snapshot", { headers: { Host: "[::1]:4173" } })).status).toBe(200);
+				expect((await invokeUi(v6Handler, "http://[::1", { headers: { Host: "[::1]:4173" } })).status).toBe(400);
+				expect(
+					(
+						await invokeUi(v6Handler, "/api/send", {
+							method: "PATCH",
+							headers: { Host: "[::1]:4173", "Content-Type": "application/json" },
+							body: JSON.stringify({ to: "all", kind: "note", text: "wrong verb" }),
+						})
+					).status,
+				).toBe(405);
+			} finally {
+				v6Handler.close();
+			}
+
+			const dualLogout = createUiHandler(store, {
+				host: "127.0.0.1",
+				supervisor: true,
+				trustTailscale: true,
+				allowUsers: ["dan@example.com"],
+				token: "logout-secret",
+			});
+			try {
+				// POST /api/logout without Tailscale header rejected (401)
+				expect(
+					(
+						await invokeUi(dualLogout, "/api/logout", {
+							method: "POST",
+							headers: { Host: "hades.tailnet.ts.net", "Content-Type": "application/json" },
+							remoteAddress: "127.0.0.1",
+						})
+					).status,
+				).toBe(401);
+				// POST /api/logout with valid Tailscale header succeeds and mirrors Secure flag
+				const loOk = await invokeUi(dualLogout, "/api/logout", {
+					method: "POST",
+					headers: {
+						Host: "hades.tailnet.ts.net",
+						"Tailscale-User-Login": "dan@example.com",
+						"Content-Type": "application/json",
+					},
+					remoteAddress: "127.0.0.1",
+				});
+				expect(loOk.status).toBe(200);
+				expect(loOk.headers["set-cookie"]).toContain("Secure");
+				// Real socket with undefined remoteAddress (post-RST) fails CLOSED (401)!
+				const rstReq = Readable.from([]) as unknown as IncomingMessage;
+				rstReq.method = "GET";
+				rstReq.url = "/api/snapshot";
+				rstReq.headers = {
+					host: "hades.tailnet.ts.net",
+					"tailscale-user-login": "dan@example.com",
+					authorization: "Bearer logout-secret",
+				};
+				(rstReq as unknown as { socket: { remoteAddress?: string } }).socket = { remoteAddress: undefined };
+				let rstStatus = 0;
+				const rstRes = {
+					writeHead(code: number) {
+						rstStatus = code;
+						return this;
+					},
+					write() {
+						return true;
+					},
+					end() {},
+				};
+				await dualLogout.handleRequest(rstReq, rstRes as unknown as ServerResponse);
+				expect(rstStatus).toBe(401);
+			} finally {
+				dualLogout.close();
 			}
 		} finally {
 			await store.close();

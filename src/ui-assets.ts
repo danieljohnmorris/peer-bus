@@ -1878,6 +1878,7 @@ export const APP_JS = String.raw`(() => {
     detailUserPickedTab: false,
     transcriptBySession: new Map(),
     transcriptLimits: new Map(),
+    transcriptReqSeqBySession: new Map(),
     transcriptLoadingId: null,
     transcriptsEnabled: false,
     transcriptShowTools: true,
@@ -2006,7 +2007,7 @@ export const APP_JS = String.raw`(() => {
     /^(?:complete assignment thoroughly:?|\[wait interrupted[^\]]*\]|\.{1,3}|try again|tatus|status|ok|yes|no|continue|#+\s*(?:target|task|assignment)\s*:?)$/i;
 
   const ERROR_SESSION_RE =
-    /(?:✘|✗|✖|retry failed|couldn't connect|connection refused|econnrefused|etimedout|enotfound|unhandled|fatal:|rate limit|429\b|502\b|503\b|command failed|crash(?:ed)?\b)/i;
+    /^(?:[✘✗✖]\s*|(?:error|fatal):\s*|retry failed\b|couldn't connect\b|connection refused\b|command failed\b|rate limit exceeded\b)|(?:econnrefused|etimedout|enotfound|http\s+(?:429|502|503)\b|status\s+(?:429|502|503)\b|retry failed after\s+\d+\s+attempts?)/i;
 
   function cleanTextLine(raw) {
     if (!raw) return "";
@@ -2059,13 +2060,13 @@ export const APP_JS = String.raw`(() => {
       shortTitle = "connection refused";
     } else if (/etimedout|timed out/i.test(firstLine)) {
       shortTitle = "request timed out";
-    } else if (/rate limit|429\b/i.test(firstLine)) {
+    } else if (/rate limit|http\s+429\b|status\s+429\b/i.test(firstLine)) {
       shortTitle = "rate limited (429)";
-    } else if (/502\b|503\b/i.test(firstLine)) {
+    } else if (/http\s+(?:502|503)\b|status\s+(?:502|503)\b/i.test(firstLine)) {
       shortTitle = "upstream unavailable";
     } else if (/command failed/i.test(firstLine)) {
       shortTitle = "command failed";
-    } else if (/fatal:|crash/i.test(firstLine)) {
+    } else if (/^fatal:/i.test(firstLine)) {
       shortTitle = "crashed";
     }
     const detail = firstLine.length > 160 ? firstLine.slice(0, 159) + "…" : firstLine;
@@ -2075,7 +2076,11 @@ export const APP_JS = String.raw`(() => {
   function parseHumanMessage(m) {
     if (!m) return null;
     const rawText = String(m.text || "").trim();
-    const data = m.data && typeof m.data === "object" ? m.data : null;
+    const meta = m.meta && typeof m.meta === "object" ? m.meta : null;
+    const data =
+      (meta && meta.data && typeof meta.data === "object" ? meta.data : null) ||
+      (meta && meta.offload_result && typeof meta.offload_result === "object" ? meta.offload_result : null) ||
+      (m.data && typeof m.data === "object" ? m.data : null);
 
     // 1. Structured offload-result/v1
     if (data && data.schema === "offload-result/v1") {
@@ -2101,26 +2106,33 @@ export const APP_JS = String.raw`(() => {
     // 3. Structured handoff/v1
     if (data && data.schema === "handoff/v1") {
       const st = typeof data.status === "string" ? data.status : "update";
-      const sum = typeof data.summary === "string" ? data.summary : cleanTextLine(rawText);
+      const taskTitle = data.task && typeof data.task === "object" && typeof data.task.title === "string" ? data.task.title : "";
+      const sum = typeof data.summary === "string" ? data.summary : (taskTitle || cleanTextLine(rawText));
       const br = typeof data.branch === "string" ? "branch " + data.branch : "";
       return { badge: "handoff · " + st, title: cleanTextLine(sum || "Session handoff"), summary: br };
     }
 
     if (!rawText) return null;
 
-    // 4. Device / resource CLAIM or RELEASE wire pattern (e.g. "CLAIM Pixel 6a (bluejay, 24031JEGR...) ...")
-    const claimMatch = /^(CLAIM|RELEASE)\s+([^\n(—–-]{2,64})(?:\s*\(([^)]+)\))?([\s\S]*)$/i.exec(rawText);
-    if (claimMatch) {
-      const verb = claimMatch[1].toUpperCase();
-      const target = claimMatch[2].trim();
-      const rest = (claimMatch[4] || "").replace(/^[\s—–:.-]+/, "").trim();
-      const firstSentence = rest.split("\n").map((l) => l.trim()).find(Boolean) || "";
-      const summary = firstSentence.length > 140 ? firstSentence.slice(0, 139) + "…" : firstSentence;
-      return {
-        badge: verb === "CLAIM" ? "claimed" : "released",
-        title: (verb === "CLAIM" ? "Claimed " : "Released ") + target,
-        summary,
-      };
+    // 4. Uppercase device/resource CLAIM or RELEASE wire pattern (avoids false hits on "Release notes...")
+    const claimHead = /^(CLAIM|RELEASE)\s+(.+)$/.exec(rawText.split("\n")[0].trim());
+    if (claimHead) {
+      const verb = claimHead[1];
+      const lineRest = claimHead[2].trim();
+      const extraLines = rawText.split("\n").slice(1).join(" ").trim();
+      // Split target before optional "(meta)" or spaced dash separator " — " / " - "
+      const sepMatch = /^([^\n(]+?)(?:\s*\(([^)]+)\))?(?:\s+[—–-]\s+([\s\S]*)|:\s+([\s\S]*))?$/.exec(lineRest);
+      const target = sepMatch && sepMatch[1] ? sepMatch[1].trim() : lineRest.slice(0, 64);
+      if (target.length >= 2 && target.length <= 64) {
+        const tail = ((sepMatch && (sepMatch[3] || sepMatch[4])) || extraLines || "").trim();
+        const firstSentence = tail.split("\n").map((l) => l.trim()).find(Boolean) || "";
+        const summary = firstSentence.length > 140 ? firstSentence.slice(0, 139) + "…" : firstSentence;
+        return {
+          badge: verb === "CLAIM" ? "claimed" : "released",
+          title: (verb === "CLAIM" ? "Claimed " : "Released ") + target,
+          summary,
+        };
+      }
     }
 
     // 5. Plain-text "offload: <cmd>" wire line
@@ -3254,6 +3266,7 @@ export const APP_JS = String.raw`(() => {
       row.tabIndex = 0;
       row.addEventListener("click", () => setView("detail", primary.id));
       row.addEventListener("keydown", (ev) => {
+        if (ev.target !== row) return;
         if (ev.key === "Enter" || ev.key === " ") {
           ev.preventDefault();
           setView("detail", primary.id);
@@ -4236,9 +4249,7 @@ export const APP_JS = String.raw`(() => {
       }
     }
 
-    const dataBlock = parsedHuman && !showingRaw && m.data && (m.data.schema === "offload/v1" || m.data.schema === "offload-result/v1" || m.data.schema === "handoff/v1")
-      ? null
-      : renderDataBlock(m);
+    const dataBlock = renderDataBlock(m);
     if (dataBlock) row.appendChild(dataBlock);
 
     const attachments = m.meta && Array.isArray(m.meta.attachments) ? m.meta.attachments : [];
@@ -4315,6 +4326,9 @@ export const APP_JS = String.raw`(() => {
         if (state.snapshot) {
           renderMessages(state.snapshot.messages, state.snapshot.reactions || {});
           if (state.view === "detail") renderDetail(state.snapshot);
+        }
+        if (state.openThreadId !== null && state.threadLastData) {
+          renderThreadDrawer(state.threadLastData, new Set());
         }
       });
       foot.appendChild(rawBtn);
@@ -4442,6 +4456,8 @@ export const APP_JS = String.raw`(() => {
     }
     const limit = (opts && opts.limit) || state.transcriptLimits.get(sessionId) || 24;
     state.transcriptLimits.set(sessionId, limit);
+    const reqSeq = (state.transcriptReqSeqBySession.get(sessionId) || 0) + 1;
+    state.transcriptReqSeqBySession.set(sessionId, reqSeq);
     state.transcriptLoadingId = sessionId;
     if (state.view === "detail" && state.selectedSessionId === sessionId) {
       const sess = findSelectedSession();
@@ -4451,7 +4467,9 @@ export const APP_JS = String.raw`(() => {
       const res = await fetch(
         "/api/sessions/" + encodeURIComponent(sessionId) + "/transcript?limit=" + encodeURIComponent(String(limit)) + "&order=asc",
       );
+      if (state.transcriptReqSeqBySession.get(sessionId) !== reqSeq) return;
       if (res.status === 401) {
+        state.authRequired = true;
         showAuthGate();
         return;
       }
@@ -4462,13 +4480,22 @@ export const APP_JS = String.raw`(() => {
         state.transcriptBySession.set(sessionId, { available: false, harness: null, reason: "not_found", turns: [] });
       } else {
         const data = await res.json();
+        if (state.transcriptReqSeqBySession.get(sessionId) !== reqSeq) return;
         state.transcriptBySession.set(sessionId, data);
       }
     } catch {
+      if (state.transcriptReqSeqBySession.get(sessionId) !== reqSeq) return;
       state.transcriptBySession.set(sessionId, { available: false, harness: null, reason: "not_found", turns: [] });
     } finally {
-      if (state.transcriptLoadingId === sessionId) state.transcriptLoadingId = null;
-      if (state.view === "detail" && state.selectedSessionId === sessionId && state.snapshot) {
+      if (state.transcriptReqSeqBySession.get(sessionId) === reqSeq && state.transcriptLoadingId === sessionId) {
+        state.transcriptLoadingId = null;
+      }
+      if (
+        state.transcriptReqSeqBySession.get(sessionId) === reqSeq &&
+        state.view === "detail" &&
+        state.selectedSessionId === sessionId &&
+        state.snapshot
+      ) {
         const sess = findSelectedSession();
         if (sess) {
           const msgCount = countSessionMessages(sess);
@@ -4586,6 +4613,9 @@ export const APP_JS = String.raw`(() => {
         ? t.tool_calls
         : (Array.isArray(t.tools) ? t.tools.map((name) => ({ name, label: name })) : []);
 
+      const revIdx = ordered.length - 1 - idx;
+      const turnStableKey = sess.id + ":" + revIdx + ":" + (t.ts || "");
+
       if (state.transcriptShowTools && toolCalls.length > 0) {
         const pills = mk("div", "tool-pills");
         const expandedDetails = [];
@@ -4593,7 +4623,7 @@ export const APP_JS = String.raw`(() => {
           const tc = toolCalls[ti];
           const suffix = tc.status === "ok" ? " ✓" : tc.status === "error" ? " ✕" : "";
           const pillCls = tc.status === "ok" ? "tool-pill tool-pill-ok" : tc.status === "error" ? "tool-pill tool-pill-err" : "tool-pill";
-          const tKey = sess.id + ":" + idx + ":" + ti;
+          const tKey = turnStableKey + ":" + ti;
           if (tc.detail) {
             const pillBtn = mk("button", pillCls, tc.label + suffix);
             pillBtn.type = "button";
@@ -4617,7 +4647,7 @@ export const APP_JS = String.raw`(() => {
 
       const textStr = String(t.text || "");
       if (textStr) {
-        const key = "tr:" + sess.id + ":" + idx;
+        const key = "tr:" + turnStableKey;
         const isLong = textStr.length > 500 || textStr.split("\n").length > 9;
         const isExpanded = state.expandedMsgIds.has(key);
         const body = mk("p", isLong && !isExpanded ? "chat-body clamped" : "chat-body", textStr);
@@ -5535,7 +5565,12 @@ export const APP_JS = String.raw`(() => {
     if (state.sseRetryTimer || state.authRequired) return;
     state.sseRetryTimer = setTimeout(() => {
       state.sseRetryTimer = null;
-      if (!state.sse && !state.authRequired) connectSse();
+      if (state.sse || state.authRequired) return;
+      void loadSnapshot()
+        .catch(() => {})
+        .finally(() => {
+          if (!state.sse && !state.authRequired) connectSse();
+        });
     }, 1500);
   }
 

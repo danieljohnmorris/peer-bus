@@ -4,13 +4,24 @@
  * Reads ONLY bounded tails of local harness session logs on the same host
  * (`omp`, `agy`, `claude`, `codex`, `opencode`, `t3-code`), returning clean
  * `user` and `assistant` turns with concise tool-call summaries — without
- * touching the peer-bus database, leaking private thinking, or adding any
- * agent-side token/wire overhead.
+ * touching the peer-bus database, following symlinks/FIFOs, leaking private
+ * thinking, or adding any agent-side token/wire overhead.
  */
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
+import {
+	closeSync,
+	constants as fsConstants,
+	existsSync,
+	fstatSync,
+	lstatSync,
+	openSync,
+	readdirSync,
+	readSync,
+	realpathSync,
+	statSync,
+} from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, join, sep } from "node:path";
 
 export type TranscriptHarness = "omp" | "agy" | "claude" | "codex" | "opencode" | "t3-code";
 export type TranscriptRole = "user" | "assistant";
@@ -60,10 +71,21 @@ export interface ReadTranscriptOptions {
 	t3CodeHome?: string;
 }
 
+interface InternalTurn {
+	role: TranscriptRole;
+	ts: string | null;
+	text: string;
+	toolOnly: boolean;
+	toolCalls: TranscriptToolCall[];
+}
+
 const SAFE_SESSION_ID_RE = /^[a-zA-Z0-9:._-]{4,128}$/;
-const SAFE_COMPONENT_RE = /^[a-zA-Z0-9._-]{4,128}$/;
+const SAFE_COMPONENT_RE = /^[a-zA-Z0-9._-]{2,128}$/;
 const MAX_TAIL_BYTES = 768 * 1024;
 const PREVIEW_TAIL_BYTES = 128 * 1024;
+const MAX_OPENCODE_MSG_BYTES = 64 * 1024;
+const MAX_OPENCODE_PART_BYTES = 256 * 1024;
+const MAX_OPENCODE_PARTS_PER_MSG = 40;
 const MAX_TURN_CHARS = 2400;
 const MAX_PREVIEW_CHARS = 220;
 const DEFAULT_LIMIT = 24;
@@ -74,7 +96,7 @@ const MAX_PREVIEW_AGE_SECONDS = 600;
 const MAX_CACHE_ENTRIES = 64;
 
 const ERROR_TEXT_RE =
-	/(?:^|\n)\s*(?:✘|✗|✖|error:|fatal:|unhandled|retry failed|couldn't connect|connection refused|econnrefused|etimedout|enotfound|rate limit|429\b|502\b|503\b|command failed)/i;
+	/(?:^|\n)\s*(?:✘|✗|✖|error:|fatal:|retry failed\b|couldn't connect\b|connection refused\b|econnrefused\b|etimedout\b|enotfound\b|command failed\b|rate limit exceeded\b|http\s+(?:429|502|503)\b)/i;
 
 const CODEX_SCAFFOLD_RE =
 	/^\s*(?:<permissions instructions>|<environment_context>|<INSTRUCTIONS>|<turn_aborted>|#\s*AGENTS\.md\b)/i;
@@ -89,8 +111,76 @@ interface SqliteRoDb {
 
 const require = createRequire(import.meta.url);
 
-function openSqliteReadOnly(filePath: string): SqliteRoDb | null {
+function isPathInsideRoot(candidatePath: string, rootDir: string, expectDir = false): boolean {
+	try {
+		const lst = lstatSync(candidatePath);
+		if (lst.isSymbolicLink()) return false;
+		if (expectDir ? !lst.isDirectory() : !lst.isFile()) return false;
+		const realRoot = realpathSync(rootDir);
+		const realCandidate = realpathSync(candidatePath);
+		return realCandidate === realRoot || realCandidate.startsWith(realRoot + sep);
+	} catch {
+		return false;
+	}
+}
+
+function safeOpenRegularFile(filePath: string, rootDir: string): { fd: number; size: number } | null {
+	if (!isPathInsideRoot(filePath, rootDir, false)) return null;
+	const flags =
+		fsConstants.O_RDONLY |
+		(typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0) |
+		(typeof fsConstants.O_NONBLOCK === "number" ? fsConstants.O_NONBLOCK : 0);
+	let fd: number | null = null;
+	try {
+		fd = openSync(filePath, flags);
+		const st = fstatSync(fd);
+		if (!st.isFile()) {
+			closeSync(fd);
+			return null;
+		}
+		return { fd, size: st.size };
+	} catch {
+		if (fd !== null) {
+			try {
+				closeSync(fd);
+			} catch {
+				// ignore close error
+			}
+		}
+		return null;
+	}
+}
+
+function readBoundedJsonFile(filePath: string, rootDir: string, maxBytes: number): Record<string, unknown> | null {
+	const opened = safeOpenRegularFile(filePath, rootDir);
+	if (!opened) return null;
+	try {
+		if (opened.size === 0 || opened.size > maxBytes) return null;
+		const buf = Buffer.allocUnsafe(opened.size);
+		let offset = 0;
+		while (offset < opened.size) {
+			const n = readSync(opened.fd, buf, offset, opened.size - offset, offset);
+			if (n <= 0) break;
+			offset += n;
+		}
+		const parsed = JSON.parse(buf.subarray(0, offset).toString("utf8"));
+		return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+			? (parsed as Record<string, unknown>)
+			: null;
+	} catch {
+		return null;
+	} finally {
+		try {
+			closeSync(opened.fd);
+		} catch {
+			// ignore close error
+		}
+	}
+}
+
+function openSqliteReadOnly(filePath: string, rootDir: string): SqliteRoDb | null {
 	if (!existsSync(filePath)) return null;
+	if (!isPathInsideRoot(filePath, rootDir, false)) return null;
 	try {
 		if ("Bun" in globalThis) {
 			const { Database } = require("bun:sqlite") as {
@@ -107,16 +197,15 @@ function openSqliteReadOnly(filePath: string): SqliteRoDb | null {
 	}
 }
 
-function readTailLines(filePath: string, maxBytes = MAX_TAIL_BYTES): { lines: string[]; truncated: boolean } {
-	let fd: number | null = null;
+function readTailLines(filePath: string, rootDir: string, maxBytes = MAX_TAIL_BYTES): { lines: string[]; truncated: boolean } {
+	const opened = safeOpenRegularFile(filePath, rootDir);
+	if (!opened) return { lines: [], truncated: false };
 	try {
-		const st = statSync(filePath);
-		if (!st.isFile() || st.size === 0) return { lines: [], truncated: false };
-		const start = Math.max(0, st.size - maxBytes);
-		const len = st.size - start;
+		if (opened.size === 0) return { lines: [], truncated: false };
+		const start = Math.max(0, opened.size - maxBytes);
+		const len = opened.size - start;
 		const buf = Buffer.allocUnsafe(len);
-		fd = openSync(filePath, "r");
-		const bytesRead = readSync(fd, buf, 0, len, start);
+		const bytesRead = readSync(opened.fd, buf, 0, len, start);
 		const chunk = buf.subarray(0, bytesRead).toString("utf8");
 		const lines = chunk.split("\n");
 		if (start > 0 && lines.length > 0) lines.shift();
@@ -124,12 +213,10 @@ function readTailLines(filePath: string, maxBytes = MAX_TAIL_BYTES): { lines: st
 	} catch {
 		return { lines: [], truncated: false };
 	} finally {
-		if (fd !== null) {
-			try {
-				closeSync(fd);
-			} catch {
-				// ignore close error
-			}
+		try {
+			closeSync(opened.fd);
+		} catch {
+			// ignore close error
 		}
 	}
 }
@@ -215,7 +302,7 @@ export function summarizeToolCall(name: string, rawArgs?: unknown, status?: Tran
 		const short = shortPathLabel(pathArg);
 		label = short ? `Wrote ${short}` : "Wrote file";
 		if (pathArg) detail = clipText(pathArg, 140);
-	} else if (/(?:run_command|^bash$|^exec$|^shell$|execute_command|terminal)/.test(lower)) {
+	} else if (/(?:run_command|^bash$|^exec$|^shell$|exec_command|shell_command|execute_command|terminal)/.test(lower)) {
 		const cmdShort = compactCommandLabel(cmdArg);
 		if (cmdShort) {
 			label = `Ran ${cmdShort}`;
@@ -270,8 +357,13 @@ export function cleanHarnessText(raw: string, role?: TranscriptRole): string {
 	let text = String(raw || "").replace(/\r\n/g, "\n");
 	if (!text.trim()) return "";
 
-	// Never display private thinking blocks
-	text = text.replace(/<(?:thinking|thought|antml:thinking)>[\s\S]*?<\/(?:thinking|thought|antml:thinking)>/gi, "");
+	// Never display private thinking / reasoning blocks (closed, attribute-bearing, or truncated/unclosed)
+	text = text
+		.replace(
+			/<(?:thinking|think|thought|reasoning|antml:thinking)\b[^>]*>[\s\S]*?<\/(?:thinking|think|thought|reasoning|antml:thinking)>/gi,
+			"",
+		)
+		.replace(/<(?:thinking|think|thought|reasoning|antml:thinking)\b[^>]*>[\s\S]*$/gi, "");
 
 	// Antigravity user prompt wrapper: unwrap <USER_REQUEST>...</USER_REQUEST> and drop trailing metadata
 	const userReqMatch = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i.exec(text);
@@ -314,17 +406,85 @@ export function cleanHarnessText(raw: string, role?: TranscriptRole): string {
 	return text;
 }
 
-function isErrorTurn(text: string, toolCalls: TranscriptToolCall[]): boolean {
-	if (toolCalls.some((t) => t.status === "error")) return true;
-	return Boolean(text && ERROR_TEXT_RE.test(text));
-}
-
 function fallbackToolText(toolCalls: TranscriptToolCall[]): string {
 	if (toolCalls.length === 0) return "";
 	return toolCalls
 		.slice(0, 4)
 		.map((t) => t.label)
 		.join(" · ");
+}
+
+function finalizeTurn(t: InternalTurn): TranscriptTurn {
+	const keptCalls = t.toolCalls.slice(-MAX_TOOL_CALLS_PER_TURN);
+	const toolNames = [...new Set(keptCalls.map((c) => c.name))].slice(0, 8);
+	const text = t.toolOnly ? fallbackToolText(keptCalls) : clipText(t.text);
+
+	// Avoid false-positive errors when an earlier failed tool call was retried and succeeded.
+	const lastTool = keptCalls.length > 0 ? keptCalls[keptCalls.length - 1]! : null;
+	const textHasError = !t.toolOnly && Boolean(t.text && ERROR_TEXT_RE.test(t.text));
+	const trailingToolError = Boolean(lastTool && lastTool.status === "error");
+	const err = textHasError || trailingToolError;
+
+	return {
+		role: t.role,
+		ts: t.ts,
+		text,
+		...(toolNames.length > 0 ? { tools: toolNames } : {}),
+		...(keptCalls.length > 0 ? { tool_calls: keptCalls } : {}),
+		...(err ? { is_error: true } : {}),
+	};
+}
+
+/**
+ * Merge consecutive assistant tool-only turns into their neighboring assistant turn
+ * so multi-step tool bursts render as one clean bubble with tool pills instead of
+ * 12 separate "Used tools" rows.
+ */
+function mergeAdjacentAssistantTurns(rawTurns: InternalTurn[]): TranscriptTurn[] {
+	const merged: InternalTurn[] = [];
+	for (const turn of rawTurns) {
+		const prev = merged[merged.length - 1];
+		if (!prev || prev.role !== "assistant" || turn.role !== "assistant") {
+			merged.push(turn);
+			continue;
+		}
+		if (prev.toolOnly || turn.toolOnly) {
+			const combinedCalls = [...prev.toolCalls, ...turn.toolCalls].slice(-MAX_TOOL_CALLS_PER_TURN);
+			const nextToolOnly = prev.toolOnly && turn.toolOnly;
+			const nextText = nextToolOnly
+				? ""
+				: turn.toolOnly
+					? prev.text
+					: prev.toolOnly
+						? turn.text
+						: `${prev.text}\n\n${turn.text}`;
+			merged[merged.length - 1] = {
+				role: "assistant",
+				ts: turn.ts ?? prev.ts,
+				text: nextText,
+				toolOnly: nextToolOnly,
+				toolCalls: combinedCalls,
+			};
+			continue;
+		}
+		merged.push(turn);
+	}
+	return merged.map(finalizeTurn);
+}
+
+function makeInternalTurn(
+	role: TranscriptRole,
+	ts: string | null,
+	cleanedText: string,
+	toolCalls: TranscriptToolCall[],
+): InternalTurn {
+	return {
+		role,
+		ts,
+		text: cleanedText,
+		toolOnly: !cleanedText && toolCalls.length > 0,
+		toolCalls: toolCalls.slice(-MAX_TOOL_CALLS_PER_TURN),
+	};
 }
 
 function extractOmpOrClaudeContent(
@@ -366,7 +526,6 @@ function parseOmpOrClaudeLines(lines: string[]): TranscriptTurn[] {
 			const rec = obj as Record<string, unknown>;
 			parsedRows.push(rec);
 
-			// Index tool results so tool pills can show ok vs error status without leaking stdout!
 			const msg = rec.message && typeof rec.message === "object" ? (rec.message as Record<string, unknown>) : null;
 			if (msg && msg.role === "toolResult" && typeof msg.toolCallId === "string") {
 				toolErrorsById.set(msg.toolCallId, Boolean(msg.isError));
@@ -385,7 +544,7 @@ function parseOmpOrClaudeLines(lines: string[]): TranscriptTurn[] {
 		}
 	}
 
-	const turns: TranscriptTurn[] = [];
+	const turns: InternalTurn[] = [];
 	for (const rec of parsedRows) {
 		const msg = rec.message && typeof rec.message === "object" ? (rec.message as Record<string, unknown>) : null;
 		if (!msg) continue;
@@ -400,13 +559,13 @@ function parseOmpOrClaudeLines(lines: string[]): TranscriptTurn[] {
 				: typeof msg.timestamp === "string"
 					? msg.timestamp
 					: null;
-		turns.push(buildTurn(role, ts, text, toolCalls));
+		turns.push(makeInternalTurn(role, ts, text, toolCalls));
 	}
 	return mergeAdjacentAssistantTurns(turns);
 }
 
 function parseAgyLines(lines: string[]): TranscriptTurn[] {
-	const turns: TranscriptTurn[] = [];
+	const turns: InternalTurn[] = [];
 	for (const rawLine of lines) {
 		const trimmed = rawLine.trim();
 		if (!trimmed) continue;
@@ -424,7 +583,7 @@ function parseAgyLines(lines: string[]): TranscriptTurn[] {
 			const raw = typeof rec.content === "string" ? rec.content : "";
 			const text = cleanHarnessText(raw, "user");
 			if (!text) continue;
-			turns.push(buildTurn("user", ts, text, []));
+			turns.push(makeInternalTurn("user", ts, text, []));
 		} else if (type === "PLANNER_RESPONSE") {
 			const raw = typeof rec.content === "string" ? rec.content : "";
 			const text = cleanHarnessText(raw, "assistant");
@@ -439,7 +598,7 @@ function parseAgyLines(lines: string[]): TranscriptTurn[] {
 				}
 			}
 			if (!text && toolCalls.length === 0) continue;
-			turns.push(buildTurn("assistant", ts, text, toolCalls));
+			turns.push(makeInternalTurn("assistant", ts, text, toolCalls));
 		}
 	}
 	return mergeAdjacentAssistantTurns(turns);
@@ -447,9 +606,11 @@ function parseAgyLines(lines: string[]): TranscriptTurn[] {
 
 function detectCodexOutputError(output: unknown): boolean {
 	if (typeof output !== "string") return false;
-	const head = output.slice(0, 400);
-	if (/exit\s+code:\s*[1-9]\d*/i.test(head)) return true;
-	if (/"exit_code"\s*:\s*[1-9]\d*/i.test(head)) return true;
+	const head = output.slice(0, 500);
+	const tail = output.length > 500 ? output.slice(-500) : "";
+	const sample = tail ? `${head}\n${tail}` : head;
+	if (/exit\s+code:\s*[1-9]\d*/i.test(sample)) return true;
+	if (/"exit_code"\s*:\s*[1-9]\d*/i.test(sample)) return true;
 	if (/^\s*(?:error:|command failed|fatal:)/i.test(head)) return true;
 	return false;
 }
@@ -499,7 +660,7 @@ function parseCodexLines(lines: string[]): TranscriptTurn[] {
 		}
 	}
 
-	const turns: TranscriptTurn[] = [];
+	const turns: InternalTurn[] = [];
 	for (const rec of rows) {
 		const ts = typeof rec.timestamp === "string" ? rec.timestamp : null;
 		const p = rec.payload && typeof rec.payload === "object" ? (rec.payload as Record<string, unknown>) : null;
@@ -508,10 +669,10 @@ function parseCodexLines(lines: string[]): TranscriptTurn[] {
 		if (rec.type === "event_msg") {
 			if (p.type === "user_message" && typeof p.message === "string") {
 				const text = cleanHarnessText(p.message, "user");
-				if (text) turns.push(buildTurn("user", ts, text, []));
+				if (text) turns.push(makeInternalTurn("user", ts, text, []));
 			} else if (p.type === "agent_message" && typeof p.message === "string") {
 				const text = cleanHarnessText(p.message, "assistant");
-				if (text) turns.push(buildTurn("assistant", ts, text, []));
+				if (text) turns.push(makeInternalTurn("assistant", ts, text, []));
 			}
 			continue;
 		}
@@ -528,18 +689,18 @@ function parseCodexLines(lines: string[]): TranscriptTurn[] {
 							? "ok"
 							: undefined;
 				const tc = summarizeToolCall(name, p.arguments ?? p.input, status);
-				turns.push(buildTurn("assistant", ts, "", [tc]));
+				turns.push(makeInternalTurn("assistant", ts, "", [tc]));
 			} else if (p.type === "message") {
 				const role = p.role;
 				if (role === "user" && !hasEventUserMsg) {
 					const raw = extractCodexMessageText(p.content);
 					if (CODEX_SCAFFOLD_RE.test(raw)) continue;
 					const text = cleanHarnessText(raw, "user");
-					if (text) turns.push(buildTurn("user", ts, text, []));
+					if (text) turns.push(makeInternalTurn("user", ts, text, []));
 				} else if (role === "assistant" && !hasEventAgentMsg) {
 					const raw = extractCodexMessageText(p.content);
 					const text = cleanHarnessText(raw, "assistant");
-					if (text) turns.push(buildTurn("assistant", ts, text, []));
+					if (text) turns.push(makeInternalTurn("assistant", ts, text, []));
 				}
 			}
 		}
@@ -548,69 +709,7 @@ function parseCodexLines(lines: string[]): TranscriptTurn[] {
 	return mergeAdjacentAssistantTurns(turns);
 }
 
-function buildTurn(
-	role: TranscriptRole,
-	ts: string | null,
-	cleanedText: string,
-	toolCalls: TranscriptToolCall[],
-): TranscriptTurn {
-	const dedupedTools = toolCalls.slice(0, MAX_TOOL_CALLS_PER_TURN);
-	const toolNames = [...new Set(dedupedTools.map((t) => t.name))].slice(0, 8);
-	const text = cleanedText ? clipText(cleanedText) : fallbackToolText(dedupedTools);
-	const err = isErrorTurn(cleanedText, dedupedTools);
-	return {
-		role,
-		ts,
-		text,
-		...(toolNames.length > 0 ? { tools: toolNames } : {}),
-		...(dedupedTools.length > 0 ? { tool_calls: dedupedTools } : {}),
-		...(err ? { is_error: true } : {}),
-	};
-}
-
-/**
- * Merge consecutive assistant tool-only turns into their neighboring assistant turn
- * so multi-step tool bursts render as one clean bubble with tool pills instead of
- * 12 separate "Used tools" rows.
- */
-function mergeAdjacentAssistantTurns(turns: TranscriptTurn[]): TranscriptTurn[] {
-	const merged: TranscriptTurn[] = [];
-	for (const turn of turns) {
-		const prev = merged[merged.length - 1];
-		if (!prev || prev.role !== "assistant" || turn.role !== "assistant") {
-			merged.push(turn);
-			continue;
-		}
-		const prevToolOnly = Boolean(prev.tool_calls?.length) && prev.text === fallbackToolText(prev.tool_calls ?? []);
-		const currToolOnly = Boolean(turn.tool_calls?.length) && turn.text === fallbackToolText(turn.tool_calls ?? []);
-
-		if (prevToolOnly || currToolOnly) {
-			const combinedCalls = [...(prev.tool_calls ?? []), ...(turn.tool_calls ?? [])].slice(0, MAX_TOOL_CALLS_PER_TURN);
-			const combinedNames = [...new Set(combinedCalls.map((c) => c.name))].slice(0, 8);
-			const nextText =
-				prevToolOnly && currToolOnly
-					? fallbackToolText(combinedCalls)
-					: currToolOnly
-						? prev.text
-						: prevToolOnly
-							? turn.text
-							: `${prev.text}\n\n${turn.text}`;
-			merged[merged.length - 1] = {
-				role: "assistant",
-				ts: turn.ts ?? prev.ts,
-				text: clipText(nextText),
-				...(combinedNames.length > 0 ? { tools: combinedNames } : {}),
-				...(combinedCalls.length > 0 ? { tool_calls: combinedCalls } : {}),
-				...(prev.is_error || turn.is_error ? { is_error: true } : {}),
-			};
-			continue;
-		}
-		merged.push(turn);
-	}
-	return merged;
-}
-
-function findOmpTranscript(home: string, sessionId: string): string | null {
+function findOmpTranscript(home: string, sessionId: string): { path: string; root: string } | null {
 	const root = join(home, ".omp", "agent", "sessions");
 	if (!existsSync(root)) return null;
 	const suffix = `_${sessionId}.jsonl`;
@@ -618,7 +717,7 @@ function findOmpTranscript(home: string, sessionId: string): string | null {
 	try {
 		const dirs = readdirSync(root, { withFileTypes: true });
 		for (const d of dirs) {
-			if (!d.isDirectory()) continue;
+			if (!d.isDirectory() || d.isSymbolicLink()) continue;
 			const dirPath = join(root, d.name);
 			let entries: string[];
 			try {
@@ -628,7 +727,10 @@ function findOmpTranscript(home: string, sessionId: string): string | null {
 			}
 			for (const f of entries) {
 				if (f.endsWith(suffix) || f === exact) {
-					return join(dirPath, f);
+					const candidate = join(dirPath, f);
+					if (isPathInsideRoot(candidate, root, false)) {
+						return { path: candidate, root };
+					}
 				}
 			}
 		}
@@ -638,14 +740,15 @@ function findOmpTranscript(home: string, sessionId: string): string | null {
 	return null;
 }
 
-function findAgyTranscript(home: string, sessionId: string): string | null {
+function findAgyTranscript(home: string, sessionId: string): { path: string; root: string } | null {
 	const convId = sessionId.startsWith("agy:") ? sessionId.slice(4) : sessionId;
 	if (!SAFE_COMPONENT_RE.test(convId) || convId.includes("..")) return null;
-	const p = join(home, ".gemini", "antigravity-cli", "brain", convId, ".system_generated", "logs", "transcript.jsonl");
-	return existsSync(p) ? p : null;
+	const root = join(home, ".gemini", "antigravity-cli", "brain");
+	const p = join(root, convId, ".system_generated", "logs", "transcript.jsonl");
+	return isPathInsideRoot(p, root, false) ? { path: p, root } : null;
 }
 
-function findClaudeTranscript(home: string, sessionId: string): string | null {
+function findClaudeTranscript(home: string, sessionId: string): { path: string; root: string } | null {
 	const cleanId = sessionId.startsWith("claude:") ? sessionId.slice(7) : sessionId;
 	if (!SAFE_COMPONENT_RE.test(cleanId) || cleanId.includes("..")) return null;
 	const root = join(home, ".claude", "projects");
@@ -654,9 +757,11 @@ function findClaudeTranscript(home: string, sessionId: string): string | null {
 	try {
 		const dirs = readdirSync(root, { withFileTypes: true });
 		for (const d of dirs) {
-			if (!d.isDirectory()) continue;
+			if (!d.isDirectory() || d.isSymbolicLink()) continue;
 			const candidate = join(root, d.name, target);
-			if (existsSync(candidate)) return candidate;
+			if (isPathInsideRoot(candidate, root, false)) {
+				return { path: candidate, root };
+			}
 		}
 	} catch {
 		return null;
@@ -664,23 +769,22 @@ function findClaudeTranscript(home: string, sessionId: string): string | null {
 	return null;
 }
 
-function findCodexTranscript(home: string, sessionId: string): string | null {
+function findCodexTranscript(home: string, sessionId: string): { path: string; root: string } | null {
 	const cleanId = sessionId.startsWith("codex:") ? sessionId.slice(6) : sessionId;
 	if (!SAFE_COMPONENT_RE.test(cleanId) || cleanId.includes("..")) return null;
 	const root = join(home, ".codex", "sessions");
 	if (!existsSync(root)) return null;
 	const suffix = `${cleanId}.jsonl`;
 	try {
-		// Check flat files directly in ~/.codex/sessions first
 		const topEntries = readdirSync(root, { withFileTypes: true });
 		for (const e of topEntries) {
-			if (e.isFile() && (e.name === suffix || e.name.endsWith(`-${suffix}`))) {
-				return join(root, e.name);
+			if (e.isFile() && !e.isSymbolicLink() && (e.name === suffix || e.name.endsWith(`-${suffix}`))) {
+				const candidate = join(root, e.name);
+				if (isPathInsideRoot(candidate, root, false)) return { path: candidate, root };
 			}
 		}
-		// Walk YYYY/MM/DD newest-first, bounded to 60 day directories
 		const years = topEntries
-			.filter((e) => e.isDirectory() && /^\d{4}$/.test(e.name))
+			.filter((e) => e.isDirectory() && !e.isSymbolicLink() && /^\d{4}$/.test(e.name))
 			.map((e) => e.name)
 			.sort()
 			.reverse();
@@ -688,14 +792,14 @@ function findCodexTranscript(home: string, sessionId: string): string | null {
 		for (const y of years) {
 			const yDir = join(root, y);
 			const months = readdirSync(yDir, { withFileTypes: true })
-				.filter((e) => e.isDirectory() && /^\d{2}$/.test(e.name))
+				.filter((e) => e.isDirectory() && !e.isSymbolicLink() && /^\d{2}$/.test(e.name))
 				.map((e) => e.name)
 				.sort()
 				.reverse();
 			for (const m of months) {
 				const mDir = join(yDir, m);
 				const days = readdirSync(mDir, { withFileTypes: true })
-					.filter((e) => e.isDirectory() && /^\d{2}$/.test(e.name))
+					.filter((e) => e.isDirectory() && !e.isSymbolicLink() && /^\d{2}$/.test(e.name))
 					.map((e) => e.name)
 					.sort()
 					.reverse();
@@ -710,7 +814,8 @@ function findCodexTranscript(home: string, sessionId: string): string | null {
 					}
 					for (const f of files) {
 						if (f === suffix || f.endsWith(`-${suffix}`)) {
-							return join(dDir, f);
+							const candidate = join(dDir, f);
+							if (isPathInsideRoot(candidate, root, false)) return { path: candidate, root };
 						}
 					}
 				}
@@ -722,12 +827,16 @@ function findCodexTranscript(home: string, sessionId: string): string | null {
 	return null;
 }
 
-function findOpenCodeStorageDir(home: string, sessionId: string): { msgDir: string; partRoot: string; cleanId: string } | null {
+function findOpenCodeStorageDir(
+	home: string,
+	sessionId: string,
+): { msgDir: string; partRoot: string; cleanId: string } | null {
 	const cleanId = sessionId.startsWith("opencode:") ? sessionId.slice(9) : sessionId;
 	if (!SAFE_COMPONENT_RE.test(cleanId) || cleanId.includes("..")) return null;
 	const storageRoot = join(home, ".local", "share", "opencode", "storage");
-	const msgDir = join(storageRoot, "message", cleanId);
-	if (!existsSync(msgDir)) return null;
+	const msgRoot = join(storageRoot, "message");
+	const msgDir = join(msgRoot, cleanId);
+	if (!isPathInsideRoot(msgDir, msgRoot, true)) return null;
 	return { msgDir, partRoot: join(storageRoot, "part"), cleanId };
 }
 
@@ -747,87 +856,94 @@ function toIsoTs(val: unknown): string | null {
 function readOpenCodeStorageTurns(
 	loc: { msgDir: string; partRoot: string },
 	maxMsgs: number,
-): { turns: TranscriptTurn[]; truncated: boolean } {
+): { turns: TranscriptTurn[]; truncated: boolean; latestPartDir?: string } {
 	let files: string[];
 	try {
-		files = readdirSync(loc.msgDir).filter((f) => f.endsWith(".json"));
+		files = readdirSync(loc.msgDir)
+			.filter((f) => f.endsWith(".json"))
+			.sort();
 	} catch {
 		return { turns: [], truncated: false };
 	}
 	if (files.length === 0) return { turns: [], truncated: false };
 
+	// Cap synchronous file reads to a bounded tail window (filenames are monotonic `msg_*`)
+	const scanCap = Math.max(maxMsgs * 3, 60);
+	const filesTruncated = files.length > scanCap;
+	const candidateFiles = filesTruncated ? files.slice(files.length - scanCap) : files;
+
 	const msgs: Array<{ id: string; role: TranscriptRole; created: number; ts: string | null }> = [];
-	for (const f of files) {
-		try {
-			const raw = JSON.parse(readFileSync(join(loc.msgDir, f), "utf8")) as Record<string, unknown>;
-			const role = raw.role;
-			if (role !== "user" && role !== "assistant") continue;
-			const id = typeof raw.id === "string" ? raw.id : f.slice(0, -5);
-			const timeObj = raw.time && typeof raw.time === "object" ? (raw.time as Record<string, unknown>) : null;
-			const created = typeof timeObj?.created === "number" ? timeObj.created : 0;
-			msgs.push({ id, role, created, ts: toIsoTs(timeObj?.created ?? raw.created_at) });
-		} catch {
-			// skip unreadable file
-		}
+	for (const f of candidateFiles) {
+		const raw = readBoundedJsonFile(join(loc.msgDir, f), loc.msgDir, MAX_OPENCODE_MSG_BYTES);
+		if (!raw) continue;
+		const role = raw.role;
+		if (role !== "user" && role !== "assistant") continue;
+		const rawId = typeof raw.id === "string" ? raw.id.trim() : f.slice(0, -5);
+		// Strictly validate message id before joining into `part/<id>` (prevents path traversal)
+		if (!SAFE_COMPONENT_RE.test(rawId) || rawId.includes("..")) continue;
+		const timeObj = raw.time && typeof raw.time === "object" ? (raw.time as Record<string, unknown>) : null;
+		const created = typeof timeObj?.created === "number" ? timeObj.created : 0;
+		msgs.push({ id: rawId, role, created, ts: toIsoTs(timeObj?.created ?? raw.created_at) });
 	}
 	msgs.sort((a, b) => a.created - b.created || a.id.localeCompare(b.id));
-	const truncated = msgs.length > maxMsgs;
-	const windowMsgs = truncated ? msgs.slice(msgs.length - maxMsgs) : msgs;
+	const truncated = filesTruncated || msgs.length > maxMsgs;
+	const windowMsgs = msgs.length > maxMsgs ? msgs.slice(msgs.length - maxMsgs) : msgs;
 
-	const turns: TranscriptTurn[] = [];
+	const turns: InternalTurn[] = [];
+	let latestPartDir: string | undefined;
 	for (const m of windowMsgs) {
 		const pDir = join(loc.partRoot, m.id);
 		const texts: string[] = [];
 		const toolCalls: TranscriptToolCall[] = [];
-		if (existsSync(pDir)) {
+		if (isPathInsideRoot(pDir, loc.partRoot, true)) {
+			latestPartDir = pDir;
 			let pFiles: string[];
 			try {
 				pFiles = readdirSync(pDir)
 					.filter((f) => f.endsWith(".json"))
-					.sort();
+					.sort()
+					.slice(0, MAX_OPENCODE_PARTS_PER_MSG);
 			} catch {
 				pFiles = [];
 			}
 			for (const pf of pFiles) {
-				try {
-					const part = JSON.parse(readFileSync(join(pDir, pf), "utf8")) as Record<string, unknown>;
-					if (part.type === "text" && typeof part.text === "string" && part.text.trim()) {
-						texts.push(part.text.trim());
-					} else if (part.type === "tool" && typeof part.tool === "string") {
-						const stateObj =
-							part.state && typeof part.state === "object" ? (part.state as Record<string, unknown>) : null;
-						const stRaw = typeof stateObj?.status === "string" ? stateObj.status.toLowerCase() : "";
-						const status: TranscriptToolStatus | undefined =
-							stRaw === "completed" || stRaw === "done"
-								? "ok"
-								: stRaw === "error" || stRaw === "failed"
-									? "error"
-									: stRaw === "running" || stRaw === "pending"
-										? "running"
-										: undefined;
-						toolCalls.push(summarizeToolCall(part.tool, stateObj?.input ?? part.input, status));
-					}
-				} catch {
-					// skip malformed part
+				const part = readBoundedJsonFile(join(pDir, pf), pDir, MAX_OPENCODE_PART_BYTES);
+				if (!part) continue;
+				if (part.type === "text" && typeof part.text === "string" && part.text.trim()) {
+					texts.push(part.text.trim());
+				} else if (part.type === "tool" && typeof part.tool === "string") {
+					const stateObj =
+						part.state && typeof part.state === "object" ? (part.state as Record<string, unknown>) : null;
+					const stRaw = typeof stateObj?.status === "string" ? stateObj.status.toLowerCase() : "";
+					const status: TranscriptToolStatus | undefined =
+						stRaw === "completed" || stRaw === "done"
+							? "ok"
+							: stRaw === "error" || stRaw === "failed"
+								? "error"
+								: stRaw === "running" || stRaw === "pending"
+									? "running"
+									: undefined;
+					toolCalls.push(summarizeToolCall(part.tool, stateObj?.input ?? part.input, status));
 				}
 			}
 		}
 		const text = cleanHarnessText(texts.join("\n\n"), m.role);
 		if (!text && toolCalls.length === 0) continue;
-		turns.push(buildTurn(m.role, m.ts, text, toolCalls));
+		turns.push(makeInternalTurn(m.role, m.ts, text, toolCalls));
 	}
-	return { turns: mergeAdjacentAssistantTurns(turns), truncated };
+	return { turns: mergeAdjacentAssistantTurns(turns), truncated, latestPartDir };
 }
 
 function readOpenCodeSqliteTurns(
 	home: string,
 	sessionId: string,
 	maxMsgs: number,
-): { turns: TranscriptTurn[]; truncated: boolean } | null {
+): { turns: TranscriptTurn[]; truncated: boolean; dbPath: string } | null {
 	const cleanId = sessionId.startsWith("opencode:") ? sessionId.slice(9) : sessionId;
 	if (!SAFE_COMPONENT_RE.test(cleanId) || cleanId.includes("..")) return null;
-	const dbPath = join(home, ".local", "share", "opencode", "opencode.db");
-	const db = openSqliteReadOnly(dbPath);
+	const root = join(home, ".local", "share", "opencode");
+	const dbPath = join(root, "opencode.db");
+	const db = openSqliteReadOnly(dbPath, root);
 	if (!db) return null;
 	try {
 		const msgRows = db
@@ -837,8 +953,8 @@ function readOpenCodeSqliteTurns(
 		const truncated = msgRows.length > maxMsgs;
 		const recent = (truncated ? msgRows.slice(0, maxMsgs) : msgRows).reverse();
 
-		const turns: TranscriptTurn[] = [];
-		const partStmt = db.prepare("SELECT data FROM part WHERE message_id = ? ORDER BY id ASC");
+		const turns: InternalTurn[] = [];
+		const partStmt = db.prepare("SELECT data FROM part WHERE message_id = ? ORDER BY id ASC LIMIT ?");
 		for (const row of recent) {
 			const msgId = typeof row.id === "string" ? row.id : "";
 			let msgData: Record<string, unknown> = {};
@@ -853,8 +969,8 @@ function readOpenCodeSqliteTurns(
 			if (role !== "user" && role !== "assistant") continue;
 			const texts: string[] = [];
 			const toolCalls: TranscriptToolCall[] = [];
-			for (const pr of partStmt.all(msgId)) {
-				if (typeof pr.data !== "string") continue;
+			for (const pr of partStmt.all(msgId, MAX_OPENCODE_PARTS_PER_MSG)) {
+				if (typeof pr.data !== "string" || pr.data.length > MAX_OPENCODE_PART_BYTES) continue;
 				try {
 					const part = JSON.parse(pr.data) as Record<string, unknown>;
 					if (part.type === "text" && typeof part.text === "string" && part.text.trim()) {
@@ -873,9 +989,9 @@ function readOpenCodeSqliteTurns(
 			}
 			const text = cleanHarnessText(texts.join("\n\n"), role);
 			if (!text && toolCalls.length === 0) continue;
-			turns.push(buildTurn(role, toIsoTs(row.time_created), text, toolCalls));
+			turns.push(makeInternalTurn(role, toIsoTs(row.time_created), text, toolCalls));
 		}
-		return { turns: mergeAdjacentAssistantTurns(turns), truncated };
+		return { turns: mergeAdjacentAssistantTurns(turns), truncated, dbPath };
 	} catch {
 		return null;
 	} finally {
@@ -894,8 +1010,9 @@ function readT3CodeSqliteTurns(
 ): { turns: TranscriptTurn[]; truncated: boolean; dbPath: string } | null {
 	const cleanId = sessionId.startsWith("t3-code:") ? sessionId.slice(8) : sessionId;
 	if (!SAFE_COMPONENT_RE.test(cleanId) || cleanId.includes("..")) return null;
-	const dbPath = join(t3Home, "userdata", "statev2.sqlite");
-	const db = openSqliteReadOnly(dbPath);
+	const root = join(t3Home, "userdata");
+	const dbPath = join(root, "statev2.sqlite");
+	const db = openSqliteReadOnly(dbPath, root);
 	if (!db) return null;
 	try {
 		const tables = db
@@ -932,7 +1049,7 @@ function readT3CodeSqliteTurns(
 
 			const truncated = rows.length > maxMsgs;
 			const ordered = (truncated ? rows.slice(0, maxMsgs) : rows).reverse();
-			const turns: TranscriptTurn[] = [];
+			const turns: InternalTurn[] = [];
 			for (const r of ordered) {
 				const roleRaw = String(r.role ?? "").toLowerCase();
 				const role: TranscriptRole | null =
@@ -945,9 +1062,21 @@ function readT3CodeSqliteTurns(
 					if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
 						try {
 							const parsed = JSON.parse(trimmed);
-							const extracted = extractOmpOrClaudeContent(parsed, new Map());
-							textRaw = extracted.text || trimmed;
-							toolCalls.push(...extracted.toolCalls);
+							if (Array.isArray(parsed)) {
+								// Content-block array: never fall back to raw JSON (prevents leaking thinking/tool_result blocks)
+								const extracted = extractOmpOrClaudeContent(parsed, new Map());
+								textRaw = extracted.text;
+								toolCalls.push(...extracted.toolCalls);
+							} else if (parsed && typeof parsed === "object") {
+								const obj = parsed as Record<string, unknown>;
+								if (typeof obj.text === "string" && obj.type !== "thinking" && obj.type !== "reasoning") {
+									textRaw = obj.text;
+								} else if (Array.isArray(obj.content)) {
+									const extracted = extractOmpOrClaudeContent(obj.content, new Map());
+									textRaw = extracted.text;
+									toolCalls.push(...extracted.toolCalls);
+								}
+							}
 						} catch {
 							textRaw = trimmed;
 						}
@@ -957,7 +1086,7 @@ function readT3CodeSqliteTurns(
 				}
 				const text = cleanHarnessText(textRaw, role);
 				if (!text && toolCalls.length === 0) continue;
-				turns.push(buildTurn(role, toIsoTs(r.ts), text, toolCalls));
+				turns.push(makeInternalTurn(role, toIsoTs(r.ts), text, toolCalls));
 			}
 			return { turns: mergeAdjacentAssistantTurns(turns), truncated, dbPath };
 		}
@@ -995,37 +1124,38 @@ function readChronologicalTurnsForSession(
 	t3Home: string,
 	limit: number,
 	tailBytes: number,
-): { harness: TranscriptHarness; turns: TranscriptTurn[]; truncated: boolean; cacheKey?: string } | null {
+): { harness: TranscriptHarness; turns: TranscriptTurn[]; truncated: boolean; statTargets: string[] } | null {
 	for (const candidate of candidateHarnessOrder(session)) {
 		if (candidate === "omp") {
-			const fp = findOmpTranscript(home, session.id);
-			if (!fp) continue;
-			const { lines, truncated } = readTailLines(fp, tailBytes);
-			return { harness: "omp", turns: parseOmpOrClaudeLines(lines), truncated, cacheKey: fp };
+			const found = findOmpTranscript(home, session.id);
+			if (!found) continue;
+			const { lines, truncated } = readTailLines(found.path, found.root, tailBytes);
+			return { harness: "omp", turns: parseOmpOrClaudeLines(lines), truncated, statTargets: [found.path] };
 		}
 		if (candidate === "claude") {
-			const fp = findClaudeTranscript(home, session.id);
-			if (!fp) continue;
-			const { lines, truncated } = readTailLines(fp, tailBytes);
-			return { harness: "claude", turns: parseOmpOrClaudeLines(lines), truncated, cacheKey: fp };
+			const found = findClaudeTranscript(home, session.id);
+			if (!found) continue;
+			const { lines, truncated } = readTailLines(found.path, found.root, tailBytes);
+			return { harness: "claude", turns: parseOmpOrClaudeLines(lines), truncated, statTargets: [found.path] };
 		}
 		if (candidate === "agy") {
-			const fp = findAgyTranscript(home, session.id);
-			if (!fp) continue;
-			const { lines, truncated } = readTailLines(fp, tailBytes);
-			return { harness: "agy", turns: parseAgyLines(lines), truncated, cacheKey: fp };
+			const found = findAgyTranscript(home, session.id);
+			if (!found) continue;
+			const { lines, truncated } = readTailLines(found.path, found.root, tailBytes);
+			return { harness: "agy", turns: parseAgyLines(lines), truncated, statTargets: [found.path] };
 		}
 		if (candidate === "codex") {
-			const fp = findCodexTranscript(home, session.id);
-			if (!fp) continue;
-			const { lines, truncated } = readTailLines(fp, tailBytes);
-			return { harness: "codex", turns: parseCodexLines(lines), truncated, cacheKey: fp };
+			const found = findCodexTranscript(home, session.id);
+			if (!found) continue;
+			const { lines, truncated } = readTailLines(found.path, found.root, tailBytes);
+			return { harness: "codex", turns: parseCodexLines(lines), truncated, statTargets: [found.path] };
 		}
 		if (candidate === "opencode") {
 			const loc = findOpenCodeStorageDir(home, session.id);
 			if (loc) {
 				const res = readOpenCodeStorageTurns(loc, Math.max(limit * 3, 24));
-				return { harness: "opencode", turns: res.turns, truncated: res.truncated, cacheKey: loc.msgDir };
+				const targets = res.latestPartDir ? [loc.msgDir, res.latestPartDir] : [loc.msgDir];
+				return { harness: "opencode", turns: res.turns, truncated: res.truncated, statTargets: targets };
 			}
 			const sqlRes = readOpenCodeSqliteTurns(home, session.id, Math.max(limit * 2, 24));
 			if (sqlRes) {
@@ -1033,14 +1163,19 @@ function readChronologicalTurnsForSession(
 					harness: "opencode",
 					turns: sqlRes.turns,
 					truncated: sqlRes.truncated,
-					cacheKey: join(home, ".local", "share", "opencode", "opencode.db"),
+					statTargets: [sqlRes.dbPath, `${sqlRes.dbPath}-wal`],
 				};
 			}
 		}
 		if (candidate === "t3-code") {
 			const t3Res = readT3CodeSqliteTurns(t3Home, session.id, Math.max(limit * 2, 24));
 			if (t3Res) {
-				return { harness: "t3-code", turns: t3Res.turns, truncated: t3Res.truncated, cacheKey: t3Res.dbPath };
+				return {
+					harness: "t3-code",
+					turns: t3Res.turns,
+					truncated: t3Res.truncated,
+					statTargets: [t3Res.dbPath, `${t3Res.dbPath}-wal`],
+				};
 			}
 		}
 	}
@@ -1082,8 +1217,8 @@ export function readLocalSessionTranscript(
 }
 
 interface PreviewCacheEntry {
-	mtimeMs: number;
-	size: number;
+	statTargets: string[];
+	sig: string;
 	preview: TranscriptPreview | null;
 }
 
@@ -1093,44 +1228,20 @@ export function clearTranscriptPreviewCache(): void {
 	previewCache.clear();
 }
 
-function statSignature(path: string): { mtimeMs: number; size: number } | null {
-	try {
-		const st = statSync(path);
-		return { mtimeMs: st.mtimeMs, size: st.size };
-	} catch {
-		return null;
-	}
-}
-
-function findFastStatTarget(
-	session: { id: string; agent?: string | null },
-	home: string,
-	t3Home: string,
-): string | null {
-	for (const candidate of candidateHarnessOrder(session)) {
-		if (candidate === "omp") {
-			const fp = findOmpTranscript(home, session.id);
-			if (fp) return fp;
-		} else if (candidate === "claude") {
-			const fp = findClaudeTranscript(home, session.id);
-			if (fp) return fp;
-		} else if (candidate === "agy") {
-			const fp = findAgyTranscript(home, session.id);
-			if (fp) return fp;
-		} else if (candidate === "codex") {
-			const fp = findCodexTranscript(home, session.id);
-			if (fp) return fp;
-		} else if (candidate === "opencode") {
-			const loc = findOpenCodeStorageDir(home, session.id);
-			if (loc) return loc.msgDir;
-			const dbPath = join(home, ".local", "share", "opencode", "opencode.db");
-			if (existsSync(dbPath)) return dbPath;
-		} else if (candidate === "t3-code") {
-			const dbPath = join(t3Home, "userdata", "statev2.sqlite");
-			if (existsSync(dbPath)) return dbPath;
+function computeTargetsSignature(targets: string[]): string | null {
+	if (targets.length === 0) return null;
+	const parts: string[] = [];
+	let anyExists = false;
+	for (const t of targets) {
+		try {
+			const st = statSync(t);
+			anyExists = true;
+			parts.push(`${st.mtimeMs}:${st.size}`);
+		} catch {
+			parts.push("missing");
 		}
 	}
-	return null;
+	return anyExists ? parts.join("|") : null;
 }
 
 function buildPreviewFromLoaded(loaded: {
@@ -1138,7 +1249,6 @@ function buildPreviewFromLoaded(loaded: {
 	turns: TranscriptTurn[];
 }): TranscriptPreview | null {
 	if (loaded.turns.length === 0) return null;
-	// Prefer latest assistant turn for human "what is this agent doing?" skim; fall back to latest turn
 	let chosen = loaded.turns[loaded.turns.length - 1]!;
 	for (let i = loaded.turns.length - 1; i >= Math.max(0, loaded.turns.length - 4); i--) {
 		const candidate = loaded.turns[i]!;
@@ -1203,13 +1313,11 @@ export function readLocalTranscriptPreviews(
 		.slice(0, maxSessions);
 
 	for (const s of eligible) {
-		const target = findFastStatTarget(s, home, t3Home);
-		if (!target) continue;
-		const sig = statSignature(target);
-		const cacheKey = `${s.id}::${target}`;
-		if (sig) {
-			const cached = previewCache.get(cacheKey);
-			if (cached && cached.mtimeMs === sig.mtimeMs && cached.size === sig.size) {
+		const cacheKey = `${home}::${t3Home}::${s.id}`;
+		const cached = previewCache.get(cacheKey);
+		if (cached) {
+			const sig = computeTargetsSignature(cached.statTargets);
+			if (sig !== null && sig === cached.sig) {
 				if (cached.preview) out[s.id] = cached.preview;
 				continue;
 			}
@@ -1217,12 +1325,15 @@ export function readLocalTranscriptPreviews(
 
 		const loaded = readChronologicalTurnsForSession(s, home, t3Home, 8, PREVIEW_TAIL_BYTES);
 		const preview = loaded ? buildPreviewFromLoaded(loaded) : null;
-		if (sig) {
-			if (previewCache.size >= MAX_CACHE_ENTRIES) {
-				const oldestKey = previewCache.keys().next().value;
-				if (oldestKey !== undefined) previewCache.delete(oldestKey);
+		if (loaded) {
+			const sig = computeTargetsSignature(loaded.statTargets);
+			if (sig !== null) {
+				if (previewCache.size >= MAX_CACHE_ENTRIES) {
+					const oldestKey = previewCache.keys().next().value;
+					if (oldestKey !== undefined) previewCache.delete(oldestKey);
+				}
+				previewCache.set(cacheKey, { statTargets: loaded.statTargets, sig, preview });
 			}
-			previewCache.set(cacheKey, { mtimeMs: sig.mtimeMs, size: sig.size, preview });
 		}
 		if (preview) out[s.id] = preview;
 	}
