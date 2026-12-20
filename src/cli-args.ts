@@ -50,6 +50,7 @@ export const CLI_BOOLEAN_FLAGS = new Set([
 	"ed25519",
 	"pool",
 	"clear-needs",
+	"pinned",
 ]);
 
 export const CLI_MULTI_FLAGS = new Set([
@@ -65,6 +66,7 @@ export const CLI_MULTI_FLAGS = new Set([
 	"cap",
 	"caps",
 	"repo-seed",
+	"file",
 ]);
 
 export function parseCliArgs(argv: string[]): ParsedCliArgs {

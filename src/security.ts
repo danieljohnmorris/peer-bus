@@ -89,7 +89,11 @@ const HOMOGLYPH_MAP: Record<string, string> = {
 };
 
 export function normalizeForScan(input: string): { text: string; obfuscated: boolean } {
-	const stripped = input.normalize("NFC").replace(ZERO_WIDTH_BIDI_RE, "");
+	const stripped = input
+		.normalize("NFD")
+		.replace(/[\u0300-\u036f]/g, "")
+		.normalize("NFC")
+		.replace(ZERO_WIDTH_BIDI_RE, "");
 	let obfuscated = stripped !== input;
 	let out = "";
 	for (let i = 0; i < stripped.length; i++) {
@@ -427,7 +431,7 @@ function escapeXmlAttr(value: string): string {
 }
 
 function escapeFenceClose(body: string): string {
-	return body.replace(/<\/peer-bus-message\s*>/gi, "&lt;/peer-bus-message&gt;");
+	return body.replace(/<\/peer-bus-message(?:\s[^>]*)?>/gi, "&lt;/peer-bus-message&gt;");
 }
 
 export interface PeerEnvelopeInput {

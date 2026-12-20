@@ -316,7 +316,7 @@ async function runTasksCommand(bus: BusStore, args: ParsedCliArgs): Promise<numb
 			}
 		}
 		case "reserve": {
-			const paths = [...args.positional, ...flagList(args, "path")];
+			const paths = [...args.positional, ...flagList(args, "file")];
 			if (paths.length === 0) {
 				throw new Error("tasks reserve needs at least one path: `peer-bus tasks reserve src/auth/ [--lease 15m]`");
 			}
