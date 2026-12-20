@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, test } from "vitest";
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { SqliteBusStore } from "../src/store/sqlite.ts";
 import { localHost } from "../src/store/index.ts";
 import {
@@ -558,14 +559,18 @@ describe("6-harness local transcript reader (src/transcript.ts)", () => {
 			`,
 		);
 
-		// 3. Register BOTH harnesses through the real MCP server (`dist/mcp.js --agent opencode` and `--agent t3-code`)
-		//    keeping each server alive while reading its live SessionRow so SIGTERM doesn't mark it offline first!
+		// 3. Register BOTH harnesses through the real MCP server (`--agent opencode` and `--agent t3-code`)
+		//    using `dist/mcp.js` when built or `bin/mcp.ts` via Bun on clean unbuilt checkouts!
 		const dbPath = join(root, "bus.sqlite");
-		const mcpBin = resolve(process.cwd(), "dist", "mcp.js");
+		const distMcpBin = fileURLToPath(new URL("../dist/mcp.js", import.meta.url));
+		const srcMcpBin = fileURLToPath(new URL("../bin/mcp.ts", import.meta.url));
+		const useBuilt = existsSync(distMcpBin);
+		const mcpRuntime = useBuilt ? process.execPath : "bun";
+		const mcpEntry = useBuilt ? distMcpBin : srcMcpBin;
 		const startMcpSession = async (agentName: string) => {
 			const child = spawn(
-				process.execPath,
-				[mcpBin, "--agent", agentName, "--backend", "sqlite", "--path", dbPath],
+				mcpRuntime,
+				[mcpEntry, "--agent", agentName, "--backend", "sqlite", "--path", dbPath],
 				{ cwd: projectDir, stdio: ["pipe", "pipe", "pipe"] },
 			);
 			await new Promise<void>((resolveDone, rejectDone) => {
@@ -658,6 +663,21 @@ describe("6-harness local transcript reader (src/transcript.ts)", () => {
 			expect(t3Tr.harness).toBe("t3-code");
 			expect(t3Tr.turns.map((t) => t.text)).toEqual(['{"ok":true}', "[1,2,3]"]);
 			expect(JSON.stringify(t3Tr)).not.toContain("PRIVATE_T3_SECRET");
+
+			// Cross-harness isolation: a Codex session in the SAME `projectDir` with no local rollout
+			// MUST NOT receive OpenCode's or T3 Code's chat log via cwd fallback!
+			const missingCodex = {
+				id: "codex:01a2913a-0000-0000-0000-000000000000",
+				host: localHost(),
+				agent: "codex",
+				cwd: projectDir,
+			};
+			expect(
+				readLocalSessionTranscript(missingCodex, { localHost: localHost(), homeDir: home, t3CodeHome: t3Home }),
+			).toMatchObject({ available: false, reason: "not_found" });
+			expect(
+				readLocalTranscriptPreviews([missingCodex], { localHost: localHost(), homeDir: home, t3CodeHome: t3Home }),
+			).toEqual({});
 		} finally {
 			ocProc.kill("SIGTERM");
 			t3Proc.kill("SIGTERM");

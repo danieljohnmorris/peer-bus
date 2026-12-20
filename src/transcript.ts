@@ -921,6 +921,16 @@ function pickBestCandidateByTime<T extends { createdMs: number; updatedMs: numbe
 	return ranked[0] ?? null;
 }
 
+function isOpenCodeSession(session: TranscriptSessionInput): boolean {
+	const agent = (session.agent ?? "").toLowerCase();
+	return agent === "opencode" || session.id.startsWith("opencode:") || session.id.startsWith("ses_");
+}
+
+function isT3CodeSession(session: TranscriptSessionInput): boolean {
+	const agent = (session.agent ?? "").toLowerCase();
+	return agent === "t3-code" || agent === "t3code" || session.id.startsWith("t3-code:");
+}
+
 function resolveOpenCodeSessionIdsFromStorage(home: string, session: TranscriptSessionInput): string[] {
 	const out: string[] = [];
 	const pushId = (id: string | null) => {
@@ -932,6 +942,10 @@ function resolveOpenCodeSessionIdsFromStorage(home: string, session: TranscriptS
 	pushId(extractNativeIdFromMeta(session.meta, ["opencode_session_id", "native_session_id", "session_id"]));
 	const stripped = session.id.startsWith("opencode:") ? session.id.slice(9) : session.id;
 	pushId(stripped);
+
+	// Only allow directory-based lookup when the session actually belongs to OpenCode
+	// (prevents a Codex/Claude/omp session with no log from picking up an old OpenCode chat in the same cwd).
+	if (!isOpenCodeSession(session)) return out;
 
 	// Standard MCP registration uses `opencode:<host>:<pid>:<tag>` — resolve native `ses_*` via exact `cwd` match
 	const targetCwd = normalizeFsPath(session.cwd);
@@ -1122,7 +1136,8 @@ function readOpenCodeSqliteTurns(
 		pushId(stripped);
 
 		// Fallback for standard MCP IDs (`opencode:<host>:<pid>:<tag>`): resolve via `session` table matching exact `cwd`
-		const targetCwd = normalizeFsPath(session.cwd);
+		// strictly when the session actually belongs to OpenCode.
+		const targetCwd = isOpenCodeSession(session) ? normalizeFsPath(session.cwd) : "";
 		if (targetCwd) {
 			try {
 				const tables = db
@@ -1240,6 +1255,10 @@ function resolveT3CodeThreadIds(
 	pushId(extractNativeIdFromMeta(session.meta, ["thread_id", "t3_thread_id", "native_session_id", "session_id"]));
 	const stripped = session.id.startsWith("t3-code:") ? session.id.slice(8) : session.id;
 	pushId(stripped);
+
+	// Only allow directory-based lookup when the session actually belongs to T3 Code
+	// (prevents other harnesses with no local log from receiving a T3 Code thread in the same cwd).
+	if (!isT3CodeSession(session)) return out;
 
 	// Standard MCP registration uses `t3-code:<host>:<pid>:<tag>` — resolve native thread ID via exact `cwd`
 	const targetCwd = normalizeFsPath(session.cwd);
