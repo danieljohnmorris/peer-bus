@@ -72,7 +72,7 @@ interface JsonRpcRequest {
 
 const SUPPORTED_VERSIONS = new Set(["2024-11-05", "2025-03-26", "2025-06-18"]);
 const DEFAULT_PROTOCOL_VERSION = "2024-11-05";
-const SERVER_INFO = { name: "peer-bus", version: "1.8.1" };
+const SERVER_INFO = { name: "peer-bus", version: "1.8.2" };
 const SERVER_INSTRUCTIONS =
 	"You are connected to peer-bus, a shared message bus, live roster, and claimable task queue for coding agent sessions (Claude Code, Codex, Cursor, OpenCode, Antigravity/agy, VS Code, Claude Desktop, omp, Hermes, T3 Code). " +
 	"Use peer_sessions (with optional role/repo filters; shows active file locks), peer_label (advertise task label, set role/capabilities/seat profile, subscribe to channels, pin blackboard notes, or CAS-update message labels; board.author.* / author.* are author-locked), peer_send/peer_ask (address session, role:<role>, seat:<seat>, #channel, host:<host>, last, or all; supports labels including board.author.wake=none for non-waking mail, structured data <= 16 KB incl. handoff/v1, reply_to threads, deliver_in_seconds, and bounded attachments), peer_receive (channel/thread_id/labels/search/pinned_only/attachment_index), peer_tasks (create/update/assign/reserve/claim/renew/hold/approve/reject/complete/fail/stalled with leases, advisory file locks, human approval gates, and dependencies), peer_schedule (deferred messages), and peer_react (non-waking acks). " +

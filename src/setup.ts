@@ -454,7 +454,7 @@ function packageVersion(packageRoot: string): string {
 	} catch {
 		// fall back to default
 	}
-	return "1.8.1";
+	return "1.8.2";
 }
 
 function resolveMcpCommand(
