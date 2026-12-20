@@ -1088,7 +1088,12 @@ describe("Local Web Inspector (peer-bus ui, FR-18..FR-21)", () => {
 			const worker = { id: "worker-1", name: "earwig@h#1111", host: "h", agent: "omp", cwd: "/tmp/earwig" };
 			await store.heartbeat(worker, { status: "working", label: "Unified Earwig mockups" });
 
-			const handler = createUiHandler(store, { host: "127.0.0.1", supervisor: true, pollIntervalMs: 80 });
+			const handler = createUiHandler(store, {
+				host: "127.0.0.1",
+				supervisor: true,
+				allowUnauthenticatedLocal: true,
+				pollIntervalMs: 80,
+			});
 			const jsonHeaders = {
 				"Content-Type": "application/json",
 				Origin: "http://127.0.0.1:4173",
@@ -1256,6 +1261,7 @@ describe("Local Web Inspector (peer-bus ui, FR-18..FR-21)", () => {
 			host: "127.0.0.1",
 			port: 4173,
 			supervisor: true,
+			allowUnauthenticatedLocal: true,
 		});
 		try {
 			const htmlRes = await invokeUi(handler, "/");
@@ -1436,7 +1442,12 @@ describe("Local Web Inspector (peer-bus ui, FR-18..FR-21)", () => {
 			},
 		];
 
-		const handler = createUiHandler(store, { host: "127.0.0.1", port: 4173, supervisor: true });
+		const handler = createUiHandler(store, {
+			host: "127.0.0.1",
+			port: 4173,
+			supervisor: true,
+			allowUnauthenticatedLocal: true,
+		});
 		try {
 			const htmlRes = await invokeUi(handler, "/");
 			const jsRes = await invokeUi(handler, "/app.js");
@@ -1635,6 +1646,7 @@ describe("Local Web Inspector (peer-bus ui, FR-18..FR-21)", () => {
 			host: "127.0.0.1",
 			port: 4173,
 			supervisor: true,
+			allowUnauthenticatedLocal: true,
 			transcriptHomeDir: fakeHome,
 		});
 		try {
@@ -1781,7 +1793,7 @@ describe("Local Web Inspector (peer-bus ui, FR-18..FR-21)", () => {
 		}
 
 		// Supervisor handler executes drain, resume, and cancel cleanly
-		const sup = createUiHandler(store, { host: "127.0.0.1", supervisor: true });
+		const sup = createUiHandler(store, { host: "127.0.0.1", supervisor: true, allowUnauthenticatedLocal: true });
 		try {
 			const drainRes = await invokeUi(sup, `/api/nodes/${encodeURIComponent(worker.id)}/drain`, {
 				method: "POST",
@@ -2379,7 +2391,7 @@ describe("Local Web Inspector (peer-bus ui, FR-18..FR-21)", () => {
 
 		// 2. Supervisor handler renders role/seat/locks, Live vs Proposed brief diff, injection warning, Pinned filter,
 		//    and allows supervisor to pin + approve a `human_only` brief-edit hold!
-		const supHandler = createUiHandler(store, { supervisor: true });
+		const supHandler = createUiHandler(store, { supervisor: true, allowUnauthenticatedLocal: true });
 		try {
 			const htmlRes = await invokeUi(supHandler, "/");
 			const jsRes = await invokeUi(supHandler, "/app.js");
@@ -2483,6 +2495,639 @@ describe("Local Web Inspector (peer-bus ui, FR-18..FR-21)", () => {
 			expect((JSON.parse(patchRes.body) as { task: { body: string } }).task.body).toBe("Check aud, iss, and exp claims");
 		} finally {
 			supHandler.close();
+			await store.close();
+		}
+	});
+
+	test("Option A: transcript gating (off in read-only, on in --supervisor, --transcripts/--no-transcripts overrides) + human card helpers", async () => {
+		const dir = makeTempDir("peer-bus-ui-option-a-");
+		const fakeHome = join(dir, "home");
+		const dbPath = join(dir, "bus.sqlite");
+		const store = new SqliteBusStore(dbPath);
+		await store.migrate();
+
+		const host = localHost();
+		const codexSid = "01a2913a-1111-2222-3333-444455556666";
+		const dayDir = join(fakeHome, ".codex", "sessions", "2026", "12", "20");
+		mkdirSync(dayDir, { recursive: true });
+		writeFileSync(
+			join(dayDir, `rollout-2026-12-20T10-00-00-${codexSid}.jsonl`),
+			[
+				JSON.stringify({
+					timestamp: "2026-12-20T10:00:00Z",
+					type: "event_msg",
+					payload: { type: "user_message", message: "Optimize Docker image size" },
+				}),
+				JSON.stringify({
+					timestamp: "2026-12-20T10:00:05Z",
+					type: "response_item",
+					payload: { type: "function_call", call_id: "c1", name: "edit_file", arguments: JSON.stringify({ Path: "Dockerfile" }) },
+				}),
+				JSON.stringify({
+					timestamp: "2026-12-20T10:00:06Z",
+					type: "response_item",
+					payload: { type: "function_call_output", call_id: "c1", output: "ok" },
+				}),
+				JSON.stringify({
+					timestamp: "2026-12-20T10:00:07Z",
+					type: "event_msg",
+					payload: { type: "agent_message", message: "Dropped build-essential; image is now 2.9 GB." },
+				}),
+			].join("\n") + "\n",
+			"utf8",
+		);
+
+		const codexIdent = {
+			id: `codex:${codexSid}`,
+			name: `lightningcv@${host}#1111`,
+			host,
+			agent: "codex",
+			cwd: "/Users/dan/code/lightningcv",
+		};
+		const errIdent = {
+			id: "omp-err-99",
+			name: `earwig@${host}#1gp4`,
+			host,
+			agent: "omp",
+			cwd: "/Users/dan/code/earwig",
+		};
+		await store.heartbeat(codexIdent, { status: "working", label: "[lightningcv@low-mem] Slim Docker build" });
+		await store.heartbeat(errIdent, {
+			status: "idle",
+			label: "✘ Retry failed after 10 attempts: Couldn't connect to spark1.tail1af4ee.ts.net:8888",
+		});
+		await store.send(
+			codexIdent,
+			"#devices",
+			"note",
+			"CLAIM Pixel 6a (bluejay, 24031JEGR03348, /dev/bus/usb/001) — flashing lineageos test build",
+		);
+
+		// 1. Default read-only mode: transcripts OFF (403 + empty transcript_previews)
+		const roDefault = createUiHandler(store, { host: "127.0.0.1", port: 4173, supervisor: false, transcriptHomeDir: fakeHome });
+		try {
+			const snap = JSON.parse((await invokeUi(roDefault, "/api/snapshot")).body) as {
+				transcripts_enabled: boolean;
+				transcript_previews: Record<string, unknown>;
+			};
+			expect(snap.transcripts_enabled).toBe(false);
+			expect(snap.transcript_previews).toEqual({});
+
+			const trRes = await invokeUi(roDefault, `/api/sessions/${encodeURIComponent(codexIdent.id)}/transcript`);
+			expect(trRes.status).toBe(403);
+			expect(JSON.parse(trRes.body)).toMatchObject({ available: false, reason: "disabled" });
+		} finally {
+			roDefault.close();
+		}
+
+		// 2. Read-only with explicit --transcripts opt-in: transcripts ON, writes still 405
+		const roOptIn = createUiHandler(store, {
+			host: "127.0.0.1",
+			port: 4173,
+			supervisor: false,
+			transcripts: true,
+			allowUnauthenticatedLocal: true,
+			transcriptHomeDir: fakeHome,
+		});
+		try {
+			const snap = JSON.parse((await invokeUi(roOptIn, "/api/snapshot")).body) as {
+				transcripts_enabled: boolean;
+				transcript_previews: Record<string, { harness: string; last_text: string; tools: { label: string }[] }>;
+			};
+			expect(snap.transcripts_enabled).toBe(true);
+			expect(snap.transcript_previews[codexIdent.id]?.harness).toBe("codex");
+			expect(snap.transcript_previews[codexIdent.id]?.last_text).toContain("2.9 GB");
+			expect(snap.transcript_previews[codexIdent.id]?.tools[0]?.label).toBe("Edited Dockerfile");
+
+			const trAsc = await invokeUi(roOptIn, `/api/sessions/${encodeURIComponent(codexIdent.id)}/transcript?order=asc`);
+			expect(trAsc.status).toBe(200);
+			const parsed = JSON.parse(trAsc.body) as { available: boolean; order: string; turns: { role: string; text: string }[] };
+			expect(parsed.available).toBe(true);
+			expect(parsed.order).toBe("asc");
+			expect(parsed.turns[0]!.role).toBe("user");
+			expect(parsed.turns[1]!.role).toBe("assistant");
+		} finally {
+			roOptIn.close();
+		}
+
+		// 3. Supervisor with --no-transcripts opt-out: writes allowed, transcripts OFF (403)
+		const supNoTr = createUiHandler(store, {
+			host: "127.0.0.1",
+			port: 4173,
+			supervisor: true,
+			transcripts: false,
+			allowUnauthenticatedLocal: true,
+			transcriptHomeDir: fakeHome,
+		});
+		try {
+			const snap = JSON.parse((await invokeUi(supNoTr, "/api/snapshot")).body) as {
+				supervisor: boolean;
+				transcripts_enabled: boolean;
+				transcript_previews: Record<string, unknown>;
+			};
+			expect(snap.supervisor).toBe(true);
+			expect(snap.transcripts_enabled).toBe(false);
+			expect(snap.transcript_previews).toEqual({});
+			expect((await invokeUi(supNoTr, `/api/sessions/${encodeURIComponent(codexIdent.id)}/transcript`)).status).toBe(403);
+		} finally {
+			supNoTr.close();
+		}
+
+			// 4. Supervisor default (transcripts ON): verify VM DOM rendering + pure helpers + SSE live transcript refresh
+		const supDefault = createUiHandler(store, {
+			host: "127.0.0.1",
+			port: 4173,
+			supervisor: true,
+			allowUnauthenticatedLocal: true,
+			pollIntervalMs: 50,
+			transcriptHomeDir: fakeHome,
+		});
+		try {
+			const htmlRes = await invokeUi(supDefault, "/");
+			const jsRes = await invokeUi(supDefault, "/app.js");
+			const root = new FakeElement("body");
+			const byId = new Map<string, FakeElement>();
+			for (const m of htmlRes.body.matchAll(/id="([^"]+)"/g)) {
+				const el = new FakeElement("div");
+				el.id = m[1]!;
+				byId.set(el.id, el);
+				root.appendChild(el);
+			}
+			const consoleErrors: unknown[] = [];
+			const sandbox: Record<string, unknown> = {
+				URL,
+				URLSearchParams,
+				Date,
+				Math,
+				Map,
+				Set,
+				Array,
+				Object,
+				String,
+				Number,
+				RegExp,
+				JSON,
+				encodeURIComponent,
+				console: { error: (...a: unknown[]) => consoleErrors.push(a), warn: () => {}, log: () => {} },
+				localStorage: { getItem: () => null, setItem: () => {} },
+				setInterval: () => 0,
+				clearInterval: () => {},
+				setTimeout: () => 0,
+				clearTimeout: () => {},
+				document: {
+					documentElement: new FakeElement("html"),
+					getElementById: (id: string) => byId.get(id) ?? null,
+					createElement: (tag: string) => new FakeElement(tag),
+					createElementNS: (_ns: string, tag: string) => new FakeElement(tag),
+					querySelector: (sel: string) => root.querySelector(sel),
+					querySelectorAll: (sel: string) => root.querySelectorAll(sel),
+				},
+				fetch: async (url: string) => {
+					const r = await invokeUi(supDefault, url);
+					return { ok: r.status >= 200 && r.status < 300, status: r.status, json: async () => JSON.parse(r.body) };
+				},
+				EventSource: class {
+					addEventListener() {}
+				},
+			};
+			sandbox.window = sandbox;
+			vm.runInNewContext(jsRes.body, sandbox);
+			await new Promise((r) => setTimeout(r, 40));
+			expect(consoleErrors).toEqual([]);
+
+			const helpers = (sandbox.window as Record<string, unknown>).__peerBusUiHelpers as {
+				detectSessionError(s: Record<string, unknown>, p?: unknown): { isError: boolean; title: string; detail: string };
+				humanizeSessionLabel(s: string): string;
+				parseHumanMessage(m: Record<string, unknown>): { badge: string; title: string; summary: string } | null;
+			};
+			expect(helpers.humanizeSessionLabel("[lightningcv@low-mem] Slim Docker build")).toBe("Slim Docker build");
+			expect(helpers.humanizeSessionLabel("https:" + "//x.com/dan/status/1234567890")).toBe("x.com/dan/status/1234567890");
+			expect(
+				helpers.detectSessionError({
+					age_seconds: 10,
+					label: "✘ Retry failed after 10 attempts: Couldn't connect to spark1:8888",
+				}),
+			).toMatchObject({ isError: true, title: "retry loop failed" });
+			expect(
+				helpers.detectSessionError({ age_seconds: 999, label: "✘ Retry failed" }),
+			).toMatchObject({ isError: false });
+			// Zero false positives on normal engineering task descriptions!
+			for (const benign of [
+				"Fix crash on empty JSON",
+				"Add rate limit middleware",
+				"Handle unhandled rejection",
+				"Review PR #429",
+				"Issue 502 investigation",
+			]) {
+				expect(helpers.detectSessionError({ age_seconds: 10, label: benign })).toMatchObject({ isError: false });
+			}
+			expect(
+				helpers.parseHumanMessage({
+					text: "CLAIM Pixel 6a (bluejay, 24031JEGR03348) — flashing test build",
+				}),
+			).toMatchObject({ badge: "claimed", title: "Claimed Pixel 6a", summary: "flashing test build" });
+			expect(
+				helpers.parseHumanMessage({
+					text: "CLAIM peer-bus-worker — running benchmarks",
+				}),
+			).toMatchObject({ badge: "claimed", title: "Claimed peer-bus-worker", summary: "running benchmarks" });
+			expect(helpers.parseHumanMessage({ text: "Release notes for v1.8.2" })).toBeNull();
+			expect(
+				helpers.parseHumanMessage({
+					text: "done",
+					meta: { data: { schema: "handoff/v1", status: "ready", summary: "Auth tests green", branch: "feat/auth" } },
+				}),
+			).toMatchObject({ badge: "handoff · ready", title: "Auth tests green", summary: "branch feat/auth" });
+			// Worker compute offload result shape from `src/node.ts` (`meta.data.offload_result`)
+			expect(
+				helpers.parseHumanMessage({
+					text: "offload #7 succeeded (exit 0) on spark3 in 3.2s",
+					meta: {
+						data: {
+							offload_result: {
+								schema: "offload-result/v1",
+								exit_code: 0,
+								duration_ms: 3200,
+								host: "spark3",
+								stdout_tail: "42 passed",
+							},
+						},
+					},
+				}),
+			).toMatchObject({ badge: "offload ok", title: "exit 0 · 3.2s · on spark3" });
+			expect(helpers.parseHumanMessage({ text: "Looks good to merge." })).toBeNull();
+
+			// Errored session card rendered in #inbox-errors
+			const errBoxText = byId.get("inbox-errors")!.textContent;
+			expect(errBoxText).toContain("earwig · retry loop failed");
+			expect(errBoxText).toContain("Errored");
+			expect(errBoxText).toContain("Open Chat Log");
+
+			// Workspace overview card shows codex last-reply preview + tool pill
+			const appsText = byId.get("inbox-apps-list")!.textContent;
+			expect(appsText).toContain("Dropped build-essential; image is now 2.9 GB.");
+			expect(appsText).toContain("Edited Dockerfile ✓");
+
+			// Message list shows human-parsed CLAIM card + Raw toggle
+			const msgListText = byId.get("message-list")!.textContent;
+			expect(msgListText).toContain("Claimed Pixel 6a");
+			expect(msgListText).toContain("Raw");
+
+			// Live SSE refresh fires automatically when local transcript file changes (without any bus event!)
+			const sse = openMockSse(supDefault);
+			await sse.started;
+			await new Promise((r) => setTimeout(r, 120));
+			const beforeChangedCount = sse.events.filter((e) => e.includes("event: changed")).length;
+			writeFileSync(
+				join(dayDir, `rollout-2026-12-20T10-00-00-${codexSid}.jsonl`),
+				[
+					JSON.stringify({
+						timestamp: "2026-12-20T10:00:00Z",
+						type: "event_msg",
+						payload: { type: "user_message", message: "Optimize Docker image size" },
+					}),
+					JSON.stringify({
+						timestamp: "2026-12-20T10:00:12Z",
+						type: "event_msg",
+						payload: { type: "agent_message", message: "Pushed slim image digest sha256:abc123." },
+					}),
+				].join("\n") + "\n",
+				"utf8",
+			);
+			const deadline = Date.now() + 2000;
+			while (sse.events.filter((e) => e.includes("event: changed")).length <= beforeChangedCount && Date.now() < deadline) {
+				await new Promise((r) => setTimeout(r, 30));
+			}
+			expect(sse.events.filter((e) => e.includes("event: changed")).length).toBeGreaterThan(beforeChangedCount);
+			sse.disconnect();
+			const updatedSnap = JSON.parse((await invokeUi(supDefault, "/api/snapshot")).body) as {
+				transcript_previews: Record<string, { last_text: string }>;
+			};
+			expect(updatedSnap.transcript_previews[codexIdent.id]?.last_text).toContain("sha256:abc123");
+		} finally {
+			supDefault.close();
+			await store.close();
+		}
+	});
+
+	test("SparkDash-style auth hardening: auto-token on --supervisor/--transcripts, localhost self-approval block, remote --transcripts refusal, --no-auth-local guard, and dual Tailscale+token enforcement", async () => {
+		const dir = makeTempDir("peer-bus-ui-auth-harden-");
+		const fakeHome = join(dir, "home");
+		const dbPath = join(dir, "bus.sqlite");
+		const store = new SqliteBusStore(dbPath);
+		await store.migrate();
+
+		const host = localHost();
+		const ompDir = join(fakeHome, ".omp", "agent", "sessions", "-Users-dan-code-app");
+		mkdirSync(ompDir, { recursive: true });
+		writeFileSync(
+			join(ompDir, "2026-12-20_omp-auto-1.jsonl"),
+			JSON.stringify({ type: "message", timestamp: "2026-12-20T11:00:00Z", message: { role: "assistant", content: "Secret local chat log" } }) + "\n",
+			"utf8",
+		);
+		const worker = { id: "omp-auto-1", name: `app@${host}#a1`, host, agent: "omp", cwd: "/Users/dan/code/app" };
+		await store.heartbeat(worker, { status: "working", label: "Deploy prod" });
+		const task = await store.createTask(worker, { title: "Approve prod deploy" });
+		const claimed = await store.claimTask(worker, { id: task.id });
+		await store.holdTask(task.id, claimed!.epoch, worker, "Confirm prod rollout");
+
+		try {
+			// 1. Non-loopback --transcripts without auth MUST be refused
+			await expect(
+				startUiServer(store, { host: "0.0.0.0", port: 0, allowRemote: true, supervisor: false, transcripts: true }),
+			).rejects.toThrow(/refusing to bind --transcripts/);
+
+			// 2. --no-auth-local MUST be refused on non-loopback host
+			await expect(
+				startUiServer(store, { host: "0.0.0.0", port: 0, allowRemote: true, supervisor: true, allowUnauthenticatedLocal: true }),
+			).rejects.toThrow(/refusing to use --no-auth-local/);
+
+			// 3. --supervisor on 127.0.0.1 without token/tailscale auto-generates a 48-hex-char token
+			//    and blocks rogue local agents from reading snapshot/transcripts or self-approving tasks!
+			const autoSup = createUiHandler(store, { host: "127.0.0.1", supervisor: true, transcriptHomeDir: fakeHome });
+			try {
+				expect(autoSup.generatedToken).toMatch(/^[a-f0-9]{48}$/);
+				const tok = autoSup.generatedToken!;
+
+				// Static shell loads so browser can render Unlock Gate
+				expect((await invokeUi(autoSup, "/")).status).toBe(200);
+				// Unauthenticated loopback caller (e.g. rogue agent curling 127.0.0.1) is blocked with 401!
+				expect((await invokeUi(autoSup, "/api/snapshot")).status).toBe(401);
+				expect((await invokeUi(autoSup, `/api/sessions/${worker.id}/transcript`)).status).toBe(401);
+				expect(
+					(
+						await invokeUi(autoSup, `/api/tasks/${task.id}/approve`, {
+							method: "POST",
+							headers: { "Content-Type": "application/json", Origin: "http://127.0.0.1:4173" },
+							body: JSON.stringify({ note: "self-approve attempt" }),
+						})
+					).status,
+				).toBe(401);
+
+				// Bearer auth succeeds
+				expect(
+					(
+						await invokeUi(autoSup, `/api/sessions/${worker.id}/transcript`, {
+							headers: { Authorization: `Bearer ${tok}` },
+						})
+					).status,
+				).toBe(200);
+
+				// Cookie login via POST /api/auth succeeds and permits task approval
+				const login = await invokeUi(autoSup, "/api/auth", {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({ token: tok }),
+				});
+				expect(login.status).toBe(200);
+				const cookie = (login.headers["set-cookie"] ?? "").split(";")[0]!;
+				const approveOk = await invokeUi(autoSup, `/api/tasks/${task.id}/approve`, {
+					method: "POST",
+					headers: { "Content-Type": "application/json", Cookie: cookie },
+					body: JSON.stringify({ note: "approved by human" }),
+				});
+				expect(approveOk.status).toBe(200);
+			} finally {
+				autoSup.close();
+			}
+
+			// 4. Read-only --transcripts without token auto-generates a token, allows POST /api/auth,
+			//    keeps writes at 405, and unlocks transcripts once authenticated!
+			const autoTr = createUiHandler(store, {
+				host: "127.0.0.1",
+				supervisor: false,
+				transcripts: true,
+				transcriptHomeDir: fakeHome,
+			});
+			try {
+				expect(autoTr.generatedToken).toMatch(/^[a-f0-9]{48}$/);
+				const tok = autoTr.generatedToken!;
+				expect((await invokeUi(autoTr, "/api/snapshot")).status).toBe(401);
+				expect((await invokeUi(autoTr, `/api/sessions/${worker.id}/transcript`)).status).toBe(401);
+
+				// Writes still 405 in read-only mode
+				expect(
+					(
+						await invokeUi(autoTr, "/api/tasks", {
+							method: "POST",
+							headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
+							body: JSON.stringify({ title: "blocked write" }),
+						})
+					).status,
+				).toBe(405);
+
+				// Unlock Gate cookie login still works in read-only --transcripts mode!
+				const login = await invokeUi(autoTr, "/api/auth", {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({ token: tok }),
+				});
+				expect(login.status).toBe(200);
+				const cookie = (login.headers["set-cookie"] ?? "").split(";")[0]!;
+				const trOk = await invokeUi(autoTr, `/api/sessions/${worker.id}/transcript`, {
+					headers: { Cookie: cookie },
+				});
+				expect(trOk.status).toBe(200);
+				expect(trOk.body).toContain("Secret local chat log");
+			} finally {
+				autoTr.close();
+			}
+
+			// 5. Combined --trust-tailscale + --token requires BOTH (closes 127.0.0.1 header spoofing)
+			const dual = createUiHandler(store, {
+				host: "127.0.0.1",
+				supervisor: true,
+				trustTailscale: true,
+				allowUsers: ["dan@example.com"],
+				token: "dual-secret-42",
+			});
+			try {
+				expect(dual.generatedToken).toBeUndefined();
+
+				// Spoofed Tailscale-User-Login alone (without token) -> 401!
+				expect(
+					(
+						await invokeUi(dual, "/api/snapshot", {
+							headers: { Host: "hades.tailnet.ts.net", "Tailscale-User-Login": "dan@example.com" },
+							remoteAddress: "127.0.0.1",
+						})
+					).status,
+				).toBe(401);
+				// Static shell IS allowed when Tailscale identity passed so browser can unlock via token
+				expect(
+					(
+						await invokeUi(dual, "/", {
+							headers: { Host: "hades.tailnet.ts.net", "Tailscale-User-Login": "dan@example.com" },
+							remoteAddress: "127.0.0.1",
+						})
+					).status,
+				).toBe(200);
+
+				// Valid Bearer token alone (without Tailscale header) -> 401!
+				expect(
+					(
+						await invokeUi(dual, "/api/snapshot", {
+							headers: { Host: "hades.tailnet.ts.net", Authorization: "Bearer dual-secret-42" },
+							remoteAddress: "127.0.0.1",
+						})
+					).status,
+				).toBe(401);
+
+				// POST /api/auth without Tailscale header -> 401!
+				expect(
+					(
+						await invokeUi(dual, "/api/auth", {
+							method: "POST",
+							headers: { Host: "hades.tailnet.ts.net", "Content-Type": "application/json" },
+							body: JSON.stringify({ token: "dual-secret-42" }),
+							remoteAddress: "127.0.0.1",
+						})
+					).status,
+				).toBe(401);
+
+				// Wrong Tailscale user even with valid token -> 403!
+				expect(
+					(
+						await invokeUi(dual, "/api/snapshot", {
+							headers: {
+								Host: "hades.tailnet.ts.net",
+								"Tailscale-User-Login": "intruder@example.com",
+								Authorization: "Bearer dual-secret-42",
+							},
+							remoteAddress: "127.0.0.1",
+						})
+					).status,
+				).toBe(403);
+
+				// BOTH valid Tailscale header + valid Bearer token -> 200 with Tailscale actor!
+				const bothBearer = await invokeUi(dual, "/api/snapshot", {
+					headers: {
+						Host: "hades.tailnet.ts.net",
+						"Tailscale-User-Login": "Dan@Example.com",
+						Authorization: "Bearer dual-secret-42",
+					},
+					remoteAddress: "127.0.0.1",
+				});
+				expect(bothBearer.status).toBe(200);
+				expect((JSON.parse(bothBearer.body) as { actor: { name: string; via: string } }).actor).toMatchObject({
+					name: "Dan@Example.com",
+					via: "tailscale",
+				});
+
+				// POST /api/auth with valid Tailscale header + valid token sets Secure cookie, works with Tailscale header!
+				const dualLogin = await invokeUi(dual, "/api/auth", {
+					method: "POST",
+					headers: {
+						Host: "hades.tailnet.ts.net",
+						"Tailscale-User-Login": "dan@example.com",
+						"Content-Type": "application/json",
+					},
+					body: JSON.stringify({ token: "dual-secret-42" }),
+					remoteAddress: "127.0.0.1",
+				});
+				expect(dualLogin.status).toBe(200);
+				expect(dualLogin.headers["set-cookie"]).toContain("Secure");
+				const dualCookie = (dualLogin.headers["set-cookie"] ?? "").split(";")[0]!;
+				expect(
+					(
+						await invokeUi(dual, "/api/snapshot", {
+							headers: {
+								Host: "hades.tailnet.ts.net",
+								"Tailscale-User-Login": "dan@example.com",
+								Cookie: dualCookie,
+							},
+							remoteAddress: "127.0.0.1",
+						})
+					).status,
+				).toBe(200);
+			} finally {
+				dual.close();
+			}
+
+			// 6. startUiServer exposes generatedToken programmatically on loopback --supervisor
+			const srv = await startUiServer(store, { host: "127.0.0.1", port: 0, supervisor: true });
+			try {
+				expect(srv.generatedToken).toMatch(/^[a-f0-9]{48}$/);
+			} finally {
+				await srv.close();
+			}
+
+			// 7. IPv6 loopback (--host ::1), malformed URL -> 400, PATCH on POST-only route -> 405,
+			//    logout respects Tailscale+token & sets Secure, and socket with missing remoteAddress fails closed!
+			const v6Handler = createUiHandler(store, { host: "::1", supervisor: true, allowUnauthenticatedLocal: true });
+			try {
+				expect((await invokeUi(v6Handler, "/api/snapshot", { headers: { Host: "[::1]:4173" } })).status).toBe(200);
+				expect((await invokeUi(v6Handler, "http://[::1", { headers: { Host: "[::1]:4173" } })).status).toBe(400);
+				expect(
+					(
+						await invokeUi(v6Handler, "/api/send", {
+							method: "PATCH",
+							headers: { Host: "[::1]:4173", "Content-Type": "application/json" },
+							body: JSON.stringify({ to: "all", kind: "note", text: "wrong verb" }),
+						})
+					).status,
+				).toBe(405);
+			} finally {
+				v6Handler.close();
+			}
+
+			const dualLogout = createUiHandler(store, {
+				host: "127.0.0.1",
+				supervisor: true,
+				trustTailscale: true,
+				allowUsers: ["dan@example.com"],
+				token: "logout-secret",
+			});
+			try {
+				// POST /api/logout without Tailscale header rejected (401)
+				expect(
+					(
+						await invokeUi(dualLogout, "/api/logout", {
+							method: "POST",
+							headers: { Host: "hades.tailnet.ts.net", "Content-Type": "application/json" },
+							remoteAddress: "127.0.0.1",
+						})
+					).status,
+				).toBe(401);
+				// POST /api/logout with valid Tailscale header succeeds and mirrors Secure flag
+				const loOk = await invokeUi(dualLogout, "/api/logout", {
+					method: "POST",
+					headers: {
+						Host: "hades.tailnet.ts.net",
+						"Tailscale-User-Login": "dan@example.com",
+						"Content-Type": "application/json",
+					},
+					remoteAddress: "127.0.0.1",
+				});
+				expect(loOk.status).toBe(200);
+				expect(loOk.headers["set-cookie"]).toContain("Secure");
+				// Real socket with undefined remoteAddress (post-RST) fails CLOSED (401)!
+				const rstReq = Readable.from([]) as unknown as IncomingMessage;
+				rstReq.method = "GET";
+				rstReq.url = "/api/snapshot";
+				rstReq.headers = {
+					host: "hades.tailnet.ts.net",
+					"tailscale-user-login": "dan@example.com",
+					authorization: "Bearer logout-secret",
+				};
+				(rstReq as unknown as { socket: { remoteAddress?: string } }).socket = { remoteAddress: undefined };
+				let rstStatus = 0;
+				const rstRes = {
+					writeHead(code: number) {
+						rstStatus = code;
+						return this;
+					},
+					write() {
+						return true;
+					},
+					end() {},
+				};
+				await dualLogout.handleRequest(rstReq, rstRes as unknown as ServerResponse);
+				expect(rstStatus).toBe(401);
+			} finally {
+				dualLogout.close();
+			}
+		} finally {
 			await store.close();
 		}
 	});

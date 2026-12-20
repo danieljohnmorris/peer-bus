@@ -53,6 +53,7 @@ interface PlaywrightContext {
 }
 interface PlaywrightLocator {
 	first(): PlaywrightLocator;
+	nth(index: number): PlaywrightLocator;
 	locator(selector: string, opts?: { hasText?: string | RegExp }): PlaywrightLocator;
 	click(): Promise<void>;
 	fill(value: string): Promise<void>;
@@ -164,7 +165,13 @@ describeE2e("Real-browser Playwright E2E (dist/bus.js ui)", () => {
 		extraArgs: string[] = [],
 		fixedPort?: number,
 		extraEnv?: Record<string, string>,
-	): Promise<{ baseUrl: string; port: number; child: ChildProcess; stop: () => Promise<void> }> {
+	): Promise<{
+		baseUrl: string;
+		port: number;
+		child: ChildProcess;
+		generatedToken?: string;
+		stop: () => Promise<void>;
+	}> {
 		const port = fixedPort ?? (await getFreePort());
 		const baseUrl = `http://127.0.0.1:${port}`;
 		const child = spawn(
@@ -172,6 +179,10 @@ describeE2e("Real-browser Playwright E2E (dist/bus.js ui)", () => {
 			[busBin, "ui", "--host", "127.0.0.1", "--port", String(port), "--backend", "sqlite", "--path", dbPath, ...extraArgs],
 			{ stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...extraEnv } },
 		);
+		let stdoutBuf = "";
+		child.stdout?.on("data", (chunk: Buffer) => {
+			stdoutBuf += chunk.toString("utf8");
+		});
 		const stop = async () => {
 			if (!child.killed) {
 				child.kill("SIGTERM");
@@ -186,7 +197,20 @@ describeE2e("Real-browser Playwright E2E (dist/bus.js ui)", () => {
 		};
 		cleanups.push(stop);
 		await waitForServer(baseUrl);
-		return { baseUrl, port, child, stop };
+		const expectsAutoToken =
+			(extraArgs.includes("--supervisor") || extraArgs.includes("--transcripts")) &&
+			!extraArgs.includes("--token") &&
+			!extraArgs.includes("--trust-tailscale") &&
+			!extraArgs.includes("--no-auth-local") &&
+			!extraEnv?.PEER_BUS_UI_TOKEN;
+		if (expectsAutoToken) {
+			const deadline = Date.now() + 2000;
+			while (!/auth token \(one-time\):\s*([a-f0-9]{48})/.test(stdoutBuf) && Date.now() < deadline) {
+				await new Promise((r) => setTimeout(r, 25));
+			}
+		}
+		const tokMatch = /auth token \(one-time\):\s*([a-f0-9]{48})/.exec(stdoutBuf);
+		return { baseUrl, port, child, generatedToken: tokMatch?.[1], stop };
 	}
 
 	function createTempWorkspace() {
@@ -385,7 +409,7 @@ describeE2e("Real-browser Playwright E2E (dist/bus.js ui)", () => {
 			attachments: prepareAttachments([{ path: pngPath, name: "diff-preview.png" }]),
 		});
 
-		const { baseUrl } = await startBuiltUi(dbPath, ["--supervisor"]);
+		const { baseUrl } = await startBuiltUi(dbPath, ["--supervisor", "--no-auth-local"]);
 		const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: "dark" });
 		cleanups.push(() => ctx.close());
 		const page = await ctx.newPage();
@@ -546,7 +570,7 @@ describeE2e("Real-browser Playwright E2E (dist/bus.js ui)", () => {
 		const s1 = { id: "rec-1", name: "earwig@Hades#rec1", host: "Hades", agent: "omp", cwd: "/Users/dan/code/earwig" };
 		await store.heartbeat(s1, { status: "idle", label: "Before restart" });
 
-		const first = await startBuiltUi(dbPath, ["--supervisor"]);
+		const first = await startBuiltUi(dbPath, ["--supervisor", "--no-auth-local"]);
 		const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
 		cleanups.push(() => ctx.close());
 		const page = await ctx.newPage();
@@ -563,7 +587,7 @@ describeE2e("Real-browser Playwright E2E (dist/bus.js ui)", () => {
 
 		// Update DB while down, then restart server on the same port -> browser auto-recovers to "live" and refreshes data
 		await store.heartbeat(s1, { status: "working", label: "Recovered after server restart" });
-		await startBuiltUi(dbPath, ["--supervisor"], first.port);
+		await startBuiltUi(dbPath, ["--supervisor", "--no-auth-local"], first.port);
 
 		await waitForCondition(async () => (await page.locator("#conn-host").textContent()) === "live", "SSE recovers to live", 10_000);
 		await waitForCondition(
@@ -653,7 +677,7 @@ describeE2e("Real-browser Playwright E2E (dist/bus.js ui)", () => {
 			`,
 		);
 
-		const { baseUrl } = await startBuiltUi(dbPath, ["--supervisor"]);
+		const { baseUrl } = await startBuiltUi(dbPath, ["--supervisor", "--no-auth-local"]);
 		const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: "dark" });
 		cleanups.push(() => ctx.close());
 		const page = await ctx.newPage();
@@ -757,7 +781,7 @@ describeE2e("Real-browser Playwright E2E (dist/bus.js ui)", () => {
 		await store.setStatus(unknownUuid, "offline");
 		await store.close();
 
-		const { baseUrl } = await startBuiltUi(dbPath, ["--supervisor"]);
+		const { baseUrl } = await startBuiltUi(dbPath, ["--supervisor", "--no-auth-local"]);
 		const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: "dark" });
 		cleanups.push(() => ctx.close());
 		const page = await ctx.newPage();
@@ -836,7 +860,7 @@ describeE2e("Real-browser Playwright E2E (dist/bus.js ui)", () => {
 		);
 		await store.close();
 
-		const { baseUrl } = await startBuiltUi(dbPath, ["--supervisor"], undefined, { HOME: fakeHome });
+		const { baseUrl } = await startBuiltUi(dbPath, ["--supervisor", "--no-auth-local"], undefined, { HOME: fakeHome });
 		const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: "dark" });
 		cleanups.push(() => ctx.close());
 		const page = await ctx.newPage();
@@ -955,7 +979,7 @@ describeE2e("Real-browser Playwright E2E (dist/bus.js ui)", () => {
 		await roServer.stop();
 
 		// 2. Supervisor mode: Drain, SSE telemetry update -> draining badge + Resume button, and Cancel active offload task
-		const supServer = await startBuiltUi(dbPath, ["--supervisor"]);
+		const supServer = await startBuiltUi(dbPath, ["--supervisor", "--no-auth-local"]);
 		const supCtx = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: "dark" });
 		cleanups.push(() => supCtx.close());
 		const page = await supCtx.newPage();
@@ -1175,7 +1199,7 @@ describeE2e("Real-browser Playwright E2E (dist/bus.js ui)", () => {
 			meta: { security: { injection_flagged: true, findings: ["system_prompt_override"] } },
 		});
 
-		const server = await startBuiltUi(dbPath, ["--supervisor"]);
+		const server = await startBuiltUi(dbPath, ["--supervisor", "--no-auth-local"]);
 		const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: "dark" });
 		cleanups.push(() => ctx.close());
 		const page = await ctx.newPage();
@@ -1219,4 +1243,180 @@ describeE2e("Real-browser Playwright E2E (dist/bus.js ui)", () => {
 		expect(errors).toEqual([]);
 		await store.close();
 	}, 25_000);
+
+	test("Option A E2E (mobile + desktop): read-only disables transcripts, supervisor surfaces Errored cards, idle toggle, CLAIM Raw toggle, and chronological Codex chat bubbles", async () => {
+		const { dir, dbPath } = createTempWorkspace();
+		const fakeHome = join(dir, "home");
+		const store = new SqliteBusStore(dbPath);
+		await store.migrate();
+
+		const host = localHost();
+		const codexSid = "01a2913a-aaaa-bbbb-cccc-ddddeeeeffff";
+		const dayDir = join(fakeHome, ".codex", "sessions", "2026", "12", "20");
+		mkdirSync(dayDir, { recursive: true });
+		writeFileSync(
+			join(dayDir, `rollout-2026-12-20T10-00-00-${codexSid}.jsonl`),
+			[
+				JSON.stringify({
+					timestamp: "2026-12-20T10:00:00Z",
+					type: "event_msg",
+					payload: { type: "user_message", message: "Review lightningcv and get Docker under 4 GB" },
+				}),
+				JSON.stringify({
+					timestamp: "2026-12-20T10:00:05Z",
+					type: "response_item",
+					payload: {
+						type: "function_call",
+						call_id: "c1",
+						name: "edit_file",
+						arguments: JSON.stringify({ Path: "/Users/dan/code/lightningcv/Dockerfile" }),
+					},
+				}),
+				JSON.stringify({
+					timestamp: "2026-12-20T10:00:06Z",
+					type: "response_item",
+					payload: { type: "function_call_output", call_id: "c1", output: "ok" },
+				}),
+				JSON.stringify({
+					timestamp: "2026-12-20T10:00:08Z",
+					type: "response_item",
+					payload: {
+						type: "custom_tool_call",
+						call_id: "c2",
+						name: "bash",
+						input: "docker build --no-cache .",
+					},
+				}),
+				JSON.stringify({
+					timestamp: "2026-12-20T10:00:09Z",
+					type: "response_item",
+					payload: { type: "custom_tool_call_output", call_id: "c2", output: "Exit code: 0\nBuilt 2.9 GB" },
+				}),
+				JSON.stringify({
+					timestamp: "2026-12-20T10:00:10Z",
+					type: "event_msg",
+					payload: { type: "agent_message", message: "Switched to slim base; peak RSS dropped to 2.9 GB." },
+				}),
+			].join("\n") + "\n",
+			"utf8",
+		);
+
+		const activeCodex = {
+			id: `codex:${codexSid}`,
+			name: `lightningcv@${host}#11aa`,
+			host,
+			agent: "codex",
+			cwd: "/Users/dan/code/lightningcv",
+			pid: null,
+		};
+		const erroredOmp = {
+			id: "omp-err-e2e",
+			name: `earwig@${host}#1gp4`,
+			host,
+			agent: "omp",
+			cwd: "/Users/dan/code/earwig",
+			pid: null,
+		};
+		const idleSess = {
+			id: "idle-other-99",
+			name: `notes@${host}#99zz`,
+			host,
+			agent: "omp",
+			cwd: "/Users/dan/code/notes",
+			pid: null,
+		};
+		await store.heartbeat(activeCodex, { status: "working", label: "[lightningcv@low-mem] Low-mem Docker build" });
+		await store.heartbeat(erroredOmp, {
+			status: "idle",
+			label: "✘ Retry failed after 10 attempts: Couldn't connect to spark1:8888",
+		});
+		await store.heartbeat(idleSess, { status: "idle", label: "Quiet idle repo" });
+		await store.send(
+			activeCodex,
+			"#devices",
+			"note",
+			"RELEASE Fairphone 5 (FP5, serial 998877) — restored gesture bar after restart",
+		);
+		await store.close();
+
+		// 1. Plain read-only mode: transcripts disabled cleanly (zero errors), human cards still work!
+		const roServer = await startBuiltUi(dbPath, [], undefined, { HOME: fakeHome });
+		const roCtx = await browser.newContext({ viewport: { width: 390, height: 844 }, colorScheme: "dark" });
+		cleanups.push(() => roCtx.close());
+		const roPage = await roCtx.newPage();
+		const roErrors = attachErrorWatchers(roPage);
+
+		await roPage.goto(roServer.baseUrl, { waitUntil: "domcontentloaded" });
+		await roPage.waitForSelector("#inbox-errors .error-box");
+		expect((await roPage.locator("#inbox-errors").textContent()) ?? "").toContain("earwig · retry loop failed");
+		expect((await roPage.locator("#inbox-errors").textContent()) ?? "").not.toContain("Open Chat Log");
+
+		// Idle workspace hidden by default behind Show 1 idle toggle
+		expect((await roPage.locator("#inbox-apps-list").textContent()) ?? "").not.toContain("notes");
+		await roPage.locator("#inbox-toggle-idle").click();
+		expect((await roPage.locator("#inbox-apps-list").textContent()) ?? "").toContain("notes");
+
+		// Clicking session -> Transcript tab explains read-only gating cleanly without 403 error
+		await roPage.locator("#inbox-apps-list .flat-row", { hasText: "lightningcv" }).first().click();
+		await roPage.locator("#detail-tab-transcript").click();
+		await waitForCondition(
+			async () => ((await roPage.locator("#detail-transcript").textContent()) ?? "").includes("off in read-only mode"),
+			"read-only transcript disabled notice",
+		);
+
+		// Feed tab shows human-parsed RELEASE card with working Raw / Clean toggle
+		await roPage.locator('.m-tab[data-tab="messages"]').click();
+		await roPage.waitForSelector("#message-list .human-msg-title");
+		expect((await roPage.locator("#message-list").textContent()) ?? "").toContain("Released Fairphone 5");
+		await roPage.locator("#message-list button", { hasText: "Raw" }).first().click();
+		expect((await roPage.locator("#message-list").textContent()) ?? "").toContain("serial 998877");
+		await roPage.locator("#message-list button", { hasText: "Clean" }).first().click();
+		expect((await roPage.locator("#message-list").textContent()) ?? "").toContain("Released Fairphone 5");
+
+		await expectNoHorizontalOverflow(roPage);
+		expect(roErrors).toEqual([]);
+
+		// 2. Supervisor mode on mobile (390x844) with default auto-token:
+		//    verifies Unlock Gate blocks unauthenticated loopback access, unlocks via printed one-time token,
+		//    then shows active previews + tool pills + chronological Codex chat bubbles!
+		const supServer = await startBuiltUi(dbPath, ["--supervisor"], undefined, { HOME: fakeHome });
+		expect(supServer.generatedToken).toMatch(/^[a-f0-9]{48}$/);
+		const supCtx = await browser.newContext({ viewport: { width: 390, height: 844 }, colorScheme: "dark" });
+		cleanups.push(() => supCtx.close());
+		const supPage = await supCtx.newPage();
+		const supErrors = attachErrorWatchers(supPage, true);
+
+		await supPage.goto(supServer.baseUrl, { waitUntil: "domcontentloaded" });
+		await supPage.locator("#auth-gate").waitFor({ state: "visible", timeout: 5000 });
+		await supPage.locator("#auth-token-input").fill(supServer.generatedToken!);
+		await supPage.locator('#auth-form button[type="submit"]').click();
+		await supPage.locator("#auth-gate").waitFor({ state: "hidden", timeout: 5000 });
+
+		await supPage.waitForSelector("#inbox-apps-list .preview-quote");
+		const appsText = (await supPage.locator("#inbox-apps-list").textContent()) ?? "";
+		expect(appsText).toContain("peak RSS dropped to 2.9 GB");
+		expect(appsText).toContain("Edited Dockerfile ✓");
+		expect(appsText).toContain("Ran docker build --no-cache . ✓");
+
+		// Jump straight into Chat log -> chronological bubbles (User first, Assistant second)
+		await supPage.locator("#inbox-apps-list button", { hasText: "Chat log" }).first().click();
+		await supPage.waitForSelector("#detail-transcript .chat-bubble");
+		const bubbles = supPage.locator("#detail-transcript .chat-bubble");
+		expect(await bubbles.count()).toBe(2);
+		expect((await bubbles.nth(0).textContent()) ?? "").toContain("Review lightningcv and get Docker under 4 GB");
+		expect((await bubbles.nth(1).textContent()) ?? "").toContain("peak RSS dropped to 2.9 GB");
+
+		// Click tool pill to expand exact path detail, then toggle Tools off/on
+		await supPage.locator("#detail-transcript button.tool-pill", { hasText: "Edited Dockerfile" }).click();
+		expect((await supPage.locator("#detail-transcript .tool-detail-box").textContent()) ?? "").toContain(
+			"/Users/dan/code/lightningcv/Dockerfile",
+		);
+		await supPage.locator("#detail-transcript button", { hasText: "Tools: on" }).click();
+		expect(await supPage.locator("#detail-transcript .tool-pills").count()).toBe(0);
+		await supPage.locator("#detail-transcript button", { hasText: "Tools: off" }).click();
+		expect(await supPage.locator("#detail-transcript .tool-pills").count()).toBe(1);
+
+		await expectNoHorizontalOverflow(supPage);
+		expect(supErrors).toEqual([]);
+	}, 30_000);
 });

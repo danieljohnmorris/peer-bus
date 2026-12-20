@@ -15,7 +15,7 @@
  *   - DOM rendering exclusively via `createElement` / `createElementNS` + `textContent` (zero XSS)
  *   - Zero store queries while zero SSE browser clients are connected (protects Neon idle suspend)
  */
-import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { INLINE_IMAGE_MIMES, sanitizeAttachmentName } from "./attachments.ts";
@@ -36,7 +36,7 @@ import {
 	type TaskFilterStatus,
 } from "./store/index.ts";
 import { inspectSwarmHealth, PIN_LABEL_KEY } from "./swarm.ts";
-import { readLocalSessionTranscript } from "./transcript.ts";
+import { readLocalSessionTranscript, readLocalTranscriptPreviews, type TranscriptOrder } from "./transcript.ts";
 import { APP_CSS, APP_JS, ICON_SVG, INDEX_HTML, MANIFEST_JSON } from "./ui-assets.ts";
 
 export interface UiServerOptions {
@@ -44,11 +44,14 @@ export interface UiServerOptions {
 	port?: number;
 	allowRemote?: boolean;
 	supervisor?: boolean;
+	transcripts?: boolean;
+	allowUnauthenticatedLocal?: boolean;
 	trustTailscale?: boolean;
 	allowUsers?: string[];
 	token?: string;
 	pollIntervalMs?: number;
 	transcriptHomeDir?: string;
+	t3CodeHome?: string;
 }
 
 export interface UiServerHandle {
@@ -56,12 +59,14 @@ export interface UiServerHandle {
 	host: string;
 	port: number;
 	url: string;
+	readonly generatedToken?: string;
 	close(): Promise<void>;
 }
 
 export interface UiRequestHandler {
 	handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void>;
 	activeClientCount(): number;
+	readonly generatedToken?: string;
 	close(): void;
 }
 
@@ -133,9 +138,12 @@ function isStaticShellPath(pathname: string): boolean {
 	);
 }
 
+const socketPeerCache = new WeakMap<object, string>();
+
 function isLoopbackRemoteSocket(req: IncomingMessage): boolean {
-	const addr = req.socket?.remoteAddress;
-	if (!addr) return true; // mocked unit-test IncomingMessage without real socket
+	if (!req.socket) return true; // unit-test mock IncomingMessage without socket
+	const addr = socketPeerCache.get(req.socket) ?? req.socket.remoteAddress;
+	if (!addr) return false; // fail closed if socket peer address is unavailable (e.g. post-RST)
 	return LOOPBACK_REMOTE_ADDRS.has(addr.trim().toLowerCase());
 }
 
@@ -221,7 +229,14 @@ function parseOptionalLabels(raw: unknown): Record<string, string> | undefined {
 async function computeSnapshot(
 	store: BusStore,
 	url: URL,
-	meta: { supervisor: boolean; actor: UiActor | null; tailscaleHost: string | null },
+	meta: {
+		supervisor: boolean;
+		transcriptsEnabled: boolean;
+		transcriptHomeDir?: string;
+		t3CodeHome?: string;
+		actor: UiActor | null;
+		tailscaleHost: string | null;
+	},
 ) {
 	await store.materializeDue();
 	const channel = url.searchParams.get("channel")?.trim() || undefined;
@@ -292,6 +307,18 @@ async function computeSnapshot(
 		});
 	}
 
+	const transcriptPreviews = meta.transcriptsEnabled
+		? readLocalTranscriptPreviews(sessions, {
+				localHost: localHost(),
+				homeDir: meta.transcriptHomeDir,
+				t3CodeHome: meta.t3CodeHome,
+			})
+		: {};
+
+	const transcriptSig = Object.entries(transcriptPreviews)
+		.sort(([a], [b]) => a.localeCompare(b))
+		.map(([id, p]) => [id, p.last_ts, p.last_text, p.is_error, p.turn_count_hint, p.tools.map((t) => [t.label, t.status])]);
+
 	const revSource = JSON.stringify({
 		seq: latestEventSeq,
 		stats,
@@ -301,6 +328,7 @@ async function computeSnapshot(
 		r: reactions,
 		t: allTasks.map((x) => [x.id, x.status, x.epoch, x.updated_at]),
 		sc: scheduled.map((x) => [x.id, x.status, x.deliver_at]),
+		tr: transcriptSig,
 	});
 	const rev = createHash("sha1").update(revSource).digest("hex").slice(0, 12);
 
@@ -309,11 +337,13 @@ async function computeSnapshot(
 		rev,
 		backend: store.kind,
 		supervisor: meta.supervisor,
+		transcripts_enabled: meta.transcriptsEnabled,
 		actor: meta.actor ? { id: meta.actor.id, name: meta.actor.name, via: meta.actor.via } : null,
 		tailscale_host: meta.tailscaleHost,
 		latest_event_seq: latestEventSeq,
 		stats,
 		sessions,
+		transcript_previews: transcriptPreviews,
 		nodes,
 		channels,
 		messages,
@@ -325,7 +355,11 @@ async function computeSnapshot(
 	};
 }
 
-async function computeLightweightRevision(store: BusStore, localMutationSeq: number): Promise<string> {
+async function computeLightweightRevision(
+	store: BusStore,
+	localMutationSeq: number,
+	transcriptOpts: { enabled: boolean; homeDir?: string; t3CodeHome?: string } = { enabled: false },
+): Promise<string> {
 	await store.materializeDue();
 	const [latestSeq, stats, sessions] = await Promise.all([
 		store.latestEventSeq(),
@@ -340,7 +374,18 @@ async function computeLightweightRevision(store: BusStore, localMutationSeq: num
 				: null;
 		})
 		.filter(Boolean);
-	const src = JSON.stringify({ latestSeq, stats, nodeSig, localMutationSeq });
+	const trSig = transcriptOpts.enabled
+		? Object.entries(
+				readLocalTranscriptPreviews(sessions, {
+					localHost: localHost(),
+					homeDir: transcriptOpts.homeDir,
+					t3CodeHome: transcriptOpts.t3CodeHome,
+				}),
+			)
+				.sort(([a], [b]) => a.localeCompare(b))
+				.map(([id, p]) => [id, p.last_ts, p.last_text, p.is_error, p.turn_count_hint, p.tools.map((t) => [t.label, t.status])])
+		: null;
+	const src = JSON.stringify({ latestSeq, stats, nodeSig, trSig, localMutationSeq });
 	return createHash("sha1").update(src).digest("hex").slice(0, 12);
 }
 
@@ -380,12 +425,68 @@ function mapErrorStatus(error: unknown): number {
 	}
 }
 
-export function createUiHandler(store: BusStore, options: UiServerOptions = {}): UiRequestHandler {
+function resolveUiAuthConfig(options: UiServerOptions): {
+	host: string;
+	allowRemote: boolean;
+	supervisor: boolean;
+	transcriptsEnabled: boolean;
+	trustTailscale: boolean;
+	allowUnauthenticatedLocal: boolean;
+	token: string | undefined;
+	generatedToken: string | undefined;
+} {
 	const host = (options.host ?? "127.0.0.1").trim();
 	const allowRemote = Boolean(options.allowRemote);
 	const supervisor = Boolean(options.supervisor);
+	const transcriptsEnabled = options.transcripts ?? supervisor;
 	const trustTailscale = Boolean(options.trustTailscale);
-	const token = options.token?.trim() || undefined;
+	const allowUnauthenticatedLocal = Boolean(options.allowUnauthenticatedLocal);
+	const explicitToken = options.token?.trim() || undefined;
+	const requiresAuth = supervisor || transcriptsEnabled;
+
+	if (allowUnauthenticatedLocal && !isLoopbackHost(host)) {
+		throw new BusError(
+			"validation_error",
+			`refusing to use --no-auth-local on non-loopback host '${host}'`,
+		);
+	}
+	if (!isLoopbackHost(host) && requiresAuth && !explicitToken && !trustTailscale) {
+		const flagLabel = supervisor ? "--supervisor" : "--transcripts";
+		throw new BusError(
+			"validation_error",
+			`refusing to bind ${flagLabel} to non-loopback host '${host}' without --token or --trust-tailscale`,
+		);
+	}
+
+	if (requiresAuth && !explicitToken && !trustTailscale && !allowUnauthenticatedLocal) {
+		const generatedToken = randomBytes(24).toString("hex");
+		return {
+			host,
+			allowRemote,
+			supervisor,
+			transcriptsEnabled,
+			trustTailscale,
+			allowUnauthenticatedLocal,
+			token: generatedToken,
+			generatedToken,
+		};
+	}
+
+	return {
+		host,
+		allowRemote,
+		supervisor,
+		transcriptsEnabled,
+		trustTailscale,
+		allowUnauthenticatedLocal,
+		token: explicitToken,
+		generatedToken: undefined,
+	};
+}
+
+export function createUiHandler(store: BusStore, options: UiServerOptions = {}): UiRequestHandler {
+	const auth = resolveUiAuthConfig(options);
+	const { host, allowRemote, supervisor, transcriptsEnabled, trustTailscale, token, generatedToken } = auth;
 	const allowUsers = new Set((options.allowUsers ?? []).map((u) => u.trim().toLowerCase()).filter(Boolean));
 	const pollIntervalMs = Math.max(50, options.pollIntervalMs ?? 1500);
 	const expectedCookie = token ? deriveCookieValue(token) : null;
@@ -433,7 +534,11 @@ export function createUiHandler(store: BusStore, options: UiServerOptions = {}):
 		pollTimer = setInterval(() => {
 			if (sseClients.size === 0 || polling) return;
 			polling = true;
-			void computeLightweightRevision(store, localMutationSeq)
+			void computeLightweightRevision(store, localMutationSeq, {
+				enabled: transcriptsEnabled,
+				homeDir: options.transcriptHomeDir,
+				t3CodeHome: options.t3CodeHome,
+			})
 				.then((rev) => {
 					if (rev !== lastRev) {
 						broadcastChanged(rev);
@@ -461,61 +566,84 @@ export function createUiHandler(store: BusStore, options: UiServerOptions = {}):
 		keepaliveTimer.unref?.();
 	};
 
-	const resolveCaller = (req: IncomingMessage): CallerResult => {
-		// 1. Tailscale identity via loopback proxy (e.g. `tailscale serve`)
-		if (trustTailscale) {
-			const tsLoginRaw = req.headers["tailscale-user-login"];
-			const tsLogin = (Array.isArray(tsLoginRaw) ? tsLoginRaw[0] : tsLoginRaw)?.trim() ?? "";
-			if (tsLogin && isLoopbackRemoteSocket(req)) {
-				if (allowUsers.size > 0 && !allowUsers.has(tsLogin.toLowerCase())) {
-					return { ok: false, status: 403, error: `Tailscale user '${tsLogin}' is not allowed`, tokenLoginAllowed: false };
-				}
-				return {
-					ok: true,
-					actor: {
-						id: `supervisor:ts:${tsLogin.toLowerCase()}`,
-						name: tsLogin,
-						via: "tailscale",
-					},
-				};
-			}
-		}
-
-		// 2. Bearer token or signed session cookie
-		if (token && expectedCookie) {
-			const authHeader = String(req.headers.authorization ?? "").trim();
-			if (/^bearer\s+/i.test(authHeader)) {
-				const provided = authHeader.replace(/^bearer\s+/i, "").trim();
-				if (provided && constantTimeEquals(provided, token)) {
-					const h = localHost();
-					return {
-						ok: true,
-						actor: { id: `supervisor:token:${h}`, name: `supervisor@${h}`, via: "token" },
-					};
-				}
-				return { ok: false, status: 401, error: "Invalid bearer token", tokenLoginAllowed: true };
-			}
-			const cookies = parseCookies(req.headers.cookie);
-			const sessionCookie = cookies[SESSION_COOKIE_NAME];
-			if (sessionCookie && constantTimeEquals(sessionCookie, expectedCookie)) {
-				const h = localHost();
-				return {
-					ok: true,
-					actor: { id: `supervisor:token:${h}`, name: `supervisor@${h}`, via: "token" },
-				};
-			}
-		}
-
-		if (trustTailscale && !token) {
+	const resolveTailscaleIdentity = (
+		req: IncomingMessage,
+	): { ok: true; actor: UiActor } | { ok: false; status: 401 | 403; error: string } => {
+		const tsLoginRaw = req.headers["tailscale-user-login"];
+		const tsLogin = (Array.isArray(tsLoginRaw) ? tsLoginRaw[0] : tsLoginRaw)?.trim() ?? "";
+		if (!tsLogin || !isLoopbackRemoteSocket(req)) {
 			return {
 				ok: false,
 				status: 401,
 				error: "Tailscale-User-Login header required from loopback proxy",
-				tokenLoginAllowed: false,
 			};
 		}
+		if (allowUsers.size > 0 && !allowUsers.has(tsLogin.toLowerCase())) {
+			return { ok: false, status: 403, error: `Tailscale user '${tsLogin}' is not allowed` };
+		}
+		return {
+			ok: true,
+			actor: {
+				id: `supervisor:ts:${tsLogin.toLowerCase()}`,
+				name: tsLogin,
+				via: "tailscale",
+			},
+		};
+	};
+
+	const resolveTokenAuth = (req: IncomingMessage): { ok: true } | { ok: false; error: string } => {
+		if (!token || !expectedCookie) return { ok: false, error: "Authentication required" };
+		const authHeader = String(req.headers.authorization ?? "").trim();
+		if (/^bearer\s+/i.test(authHeader)) {
+			const provided = authHeader.replace(/^bearer\s+/i, "").trim();
+			if (provided && constantTimeEquals(provided, token)) {
+				return { ok: true };
+			}
+			return { ok: false, error: "Invalid bearer token" };
+		}
+		const cookies = parseCookies(req.headers.cookie);
+		const sessionCookie = cookies[SESSION_COOKIE_NAME];
+		if (sessionCookie && constantTimeEquals(sessionCookie, expectedCookie)) {
+			return { ok: true };
+		}
+		return { ok: false, error: "Authentication required" };
+	};
+
+	const resolveCaller = (req: IncomingMessage): CallerResult => {
+		// When BOTH --trust-tailscale and --token are configured, require BOTH
+		// so a local process on 127.0.0.1 cannot spoof Tailscale-User-Login to bypass --token.
+		if (trustTailscale && token) {
+			const ts = resolveTailscaleIdentity(req);
+			if (!ts.ok) {
+				return { ok: false, status: ts.status, error: ts.error, tokenLoginAllowed: false };
+			}
+			const tk = resolveTokenAuth(req);
+			if (!tk.ok) {
+				return { ok: false, status: 401, error: tk.error, tokenLoginAllowed: true };
+			}
+			return { ok: true, actor: ts.actor };
+		}
+
+		// 1. Tailscale identity via loopback proxy (e.g. `tailscale serve`)
+		if (trustTailscale) {
+			const ts = resolveTailscaleIdentity(req);
+			if (!ts.ok) {
+				return { ok: false, status: ts.status, error: ts.error, tokenLoginAllowed: false };
+			}
+			return { ok: true, actor: ts.actor };
+		}
+
+		// 2. Bearer token or signed session cookie
 		if (token) {
-			return { ok: false, status: 401, error: "Authentication required", tokenLoginAllowed: true };
+			const tk = resolveTokenAuth(req);
+			if (!tk.ok) {
+				return { ok: false, status: 401, error: tk.error, tokenLoginAllowed: true };
+			}
+			const h = localHost();
+			return {
+				ok: true,
+				actor: { id: `supervisor:token:${h}`, name: `supervisor@${h}`, via: "token" },
+			};
 		}
 
 		const h = localHost();
@@ -532,11 +660,23 @@ export function createUiHandler(store: BusStore, options: UiServerOptions = {}):
 		return false;
 	};
 
+	const urlBase = `http://${host.includes(":") && !host.startsWith("[") ? `[${host}]` : host}`;
+
 	const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
 		const method = (req.method ?? "GET").toUpperCase();
-		const allowedMethods = supervisor ? "GET, HEAD, POST, PATCH" : "GET, HEAD";
+		const hostHeader = String(req.headers.host ?? "").trim();
+		let url: URL;
+		try {
+			url = new URL(req.url ?? "/", urlBase);
+		} catch {
+			sendResponse(res, 400, "application/json; charset=utf-8", JSON.stringify({ error: "Invalid request URL" }));
+			return;
+		}
+		const pathname = url.pathname;
+		const isAuthPost = method === "POST" && Boolean(token) && (pathname === "/api/auth" || pathname === "/api/logout");
+		const allowedMethods = supervisor ? "GET, HEAD, POST, PATCH" : isAuthPost ? "GET, HEAD, POST" : "GET, HEAD";
 		const methodOk =
-			method === "GET" || method === "HEAD" || (supervisor && (method === "POST" || method === "PATCH"));
+			method === "GET" || method === "HEAD" || isAuthPost || (supervisor && (method === "POST" || method === "PATCH"));
 		if (!methodOk) {
 			sendResponse(res, 405, "application/json; charset=utf-8", JSON.stringify({ error: "Method Not Allowed" }), {
 				Allow: allowedMethods,
@@ -544,15 +684,12 @@ export function createUiHandler(store: BusStore, options: UiServerOptions = {}):
 			return;
 		}
 
-		const hostHeader = String(req.headers.host ?? "").trim();
 		if (!isHostAllowed(hostHeader)) {
 			sendResponse(res, 403, "application/json; charset=utf-8", JSON.stringify({ error: "Forbidden Host header" }));
 			return;
 		}
 
 		const headOnly = method === "HEAD";
-		const url = new URL(req.url ?? "/", `http://${host}`);
-		const pathname = url.pathname;
 		const tailscaleHost = extractTailscaleHost(hostHeader);
 
 		try {
@@ -565,11 +702,20 @@ export function createUiHandler(store: BusStore, options: UiServerOptions = {}):
 				}
 			}
 
-			// Auth login / logout routes (available when supervisor + token are configured)
+			// Auth login / logout routes (available whenever token auth is enabled)
 			if (method === "POST" && pathname === "/api/auth") {
 				if (!token || !expectedCookie) {
 					sendResponse(res, 400, "application/json; charset=utf-8", JSON.stringify({ error: "Token auth is not enabled" }));
 					return;
+				}
+				if (trustTailscale) {
+					const ts = resolveTailscaleIdentity(req);
+					if (!ts.ok) {
+						sendResponse(res, ts.status, "application/json; charset=utf-8", JSON.stringify({ error: ts.error }), {
+							"Cache-Control": "no-store",
+						});
+						return;
+					}
 				}
 				const body = await readJsonBody(req);
 				const provided = typeof body.token === "string" ? body.token.trim() : "";
@@ -594,8 +740,31 @@ export function createUiHandler(store: BusStore, options: UiServerOptions = {}):
 			}
 
 			if (method === "POST" && pathname === "/api/logout") {
+				if (!token || !expectedCookie) {
+					sendResponse(res, 400, "application/json; charset=utf-8", JSON.stringify({ error: "Token auth is not enabled" }));
+					return;
+				}
+				if (trustTailscale) {
+					const ts = resolveTailscaleIdentity(req);
+					if (!ts.ok) {
+						sendResponse(res, ts.status, "application/json; charset=utf-8", JSON.stringify({ error: ts.error }), {
+							"Cache-Control": "no-store",
+						});
+						return;
+					}
+				}
+				const xfProto = String(req.headers["x-forwarded-proto"] ?? "").trim().toLowerCase();
+				const isSecure = xfProto === "https" || trustTailscale || Boolean(tailscaleHost);
+				const clearParts = [
+					`${SESSION_COOKIE_NAME}=`,
+					"Path=/",
+					"HttpOnly",
+					"SameSite=Strict",
+					...(isSecure ? ["Secure"] : []),
+					"Max-Age=0",
+				];
 				sendResponse(res, 200, "application/json; charset=utf-8", JSON.stringify({ ok: true }), {
-					"Set-Cookie": `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0`,
+					"Set-Cookie": clearParts.join("; "),
 					"Cache-Control": "no-store",
 				});
 				return;
@@ -665,6 +834,9 @@ export function createUiHandler(store: BusStore, options: UiServerOptions = {}):
 				if (pathname === "/api/snapshot") {
 					const snap = await computeSnapshot(store, url, {
 						supervisor,
+						transcriptsEnabled,
+						transcriptHomeDir: options.transcriptHomeDir,
+						t3CodeHome: options.t3CodeHome,
 						actor: supervisor ? actor : null,
 						tailscaleHost,
 					});
@@ -757,6 +929,23 @@ export function createUiHandler(store: BusStore, options: UiServerOptions = {}):
 				}
 				const transcriptMatch = /^\/api\/sessions\/([^/]+)\/transcript$/.exec(pathname);
 				if (transcriptMatch) {
+					if (!transcriptsEnabled) {
+						sendResponse(
+							res,
+							403,
+							"application/json; charset=utf-8",
+							JSON.stringify({
+								error: "Local chat logs are disabled in read-only mode (start with --supervisor or --transcripts)",
+								available: false,
+								harness: null,
+								reason: "disabled",
+								turns: [],
+							}),
+							{ "Cache-Control": "no-store" },
+							headOnly,
+						);
+						return;
+					}
 					let sessionId: string;
 					try {
 						sessionId = decodeURIComponent(transcriptMatch[1]!);
@@ -770,12 +959,16 @@ export function createUiHandler(store: BusStore, options: UiServerOptions = {}):
 						sendResponse(res, 404, "application/json; charset=utf-8", JSON.stringify({ error: "session not found" }));
 						return;
 					}
-					const limitRaw = Number(url.searchParams.get("limit") ?? 16);
-					const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(40, Math.round(limitRaw))) : 16;
+					const limitRaw = Number(url.searchParams.get("limit") ?? 24);
+					const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(120, Math.round(limitRaw))) : 24;
+					const orderParam = (url.searchParams.get("order") ?? "desc").trim().toLowerCase();
+					const order: TranscriptOrder = orderParam === "asc" ? "asc" : "desc";
 					const result = readLocalSessionTranscript(session, {
 						localHost: localHost(),
 						limit,
+						order,
 						homeDir: options.transcriptHomeDir,
+						t3CodeHome: options.t3CodeHome,
 					});
 					sendResponse(
 						res,
@@ -902,7 +1095,14 @@ export function createUiHandler(store: BusStore, options: UiServerOptions = {}):
 				return;
 			}
 
-			const pinMatch = method === "POST" ? /^\/api\/messages\/([^/]+)\/pin$/.exec(pathname) : null;
+			if (method !== "POST") {
+				sendResponse(res, 405, "application/json; charset=utf-8", JSON.stringify({ error: "Method Not Allowed" }), {
+					Allow: "POST",
+				});
+				return;
+			}
+
+			const pinMatch = /^\/api\/messages\/([^/]+)\/pin$/.exec(pathname);
 			if (pinMatch) {
 				const rawId = pinMatch[1]!;
 				if (!/^\d+$/.test(rawId)) throw new BusError("validation_error", "invalid message id");
@@ -1190,6 +1390,7 @@ export function createUiHandler(store: BusStore, options: UiServerOptions = {}):
 	return {
 		handleRequest,
 		activeClientCount: () => sseClients.size,
+		...(generatedToken ? { generatedToken } : {}),
 		close() {
 			for (const client of sseClients) {
 				try {
@@ -1205,19 +1406,10 @@ export function createUiHandler(store: BusStore, options: UiServerOptions = {}):
 }
 
 export async function startUiServer(store: BusStore, options: UiServerOptions = {}): Promise<UiServerHandle> {
-	const host = (options.host ?? "127.0.0.1").trim();
+	const auth = resolveUiAuthConfig(options);
+	const { host, allowRemote, supervisor, transcriptsEnabled, trustTailscale, allowUnauthenticatedLocal, token, generatedToken } = auth;
 	const port = options.port ?? 4173;
-	const allowRemote = Boolean(options.allowRemote);
-	const supervisor = Boolean(options.supervisor);
-	const trustTailscale = Boolean(options.trustTailscale);
-	const token = options.token?.trim() || undefined;
 
-	if (!isLoopbackHost(host) && supervisor && !token && !trustTailscale) {
-		throw new BusError(
-			"validation_error",
-			`refusing to bind --supervisor to non-loopback host '${host}' without --token or --trust-tailscale`,
-		);
-	}
 	if (!isLoopbackHost(host) && !allowRemote) {
 		throw new BusError(
 			"validation_error",
@@ -1230,9 +1422,21 @@ export async function startUiServer(store: BusStore, options: UiServerOptions = 
 		);
 	}
 
-	const handler = createUiHandler(store, { ...options, host, allowRemote, supervisor, trustTailscale, token });
+	const handler = createUiHandler(store, {
+		...options,
+		host,
+		allowRemote,
+		supervisor,
+		transcripts: transcriptsEnabled,
+		allowUnauthenticatedLocal,
+		trustTailscale,
+		token,
+	});
 	const server = createServer((req, res) => {
 		void handler.handleRequest(req, res);
+	});
+	server.on("connection", (socket) => {
+		if (socket.remoteAddress) socketPeerCache.set(socket, socket.remoteAddress);
 	});
 
 	await new Promise<void>((resolveListen, rejectListen) => {
@@ -1253,6 +1457,7 @@ export async function startUiServer(store: BusStore, options: UiServerOptions = 
 		host,
 		port: boundPort,
 		url,
+		...(generatedToken ? { generatedToken } : {}),
 		async close() {
 			handler.close();
 			await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
