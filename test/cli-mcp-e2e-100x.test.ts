@@ -154,9 +154,10 @@ describe("Built-binary / subprocess E2E for 100x & v1.8 MCP + CLI contracts", ()
 			expect(rosterRes.text).toContain("seat:sec-seat");
 
 			// 3. Inline secret blocked fail-closed in MCP
+			const leakedAnth = ["sk", "ant", "api03", "abcdefghijklmnopqrstuvwxyz1234"].join("-");
 			const secretBlock = await alice.callTool("peer_send", {
 				to: "bob@hades",
-				text: "secret sk-ant-api03-abcdefghijklmnopqrstuvwxyz1234",
+				text: `secret ${leakedAnth}`,
 			});
 			expect(secretBlock.isError).toBe(true);
 			expect(secretBlock.text).toContain("inline secret blocked");

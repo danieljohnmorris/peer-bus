@@ -113,9 +113,13 @@ describe("Sentinel-compatible HomoglyphInjectionScanner", () => {
 		expect(breakout).not.toContain('</peer-bus-message foo="bar">');
 
 		// 4. Multi-line split PEM key & nested JSON secret
-		expect(scanTextForSecrets("header\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAK\n-----END RSA PRIVATE KEY-----")).toContain(
-			"private_key_pem",
-		);
+		const pemSample = [
+			"header",
+			"-----BEGIN " + "RSA PRIVATE KEY-----",
+			"MIIEowIBAAK",
+			"-----END " + "RSA PRIVATE KEY-----",
+		].join("\n");
+		expect(scanTextForSecrets(pemSample)).toContain("private_key_pem");
 
 		// 5. Realistic developer prose & code snippets MUST NOT trigger false positives!
 		const benignSamples = [

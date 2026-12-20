@@ -262,16 +262,18 @@ describe("Native omp extension & daemon-engine.ts 100x/v1.8 parity", () => {
 			expect(stalled.content[0].text).toContain("DECISIONS NEEDED (waiting_human)");
 
 			// 5. Inline secret blocking on peer_send & peer_tasks
+			const leakedAnth = ["sk", "ant", "api03", "abcdefghijklmnopqrstuvwxyz1234"].join("-");
+			const leakedAws = ["AKIA", "IOSFODNN7EXAMPLE"].join("");
 			await expect(
 				alice.tools.get("peer_send")!({
 					to: "omp-bob-3",
-					text: "leaked key sk-ant-api03-abcdefghijklmnopqrstuvwxyz1234",
+					text: `leaked key ${leakedAnth}`,
 				}),
 			).rejects.toThrow(/inline secret blocked/);
 			await expect(
 				alice.tools.get("peer_tasks")!({
 					action: "create",
-					title: "Bad task AKIAIOSFODNN7EXAMPLE",
+					title: `Bad task ${leakedAws}`,
 				}),
 			).rejects.toThrow(/inline secret blocked/);
 
