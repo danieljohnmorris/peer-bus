@@ -64,6 +64,7 @@ export interface HelloMessage {
 	t: "hello";
 	session: SessionIdentity;
 	label?: string | null;
+	meta?: Record<string, unknown>;
 }
 
 /** Registration refresh: label, status, activity, and optional channel subscriptions. */
@@ -74,6 +75,18 @@ export interface BeatMessage {
 	activity?: string | null;
 	channels?: string[] | null;
 	channelsSet?: boolean;
+	meta?: Record<string, unknown>;
+}
+
+export interface ProfileRequest {
+	t: "profile";
+	n: number;
+	role?: string | null;
+	roleSet?: boolean;
+	capabilities?: string[] | null;
+	capabilitiesSet?: boolean;
+	seat?: string | null;
+	seatSet?: boolean;
 }
 
 export interface SendRequest {
@@ -98,6 +111,7 @@ export interface LabelMsgRequest {
 	set?: Record<string, string>;
 	unset?: string[];
 	ifMatch?: Record<string, string | null>;
+	pin?: boolean | string;
 }
 
 export interface InboxRequest {
@@ -110,6 +124,7 @@ export interface InboxRequest {
 	threadId?: number;
 	labels?: Record<string, string>;
 	search?: string;
+	pinnedOnly?: boolean;
 }
 
 export interface SessionsRequest {
@@ -118,6 +133,8 @@ export interface SessionsRequest {
 	limit?: number;
 	/** Include the calling session in the roster. Default false. */
 	includeSelf?: boolean;
+	role?: string;
+	repo?: string;
 }
 
 export interface WatchRequest {
@@ -131,6 +148,10 @@ export interface TasksRequest {
 	n: number;
 	action:
 		| "create"
+		| "reserve"
+		| "update"
+		| "assign"
+		| "stalled"
 		| "list"
 		| "get"
 		| "claim"
@@ -148,6 +169,12 @@ export interface TasksRequest {
 	channel?: string;
 	labels?: Record<string, string>;
 	needs?: number[];
+	needsSet?: boolean;
+	forTarget?: string | null;
+	forTargetSet?: boolean;
+	paths?: string[];
+	repo?: string;
+	exclusive?: boolean;
 	status?: TaskFilterStatus;
 	limit?: number;
 	leaseSeconds?: number;
@@ -156,6 +183,7 @@ export interface TasksRequest {
 	reason?: string;
 	note?: string;
 	reopen?: boolean;
+	staleReadyMinutes?: number;
 }
 
 export interface ScheduleRequest {
@@ -188,6 +216,7 @@ export interface ReactRequest {
 export type RequestMessage =
 	| SendRequest
 	| LabelMsgRequest
+	| ProfileRequest
 	| InboxRequest
 	| SessionsRequest
 	| WatchRequest
@@ -208,6 +237,12 @@ export interface WireSession {
 	label: string | null;
 	activity: string | null;
 	age_seconds: number;
+	role?: string | null;
+	capabilities?: string[] | null;
+	seat?: string | null;
+	repo?: string | null;
+	branch?: string | null;
+	rex_block?: string | null;
 }
 
 /** A message row, as the daemon sends it. */
@@ -239,6 +274,10 @@ export interface PeerPush {
 	channel?: string | null;
 	thread_id?: number | null;
 	labels?: Record<string, string>;
+	trust?: string;
+	sig?: string;
+	injection_findings?: string[];
+	suppress_wake?: boolean;
 	excerpt: string;
 	more: boolean;
 }
@@ -255,6 +294,13 @@ export interface DaemonReply {
 	messageId?: number;
 	/** Rows behind a rendered roster, for tool details. */
 	rows?: WireSession[];
+	/** Updated profile returned by `profile` requests. */
+	profile?: {
+		role?: string | null;
+		capabilities?: string[] | null;
+		seat?: string | null;
+		channels?: string[] | null;
+	};
 	/** The row behind a rendered inbox entry. */
 	message?: WireMessage;
 	/** Task rows returned by `tasks` requests. */

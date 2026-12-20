@@ -139,6 +139,15 @@ export interface UpdateMessageLabelsOptions {
 	set?: Record<string, string> | null;
 	unset?: readonly string[] | null;
 	ifMatch?: Record<string, string | null | undefined> | null;
+	force?: boolean;
+	actorTrust?: TrustZone;
+}
+
+export interface LabelAuthContext {
+	authorId: string;
+	actorId: string;
+	actorTrust?: TrustZone;
+	force?: boolean;
 }
 
 export type EventType =
@@ -282,9 +291,39 @@ export interface TaskApprovalMeta {
 	note?: string | null;
 }
 
+export interface ProvenanceActor {
+	id: string;
+	name: string;
+	trust: TrustZone;
+	at: string;
+}
+
+export interface TaskProvenanceMeta {
+	created_by: ProvenanceActor;
+	for: string | null;
+	assigned_by: ProvenanceActor | null;
+	released_by: ProvenanceActor | null;
+	needs_by: ProvenanceActor | null;
+}
+
+export interface TaskProvenanceView {
+	for: string | null;
+	assigned_by: ProvenanceActor | null;
+	released_by: ProvenanceActor | null;
+	needs_by: ProvenanceActor | null;
+}
+
 export interface UpdateTaskOptions {
 	title?: string | null;
 	body?: string | null;
+	needs?: number[] | null;
+	for?: string | null;
+	trust?: TrustZone;
+	nowMs?: number;
+}
+
+export interface AssignTaskOptions {
+	for: string | null;
 	trust?: TrustZone;
 	nowMs?: number;
 }
@@ -329,6 +368,8 @@ export interface CreateTaskOptions {
 	channel?: string | null;
 	labels?: Record<string, string> | null;
 	needs?: number[] | null;
+	for?: string | null;
+	trust?: TrustZone;
 	meta?: Record<string, unknown> | null;
 	paths?: string[] | null;
 	repo?: string | null;
@@ -352,6 +393,9 @@ export interface ClaimTaskOptions {
 	paths?: string[] | null;
 	repo?: string | null;
 	exclusive?: boolean;
+	for?: string | null;
+	force?: boolean;
+	trust?: TrustZone;
 }
 
 export interface ReserveTaskOptions {
@@ -445,16 +489,27 @@ export interface BusStore {
 		timeoutMs: number,
 		intervalMs?: number,
 	): Promise<MessageRow | null>;
-	createTask(me: { id: string; name: string }, options: CreateTaskOptions): Promise<TaskRow>;
+	createTask(
+		me: { id: string; name: string; host?: string | null; agent?: string | null },
+		options: CreateTaskOptions,
+	): Promise<TaskRow>;
 	updateTask(
 		id: number,
 		me: { id: string; name: string; host?: string | null; agent?: string | null },
 		options: UpdateTaskOptions,
 	): Promise<TaskRow>;
+	assignTask(
+		id: number,
+		me: { id: string; name: string; host?: string | null; agent?: string | null },
+		options: AssignTaskOptions,
+	): Promise<TaskRow>;
 	reserveTask(me: { id: string; name: string }, options: ReserveTaskOptions): Promise<TaskRow>;
 	getTask(id: number): Promise<TaskRow | null>;
 	listTasks(options?: ListTasksOptions): Promise<TaskRow[]>;
-	claimTask(me: { id: string; name: string }, options?: ClaimTaskOptions): Promise<TaskRow | null>;
+	claimTask(
+		me: { id: string; name: string; host?: string | null; agent?: string | null },
+		options?: ClaimTaskOptions,
+	): Promise<TaskRow | null>;
 	renewTask(
 		id: number,
 		epoch: number,
@@ -478,7 +533,12 @@ export interface BusStore {
 		nowMs?: number,
 		metaPatch?: Record<string, unknown> | null,
 	): Promise<TaskRow>;
-	releaseTask(id: number, epoch: number, me: { id: string; name: string }, nowMs?: number): Promise<TaskRow>;
+	releaseTask(
+		id: number,
+		epoch: number,
+		me: { id: string; name: string; host?: string | null; agent?: string | null },
+		nowMs?: number,
+	): Promise<TaskRow>;
 	holdTask(
 		id: number,
 		epoch: number,
@@ -493,7 +553,7 @@ export interface BusStore {
 	): Promise<TaskRow>;
 	rejectTask(
 		id: number,
-		me: { id: string; name: string; agent?: string | null },
+		me: { id: string; name: string; host?: string | null; agent?: string | null },
 		options?: RejectTaskOptions,
 	): Promise<TaskRow>;
 	cancelTask(id: number, me: { id: string; name: string }): Promise<TaskRow>;
@@ -506,9 +566,47 @@ export interface BusStore {
 // ── Normalizers, validators, and task state helpers ──────────────────────────
 
 export const CHANNEL_RE = /^[a-z0-9][a-z0-9/_-]{0,63}$/;
-export const LABEL_KEY_RE = /^[a-z0-9_.-]{1,32}$/;
+export const LABEL_KEY_RE = /^[a-z0-9][a-z0-9_.-]{0,63}$/;
 export const MAX_LABELS = 16;
 export const MAX_LABEL_VALUE_CHARS = 64;
+const FORBIDDEN_LABEL_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const LABEL_CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+export function isAuthorLockedLabelKey(key: string): boolean {
+	const k = key.trim().toLowerCase();
+	return (
+		(k.startsWith("board.author.") && k.length > "board.author.".length) ||
+		(k.startsWith("author.") && k.length > "author.".length)
+	);
+}
+
+export function isReservedBoardLabelKey(key: string): boolean {
+	const k = key.trim().toLowerCase();
+	return k.startsWith("board.") && !isAuthorLockedLabelKey(k);
+}
+
+function validateLabelKey(rawKey: string, options?: { allowReserved?: boolean }): string {
+	if (typeof rawKey !== "string") {
+		throw new BusError("validation_error", "label key must be a string");
+	}
+	const key = rawKey.trim().toLowerCase();
+	if (FORBIDDEN_LABEL_KEYS.has(key)) {
+		throw new BusError("validation_error", `forbidden label key '${rawKey}'`);
+	}
+	if (key === "board.author." || key === "author." || key === "board.") {
+		throw new BusError("validation_error", `invalid label key '${rawKey}' (prefix requires a non-empty suffix)`);
+	}
+	if (!LABEL_KEY_RE.test(key)) {
+		throw new BusError("validation_error", `invalid label key '${rawKey}' (must match ${LABEL_KEY_RE.source})`);
+	}
+	if (!options?.allowReserved && isReservedBoardLabelKey(key)) {
+		throw new BusError(
+			"validation_error",
+			`reserved_label: label key '${key}' is reserved under board.* (use board.author.<key> for author-owned labels)`,
+		);
+	}
+	return key;
+}
 export const MAX_TASK_TITLE_CHARS = 200;
 export const MAX_TASK_RESULT_CHARS = 4000;
 export const DEFAULT_LEASE_SECONDS = 900;
@@ -591,7 +689,10 @@ export function normalizeChannel(raw?: string | null): string | null {
 	return trimmed;
 }
 
-export function normalizeLabels(raw?: Record<string, unknown> | null): Record<string, string> {
+export function normalizeLabels(
+	raw?: Record<string, unknown> | null,
+	options?: { allowReserved?: boolean },
+): Record<string, string> {
 	if (!raw) return {};
 	if (typeof raw !== "object" || Array.isArray(raw)) {
 		throw new BusError("validation_error", "labels must be a key-value object");
@@ -602,14 +703,15 @@ export function normalizeLabels(raw?: Record<string, unknown> | null): Record<st
 		throw new BusError("validation_error", `too many labels (${entries.length}; max ${MAX_LABELS})`);
 	}
 	for (const [rawKey, rawVal] of entries) {
-		const key = rawKey.trim().toLowerCase();
-		if (!LABEL_KEY_RE.test(key)) {
-			throw new BusError("validation_error", `invalid label key '${rawKey}' (must match ${LABEL_KEY_RE.source})`);
-		}
+		const key = validateLabelKey(rawKey, options);
 		if (rawVal === undefined || rawVal === null) {
 			throw new BusError("validation_error", `label '${key}' cannot be empty`);
 		}
-		const val = String(rawVal).trim();
+		const rawStr = String(rawVal);
+		if (LABEL_CONTROL_CHAR_RE.test(rawStr)) {
+			throw new BusError("validation_error", `label '${key}' value must not contain control characters`);
+		}
+		const val = rawStr.trim();
 		if (!val || val.length > MAX_LABEL_VALUE_CHARS) {
 			throw new BusError(
 				"validation_error",
@@ -649,6 +751,7 @@ export function validateMessageData(raw?: unknown): Record<string, unknown> | un
 
 export function normalizeLabelConditions(
 	raw?: Record<string, string | null | undefined> | null,
+	options?: { allowReserved?: boolean },
 ): Record<string, string | null> {
 	if (!raw) return {};
 	if (typeof raw !== "object" || Array.isArray(raw)) {
@@ -656,25 +759,29 @@ export function normalizeLabelConditions(
 	}
 	const out: Record<string, string | null> = {};
 	for (const [rawKey, rawVal] of Object.entries(raw)) {
-		const key = rawKey.trim().toLowerCase();
-		if (!LABEL_KEY_RE.test(key)) {
-			throw new BusError("validation_error", `invalid label key '${rawKey}' (must match ${LABEL_KEY_RE.source})`);
-		}
-		if (rawVal === null || rawVal === undefined || String(rawVal).trim() === "") {
+		const key = validateLabelKey(rawKey, options);
+		if (rawVal === null || rawVal === undefined) {
 			out[key] = null;
 		} else {
-			const val = String(rawVal).trim();
-			if (val.length > MAX_LABEL_VALUE_CHARS) {
-				throw new BusError("validation_error", `label '${key}' value must be <= ${MAX_LABEL_VALUE_CHARS} chars`);
+			const rawStr = String(rawVal);
+			if (LABEL_CONTROL_CHAR_RE.test(rawStr)) {
+				throw new BusError("validation_error", `label '${key}' value must not contain control characters`);
 			}
-			out[key] = val;
+			const val = rawStr.trim();
+			if (val === "") {
+				out[key] = null;
+			} else if (val.length > MAX_LABEL_VALUE_CHARS) {
+				throw new BusError("validation_error", `label '${key}' value must be <= ${MAX_LABEL_VALUE_CHARS} chars`);
+			} else {
+				out[key] = val;
+			}
 		}
 	}
 	return out;
 }
 
 export function parseLabelConditions(pairs: readonly string[]): Record<string, string | null> {
-	const raw: Record<string, string | null> = {};
+	const raw: Record<string, string | null> = Object.create(null);
 	for (const pair of pairs) {
 		const eq = pair.indexOf("=");
 		if (eq <= 0) {
@@ -690,15 +797,10 @@ export function parseLabelConditions(pairs: readonly string[]): Record<string, s
 export function applyLabelMutation(
 	currentLabels: Record<string, string> | undefined,
 	options: UpdateMessageLabelsOptions,
+	authContext?: LabelAuthContext,
 ): Record<string, string> {
 	const setMap = options.set ? normalizeLabels(options.set) : {};
-	const unsetList = (options.unset ?? []).map((rawKey) => {
-		const key = rawKey.trim().toLowerCase();
-		if (!LABEL_KEY_RE.test(key)) {
-			throw new BusError("validation_error", `invalid label key '${rawKey}' (must match ${LABEL_KEY_RE.source})`);
-		}
-		return key;
-	});
+	const unsetList = (options.unset ?? []).map((rawKey) => validateLabelKey(rawKey));
 	for (const key of unsetList) {
 		if (Object.prototype.hasOwnProperty.call(setMap, key)) {
 			throw new BusError("validation_error", `label key '${key}' cannot appear in both set and unset`);
@@ -707,8 +809,25 @@ export function applyLabelMutation(
 	if (Object.keys(setMap).length === 0 && unsetList.length === 0) {
 		throw new BusError("validation_error", "label update requires at least one key in set or unset");
 	}
-	const current = { ...(currentLabels ?? {}) };
 	const conditions = normalizeLabelConditions(options.ifMatch);
+
+	if (authContext && authContext.actorId !== authContext.authorId) {
+		const force = Boolean(authContext.force ?? options.force);
+		const trust = authContext.actorTrust ?? options.actorTrust;
+		const canForce = force && trust === "human_supervisor";
+		if (!canForce) {
+			for (const key of [...Object.keys(setMap), ...unsetList]) {
+				if (isAuthorLockedLabelKey(key)) {
+					throw new BusError(
+						"permission_denied",
+						`label '${key}' is author-locked and can only be changed by message author '${authContext.authorId}'`,
+					);
+				}
+			}
+		}
+	}
+
+	const current = { ...(currentLabels ?? {}) };
 	for (const [k, expected] of Object.entries(conditions)) {
 		const actual = Object.prototype.hasOwnProperty.call(current, k) ? current[k]! : null;
 		if (actual !== expected) {
@@ -760,7 +879,7 @@ export function eventVisibleTo(
 }
 
 export function parseLabelPairs(pairs: readonly string[]): Record<string, string> {
-	const raw: Record<string, string> = {};
+	const raw: Record<string, string> = Object.create(null);
 	for (const pair of pairs) {
 		const eq = pair.indexOf("=");
 		if (eq <= 0) {
@@ -843,6 +962,214 @@ export function validateNeedsInput(raw?: readonly number[] | null): number[] {
 		out.push(id);
 	}
 	return out;
+}
+
+export const MAX_ASSIGNEE_CHARS = 128;
+
+export function normalizeAssignee(raw?: string | null): string | null {
+	if (raw === undefined || raw === null) return null;
+	if (typeof raw !== "string") {
+		throw new BusError("validation_error", "assignee must be a string or null");
+	}
+	if (LABEL_CONTROL_CHAR_RE.test(raw)) {
+		throw new BusError("validation_error", "assignee must not contain control characters");
+	}
+	const trimmed = raw.trim();
+	if (!trimmed) return null;
+	if (trimmed.length > MAX_ASSIGNEE_CHARS) {
+		throw new BusError("validation_error", `assignee exceeds ${MAX_ASSIGNEE_CHARS} chars`);
+	}
+	return trimmed;
+}
+
+function parseProvenanceActor(raw: unknown): ProvenanceActor | null {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+	const obj = raw as Record<string, unknown>;
+	if (typeof obj.id !== "string" || typeof obj.name !== "string" || typeof obj.at !== "string") return null;
+	const trust = typeof obj.trust === "string" ? (obj.trust as TrustZone) : "untrusted";
+	return { id: obj.id, name: obj.name, trust, at: obj.at };
+}
+
+export function extractTaskProvenance(meta?: Record<string, unknown> | null): TaskProvenanceMeta | null {
+	if (!meta || typeof meta !== "object" || Array.isArray(meta)) return null;
+	const raw = meta.provenance;
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+	const obj = raw as Record<string, unknown>;
+	const createdBy = parseProvenanceActor(obj.created_by);
+	if (!createdBy) return null;
+	const forVal = typeof obj.for === "string" && obj.for.trim() ? obj.for.trim() : null;
+	return {
+		created_by: createdBy,
+		for: forVal,
+		assigned_by: parseProvenanceActor(obj.assigned_by),
+		released_by: parseProvenanceActor(obj.released_by),
+		needs_by: parseProvenanceActor(obj.needs_by),
+	};
+}
+
+export function formatTaskProvenanceView(task: Pick<TaskRow, "meta">): TaskProvenanceView {
+	const prov = extractTaskProvenance(task.meta);
+	if (!prov) {
+		return { for: null, assigned_by: null, released_by: null, needs_by: null };
+	}
+	return {
+		for: prov.for,
+		assigned_by: prov.assigned_by,
+		released_by: prov.released_by,
+		needs_by: prov.needs_by,
+	};
+}
+
+export function needsListsEqual(a: readonly number[], b: readonly number[]): boolean {
+	if (a.length !== b.length) return false;
+	const setA = new Set(a);
+	if (setA.size !== b.length) return false;
+	for (const id of b) {
+		if (!setA.has(id)) return false;
+	}
+	return true;
+}
+
+export function validateNeedsCycle(
+	taskId: number,
+	nextNeeds: readonly number[],
+	allTasks: ReadonlyArray<Pick<TaskRow, "id" | "status" | "needs">>,
+): void {
+	const byId = new Map(allTasks.map((t) => [t.id, t]));
+	for (const depId of nextNeeds) {
+		if (depId === taskId) {
+			throw new BusError("invalid_dependency", `task #${taskId} cannot depend on itself`);
+		}
+		const dep = byId.get(depId);
+		if (!dep) {
+			throw new BusError("invalid_dependency", `dependency task #${depId} does not exist`);
+		}
+		if (dep.status === "cancelled") {
+			throw new BusError("invalid_dependency", `dependency task #${depId} is cancelled`);
+		}
+	}
+	// DFS from each dependency to ensure taskId is not reachable (cycle check)
+	const visited = new Set<number>();
+	const stack = [...nextNeeds];
+	while (stack.length > 0) {
+		const cur = stack.pop()!;
+		if (cur === taskId) {
+			throw new BusError("invalid_dependency", `dependency cycle detected involving task #${taskId}`);
+		}
+		if (visited.has(cur)) continue;
+		visited.add(cur);
+		const node = byId.get(cur);
+		if (!node || !Array.isArray(node.needs)) continue;
+		for (const next of node.needs) {
+			if (next === taskId) {
+				throw new BusError("invalid_dependency", `dependency cycle detected involving task #${taskId}`);
+			}
+			if (!visited.has(next)) stack.push(next);
+		}
+	}
+}
+
+function legacyCreatedByFallback(task: Pick<TaskRow, "created_by_id" | "created_by_name" | "ts">): ProvenanceActor {
+	return {
+		id: task.created_by_id,
+		name: task.created_by_name,
+		trust: task.created_by_id.startsWith("cli:") || task.created_by_id === "ui:supervisor"
+			? "human_supervisor"
+			: "local_verified_peer",
+		at: task.ts,
+	};
+}
+
+export function buildCreatedTaskProvenance(
+	actor: ProvenanceActor,
+	targetFor: string | null,
+	needs: readonly number[],
+): TaskProvenanceMeta {
+	return {
+		created_by: actor,
+		for: targetFor,
+		assigned_by: actor,
+		released_by: null,
+		needs_by: needs.length > 0 ? actor : null,
+	};
+}
+
+export function buildReleasedTaskProvenance(
+	task: Pick<TaskRow, "created_by_id" | "created_by_name" | "ts" | "meta">,
+	actor: ProvenanceActor,
+): TaskProvenanceMeta {
+	const prev = extractTaskProvenance(task.meta);
+	return {
+		created_by: prev?.created_by ?? legacyCreatedByFallback(task),
+		for: null,
+		assigned_by: actor,
+		released_by: actor,
+		needs_by: prev?.needs_by ?? null,
+	};
+}
+
+export function buildUpdatedTaskProvenance(
+	task: Pick<TaskRow, "created_by_id" | "created_by_name" | "ts" | "needs" | "meta">,
+	actor: ProvenanceActor,
+	patch: {
+		hasFor: boolean;
+		nextFor: string | null;
+		hasNeeds: boolean;
+		nextNeeds: readonly number[];
+	},
+): TaskProvenanceMeta | null {
+	const prev = extractTaskProvenance(task.meta);
+	if (!patch.hasFor && !patch.hasNeeds) {
+		return prev;
+	}
+	const prevFor = prev?.for ?? null;
+	let nextFor = prevFor;
+	let nextAssignedBy = prev?.assigned_by ?? null;
+	let nextReleasedBy = prev?.released_by ?? null;
+	let nextNeedsBy = prev?.needs_by ?? null;
+	let changed = false;
+
+	if (patch.hasFor) {
+		nextFor = patch.nextFor;
+		if (nextFor !== prevFor || nextAssignedBy === null) {
+			nextAssignedBy = actor;
+			if (nextFor === null && (prevFor !== null || prev?.assigned_by === null)) {
+				nextReleasedBy = actor;
+			}
+			changed = true;
+		}
+	}
+
+	if (patch.hasNeeds) {
+		const needsChanged = !needsListsEqual(task.needs, patch.nextNeeds);
+		if (needsChanged) {
+			nextNeedsBy = patch.nextNeeds.length > 0 ? actor : null;
+			changed = true;
+		}
+	}
+
+	if (!changed && prev) return prev;
+	if (!changed && !prev) return null;
+
+	return {
+		created_by: prev?.created_by ?? legacyCreatedByFallback(task),
+		for: nextFor,
+		assigned_by: nextAssignedBy,
+		released_by: nextReleasedBy,
+		needs_by: nextNeedsBy,
+	};
+}
+
+export function taskMatchesClaimTarget(
+	task: Pick<TaskRow, "meta">,
+	me: { id: string; name: string },
+	options?: { for?: string | null },
+): boolean {
+	const target = extractTaskProvenance(task.meta)?.for ?? null;
+	if (!target) return true;
+	if (target === me.id || target === me.name) return true;
+	if (options?.for && target === options.for.trim()) return true;
+	return false;
 }
 
 /**

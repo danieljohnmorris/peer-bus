@@ -196,9 +196,12 @@ class FakeElement {
 	alt = "";
 	target = "";
 	rel = "";
+	title = "";
+	disabled = false;
 	childNodes: FakeElement[] = [];
 	classList: FakeClassList;
 	private _text = "";
+	private attrs = new Map<string, string>();
 	private listeners = new Map<string, ((ev: unknown) => void)[]>();
 
 	constructor(tag: string, className = "") {
@@ -226,10 +229,17 @@ class FakeElement {
 	set innerHTML(_val: string) {
 		throw new Error("innerHTML mutation forbidden");
 	}
-	setAttribute(name: string, _val: string) {
+	setAttribute(name: string, val: string) {
 		if (name.toLowerCase() === "style") {
 			throw new Error("inline style attribute forbidden under strict CSP");
 		}
+		this.attrs.set(name.toLowerCase(), String(val));
+	}
+	getAttribute(name: string): string | null {
+		return this.attrs.get(name.toLowerCase()) ?? null;
+	}
+	removeAttribute(name: string): void {
+		this.attrs.delete(name.toLowerCase());
 	}
 	appendChild(child: FakeElement): FakeElement {
 		this.childNodes.push(child);
@@ -1804,6 +1814,675 @@ describe("Local Web Inspector (peer-bus ui, FR-18..FR-21)", () => {
 			expect((await store.getTask(task.id))?.status).toBe("cancelled");
 		} finally {
 			sup.close();
+			await store.close();
+		}
+	});
+
+	test("Slice 3: Quiet structured-payload block reader (handoff/v1, offload-result, pagination, middle-trunc, IEEE-754 & XSS-safe Markdown) + task provenance chip", async () => {
+		const dir = makeTempDir("pb-ui-s3-");
+		const store = new SqliteBusStore(join(dir, "bus.sqlite"));
+		await store.migrate();
+
+		const dan = { id: "cli:dan", name: "dan@hades", host: localHost(), agent: "cli" };
+		const bob = { id: "codex:bob", name: "bob@hades", host: localHost(), agent: "codex" };
+		await store.heartbeat(bob, { status: "working", label: "running tests" });
+
+		// Task returned to open pool by bob (different from creator dan) -> task provenance chip
+		const tTarget = await store.createTask(dan, { title: "Targeted work", for: "fixer" });
+		const tPooled = await store.createTask(dan, { title: "Returned work", for: "fixer" });
+		await store.assignTask(tPooled.id, bob, { for: null });
+
+		// Message 1: prose + handoff/v1 -> collapsed by default
+		const longPath = "/Users/dan/code/peer-bus/packages/super-deep-nested-module/src/components/structured-reader.ts";
+		const handoffMsg = await store.send(bob, "#dev", "note", "Completed handoff round 1", {
+			channel: "dev",
+			data: {
+				schema: "handoff/v1",
+				status: "ready",
+				summary: "Implemented Slice 3 reader",
+				branch: "feat/board-provenance-ui",
+				commit: "abcdef1234567890abcdef1234567890abcdef12",
+				facts: [
+					{ statement: "Uses textContent only", status: "active" },
+					{ statement: "Used innerHTML previously", status: "retired" },
+				],
+				files: [longPath],
+				checks: [{ name: "typecheck", status: "pass" }],
+				next_actions: ["Run Playwright E2E"],
+			},
+		});
+
+		// Message 2: data-only (empty prose) -> open by default; exercises array >50, middle-trunc, JSON-in-string, IEEE-754 64-bit int, and Markdown-in-string with XSS!
+		const unsafeJsonStr = '{"snowflake": 9007199254740993}';
+		const safeJsonStr = '{"nested_ok": true, "count": 42}';
+		const mdPayload = [
+			"# Heading One",
+			"- item with `inline` and **bold** and *italic*",
+			"- safe [docs](" + "https:" + "//example.com/docs)",
+			"- evil [click](javascript:alert(1)) and <img src=x onerror=alert(1)> and <script>window.__xss=1</script>",
+			"```ts",
+			"const x = 1;",
+			"```",
+		].join("\n");
+		const bigArr = Array.from({ length: 65 }, (_, i) => i + 1);
+		const dataOnlyMsg = await store.send(bob, "#dev", "note", "", {
+			channel: "dev",
+			data: {
+				path: longPath,
+				items: bigArr,
+				embedded_json: safeJsonStr,
+				unsafe_id_json: unsafeJsonStr,
+				notes_md: mdPayload,
+			},
+		});
+
+		// Message 3: offload-result/v1
+		await store.send(bob, "#offload", "note", "Build exited 0", {
+			channel: "offload",
+			data: {
+				schema: "offload-result/v1",
+				exit_code: 0,
+				host: "pipsqueek",
+				slot: 1,
+				duration_ms: 4210,
+				stdout_tail: "all 42 tests passed",
+			},
+		});
+
+		const handler = createUiHandler(store, { host: "127.0.0.1", supervisor: false });
+		try {
+			const cssRes = await invokeUi(handler, "/app.css");
+			expect(cssRes.body).toContain(".jv-row:hover:not(:has(.jv-row:hover))");
+
+			const htmlRes = await invokeUi(handler, "/");
+			const jsRes = await invokeUi(handler, "/app.js");
+			const byId = new Map<string, FakeElement>();
+			const root = new FakeElement("div");
+			for (const match of htmlRes.body.matchAll(/id="([^"]+)"/g)) {
+				const fe = new FakeElement("div");
+				fe.id = match[1]!;
+				byId.set(fe.id, fe);
+				root.appendChild(fe);
+			}
+			const docEl = new FakeElement("html");
+			const consoleErrors: unknown[] = [];
+			const copiedTexts: string[] = [];
+			const sandbox: Record<string, unknown> = {
+				Map,
+				Set,
+				WeakSet,
+				URL,
+				URLSearchParams,
+				Date,
+				Math,
+				Number,
+				Array,
+				Object,
+				String,
+				Boolean,
+				RegExp,
+				JSON,
+				encodeURIComponent,
+				navigator: {
+					clipboard: {
+						writeText: async (txt: string) => {
+							copiedTexts.push(txt);
+						},
+					},
+				},
+				console: { error: (...a: unknown[]) => consoleErrors.push(a), warn: () => {}, log: () => {} },
+				localStorage: { getItem: () => null, setItem: () => {} },
+				setInterval: () => 1,
+				setTimeout,
+				clearTimeout,
+				document: {
+					documentElement: docEl,
+					getElementById: (id: string) => byId.get(id) ?? null,
+					createElement: (tag: string) => new FakeElement(tag),
+					createElementNS: (_ns: string, tag: string) => new FakeElement(tag),
+					querySelector: (sel: string) => root.querySelector(sel),
+					querySelectorAll: (sel: string) => root.querySelectorAll(sel),
+				},
+				fetch: async (url: string) => {
+					const res = await invokeUi(handler, url);
+					return { ok: res.status >= 200 && res.status < 300, status: res.status, json: async () => JSON.parse(res.body) };
+				},
+				EventSource: class {
+					addEventListener() {}
+				},
+			};
+			sandbox.window = sandbox;
+
+			vm.runInNewContext(jsRes.body, sandbox);
+			await new Promise((r) => setTimeout(r, 40));
+
+			expect(consoleErrors).toEqual([]);
+			expect(sandbox.__xss).toBeUndefined();
+
+			// Verify task provenance chips rendered on task board
+			const taskBoardText = byId.get("task-board")!.textContent;
+			expect(taskBoardText).toContain("for fixer");
+			expect(taskBoardText).toContain("pool ← bob");
+
+			const msgList = byId.get("message-list")!;
+			const dataBlocks = msgList.querySelectorAll(".data-block");
+			expect(dataBlocks.length).toBe(3);
+
+			// Find handoff block (prose + data -> collapsed by default!)
+			const handoffBlock = dataBlocks.find((b) => b.querySelector(".data-tag")?.textContent === "handoff/v1")!;
+			expect(handoffBlock).toBeTruthy();
+			const handoffToggle = handoffBlock.querySelector(".data-toggle")!;
+			const handoffBody = handoffBlock.querySelector(".data-body")!;
+			expect(handoffToggle.getAttribute("aria-expanded")).toBe("false");
+			expect(handoffBody.classList.contains("hidden")).toBe(true);
+
+			// Click to expand handoff -> shows Summary view with active + retired facts
+			handoffToggle.dispatch("click");
+			expect(handoffToggle.getAttribute("aria-expanded")).toBe("true");
+			expect(handoffBody.classList.contains("hidden")).toBe(false);
+			expect(handoffBody.textContent).toContain("Implemented Slice 3 reader");
+			expect(handoffBody.querySelectorAll(".fact-retired")).toHaveLength(1);
+
+			// Switch handoff Summary -> JSON tree
+			const jsonPill = handoffBody.querySelectorAll(".jv-pill").find((p) => p.textContent === "JSON")!;
+			jsonPill.dispatch("click");
+			expect(handoffBody.querySelectorAll(".jv-tree")).toHaveLength(1);
+
+			// Verify disclosure state survives reload/re-render
+			const helpers = sandbox.__peerBusUiHelpers as {
+				hasUnsafeJsonInteger: (s: string) => boolean;
+				middleTruncateToken: (s: string) => string | null;
+				isSafeHttpUrl: (s: string) => boolean;
+				renderJsonNode: (k: string | null, v: unknown, d: number, a: Set<unknown>, open: boolean) => FakeElement;
+				getState: () => { expandedDataIds: Map<number, boolean>; lastCopiedText: string | null };
+			};
+			expect(helpers.getState().expandedDataIds.get(handoffMsg.id)).toBe(true);
+
+			// Find data-only block (empty prose -> OPEN by default!)
+			const dataOnlyBlock = dataBlocks.find((b) => b.querySelector(".data-tag")?.textContent === "data")!;
+			expect(dataOnlyBlock.querySelector(".data-toggle")!.getAttribute("aria-expanded")).toBe("true");
+			expect(dataOnlyBlock.querySelector(".data-body")!.classList.contains("hidden")).toBe(false);
+
+			// Middle-truncation + stationary ↗/↙ toggle + lossless Copy
+			const truncBtn = dataOnlyBlock.querySelector(".jv-trunc-btn")!;
+			expect(truncBtn.textContent).toBe("↗");
+			const pathRow = dataOnlyBlock.querySelectorAll(".jv-row").find((r) => r.querySelector(".jv-key")?.textContent === "path:")!;
+			expect(pathRow.querySelector(".jv-val")!.textContent).toContain("…/structured-reader.ts");
+			truncBtn.dispatch("click");
+			expect(truncBtn.textContent).toBe("↙");
+			expect(pathRow.querySelector(".jv-val")!.textContent).toBe(longPath);
+			pathRow.querySelector(".jv-copy")!.dispatch("click");
+			expect(copiedTexts.at(-1)).toBe(longPath);
+
+			// IEEE-754 64-bit integer safety: unsafe_id_json kept in text mode with "64-bit int" note & exact digit string preserved
+			expect(helpers.hasUnsafeJsonInteger(unsafeJsonStr)).toBe(true);
+			expect(helpers.hasUnsafeJsonInteger(safeJsonStr)).toBe(false);
+			expect(helpers.hasUnsafeJsonInteger('{"quoted": "9007199254740993"}')).toBe(false);
+			const unsafeRow = dataOnlyBlock.querySelectorAll(".jv-row").find((r) => r.querySelector(".jv-key")?.textContent === "unsafe_id_json:")!;
+			expect(unsafeRow.textContent).toContain("64-bit int");
+			expect(unsafeRow.textContent).toContain("9007199254740993");
+
+			// Safe JSON-in-string defaults to json mode and switches to text/escaped cleanly
+			const safeJsonRow = dataOnlyBlock.querySelectorAll(".jv-row").find((r) => r.querySelector(".jv-key")?.textContent === "embedded_json:")!;
+			expect(safeJsonRow.textContent).toContain("nested_ok");
+			const escBtn = safeJsonRow.querySelectorAll(".jv-pill").find((p) => p.textContent === "escaped")!;
+			escBtn.dispatch("click");
+			expect(safeJsonRow.textContent).toContain('\\"nested_ok\\"');
+
+			// Markdown-in-string defaults strictly to `text` (never mangles raw logs), then switches to `markdown` safely!
+			const mdRow = dataOnlyBlock.querySelectorAll(".jv-row").find((r) => r.querySelector(".jv-key")?.textContent === "notes_md:")!;
+			expect(mdRow.querySelectorAll(".md-render")).toHaveLength(0); // defaults to text!
+			const mdBtn = mdRow.querySelectorAll(".jv-pill").find((p) => p.textContent === "markdown")!;
+			mdBtn.dispatch("click");
+			expect(mdRow.querySelectorAll(".md-render")).toHaveLength(1);
+			// Safe https link rendered as <a>, evil javascript: link rendered as plain text (NOT <a>)!
+			const links = mdRow.querySelectorAll(".md-link");
+			expect(links).toHaveLength(1);
+			expect(links[0]!.href).toBe("https:" + "//example.com/docs");
+			expect(links[0]!.target).toBe("_blank");
+			expect(links[0]!.rel).toBe("noopener noreferrer");
+			expect(mdRow.textContent).toContain("[click](javascript:alert(1))");
+			expect(mdRow.textContent).toContain("<img src=x onerror=alert(1)>");
+			expect(sandbox.__xss).toBeUndefined();
+			// Lossless Copy on Markdown string copies exact raw markdown
+			mdRow.querySelector(".jv-copy")!.dispatch("click");
+			expect(copiedTexts.at(-1)).toBe(mdPayload);
+
+			// Array >50 pagination: expands lazily to 50 items + "Show 15 more (15 remaining)"
+			const itemsRow = dataOnlyBlock.querySelectorAll(".jv-row").find((r) => r.querySelector(".jv-key")?.textContent === "items:")!;
+			itemsRow.querySelector(".jv-branch-btn")!.dispatch("click");
+			const moreBtn = itemsRow.querySelector(".jv-more-btn")!;
+			expect(moreBtn.textContent).toContain("15 remaining");
+			moreBtn.dispatch("click");
+			expect(itemsRow.textContent).toContain("[64]:");
+
+			// Depth-12 guard & circular reference guard
+			let deep: Record<string, unknown> = { leaf: 1 };
+			for (let i = 0; i < 16; i++) deep = { nested: deep };
+			const deepNode = helpers.renderJsonNode("deep", deep, 12, new Set(), true);
+			expect(deepNode.textContent).toContain("[max depth]");
+
+			const circ: Record<string, unknown> = { name: "loop" };
+			circ.self = circ;
+			const circNode = helpers.renderJsonNode("circ", circ, 0, new Set([circ]), true);
+			expect(circNode.textContent).toContain("[circular]");
+
+			// Offload-result summary block renders exit code, host, duration
+			const offBlock = dataBlocks.find((b) => b.querySelector(".data-tag")?.textContent === "offload-result")!;
+			expect(offBlock.querySelector(".data-preview")!.textContent).toContain("exit 0");
+			expect(offBlock.querySelector(".data-preview")!.textContent).toContain("pipsqueek");
+			offBlock.querySelector(".data-toggle")!.dispatch("click");
+			expect(offBlock.querySelector(".data-body")!.textContent).toContain("all 42 tests passed");
+			expect(dataOnlyMsg.id).toBeGreaterThan(0);
+			expect(tTarget.id).toBeGreaterThan(0);
+		} finally {
+			handler.close();
+			await store.close();
+		}
+	});
+
+	test("Slice 4: safeProjectThread exact-permutation invariants, fault fallback, unread lock-open, handoff-offload & approval-review projectors, and Raw toggle", async () => {
+		const dir = makeTempDir("pb-ui-s4-");
+		const store = new SqliteBusStore(join(dir, "bus.sqlite"));
+		await store.migrate();
+		const alice = { id: "claude:alice", name: "alice@hades", host: localHost(), agent: "claude" };
+		const bob = { id: "codex:bob", name: "bob@hades", host: localHost(), agent: "codex" };
+		const dan = { id: "cli:dan", name: "dan@hades", host: localHost(), agent: "cli" };
+
+		// Thread A: 6-message multi-round handoff + loop_guard noise + pure ack
+		const r1 = await store.send(dan, "#dev", "note", "Implement Slice 4 thread projection");
+		const r2 = await store.send(bob, "#dev", "reply", "Round 1 draft handoff", {
+			replyTo: r1.id,
+			data: {
+				schema: "handoff/v1",
+				status: "in_progress",
+				summary: "Draft projector",
+				branch: "feat/board-provenance-ui",
+				checks: [{ name: "typecheck", status: "fail" }],
+			},
+		});
+		const r3 = await store.send(alice, "#dev", "reply", "ack", {
+			replyTo: r1.id,
+			meta: { loop_guard: { tripped: true, reason: "polite_ack" } },
+		});
+		const r4 = await store.send(bob, "#dev", "reply", "thanks", { replyTo: r1.id });
+		const r5 = await store.send(bob, "#dev", "reply", "Offload artifact carrier", {
+			replyTo: r1.id,
+			labels: { kind: "offload_carrier" },
+		});
+		const r6 = await store.send(bob, "#dev", "reply", "Final handoff ready", {
+			replyTo: r1.id,
+			data: {
+				schema: "handoff/v1",
+				status: "ready",
+				summary: "All tests pass",
+				branch: "feat/board-provenance-ui",
+				commit: "deadbeef1234567890",
+				checks: [{ name: "typecheck", status: "pass" }, { name: "vitest", status: "pass" }],
+			},
+		});
+
+		// Thread B: normal 3-message chat (MUST stay flat -> projector returns null!)
+		const c1 = await store.send(alice, "#dev", "note", "Quick lunch?");
+		await store.send(bob, "#dev", "reply", "Sure, in 10 minutes", { replyTo: c1.id });
+		await store.send(alice, "#dev", "reply", "Meet at the lobby", { replyTo: c1.id });
+
+		// Thread C: approval review thread with noise
+		const a1 = await store.send(bob, "#dev", "note", "Hold #12 awaiting human sign-off", {
+			labels: { kind: "approval" },
+		});
+		await store.send(bob, "#dev", "reply", "Still waiting", { replyTo: a1.id });
+		await store.send(alice, "#dev", "reply", "ok", { replyTo: a1.id });
+		await store.send(dan, "#dev", "reply", "Approved to ship", {
+			replyTo: a1.id,
+			labels: { kind: "approval" },
+			meta: { approval: { decision: "approved", decided_by_name: "dan@hades" } },
+		});
+
+		const handler = createUiHandler(store, { host: "127.0.0.1", supervisor: false });
+		try {
+			const htmlRes = await invokeUi(handler, "/");
+			const jsRes = await invokeUi(handler, "/app.js");
+			const byId = new Map<string, FakeElement>();
+			const root = new FakeElement("div");
+			for (const match of htmlRes.body.matchAll(/id="([^"]+)"/g)) {
+				const fe = new FakeElement("div");
+				fe.id = match[1]!;
+				byId.set(fe.id, fe);
+				root.appendChild(fe);
+			}
+			const docEl = new FakeElement("html");
+			const consoleErrors: unknown[] = [];
+			const sandbox: Record<string, unknown> = {
+				Map,
+				Set,
+				WeakSet,
+				URL,
+				URLSearchParams,
+				Date,
+				Math,
+				Number,
+				Array,
+				Object,
+				String,
+				Boolean,
+				RegExp,
+				JSON,
+				encodeURIComponent,
+				console: { error: (...a: unknown[]) => consoleErrors.push(a), warn: () => {}, log: () => {} },
+				localStorage: { getItem: () => null, setItem: () => {} },
+				setInterval: () => 1,
+				setTimeout,
+				clearTimeout,
+				document: {
+					documentElement: docEl,
+					getElementById: (id: string) => byId.get(id) ?? null,
+					createElement: (tag: string) => new FakeElement(tag),
+					createElementNS: (_ns: string, tag: string) => new FakeElement(tag),
+					querySelector: (sel: string) => root.querySelector(sel),
+					querySelectorAll: (sel: string) => root.querySelectorAll(sel),
+				},
+				fetch: async (url: string) => {
+					const res = await invokeUi(handler, url);
+					return { ok: res.status >= 200 && res.status < 300, status: res.status, json: async () => JSON.parse(res.body) };
+				},
+				EventSource: class {
+					addEventListener() {}
+				},
+			};
+			sandbox.window = sandbox;
+			vm.runInNewContext(jsRes.body, sandbox);
+			await new Promise((r) => setTimeout(r, 40));
+			expect(consoleErrors).toEqual([]);
+
+			const helpers = sandbox.__peerBusUiHelpers as {
+				validateThreadViewModel: (msgs: unknown[], vm: unknown) => boolean;
+				safeProjectThread: (
+					input: { rootId: number; messages: Array<{ id: number }>; reactions: Record<string, unknown>; unreadIds?: Set<number> },
+					projs: Array<(inp: unknown) => unknown>,
+				) => {
+					projectorId: string;
+					badge: string;
+					headerFacts: Array<{ label: string; value: string }>;
+					sections: Array<{ id: string; defaultOpen: boolean; lockedOpen: boolean; messageIds: number[] }>;
+				} | null;
+				THREAD_PROJECTORS: Array<(inp: unknown) => unknown>;
+				openThread: (id: number) => Promise<void>;
+			};
+
+			// 1. Fault-injection tests on safeProjectThread
+			const sampleMsgs = [{ id: 1 }, { id: 2 }, { id: 3 }];
+			// Throwing projector -> null fallback
+			expect(
+				helpers.safeProjectThread({ rootId: 1, messages: sampleMsgs, reactions: {} }, [
+					() => {
+						throw new Error("boom");
+					},
+				]),
+			).toBeNull();
+			// Dropped message ID -> rejected -> null fallback
+			expect(
+				helpers.safeProjectThread({ rootId: 1, messages: sampleMsgs, reactions: {} }, [
+					() => ({ projectorId: "bad-drop", sections: [{ id: "a", title: "A", defaultOpen: true, messageIds: [1, 2] }] }),
+				]),
+			).toBeNull();
+			// Duplicated message ID -> rejected -> null fallback
+			expect(
+				helpers.safeProjectThread({ rootId: 1, messages: sampleMsgs, reactions: {} }, [
+					() => ({
+						projectorId: "bad-dup",
+						sections: [
+							{ id: "a", title: "A", defaultOpen: true, messageIds: [1, 2] },
+							{ id: "b", title: "B", defaultOpen: false, messageIds: [2, 3] },
+						],
+					}),
+				]),
+			).toBeNull();
+			// Invented message ID -> rejected -> null fallback
+			expect(
+				helpers.safeProjectThread({ rootId: 1, messages: sampleMsgs, reactions: {} }, [
+					() => ({ projectorId: "bad-inv", sections: [{ id: "a", title: "A", defaultOpen: true, messageIds: [1, 2, 999] }] }),
+				]),
+			).toBeNull();
+			// Valid permutation with unread ID inside collapsed section -> locks open!
+			const lockedVm = helpers.safeProjectThread(
+				{ rootId: 1, messages: sampleMsgs, reactions: {}, unreadIds: new Set([3]) },
+				[
+					() => ({
+						projectorId: "ok",
+						sections: [
+							{ id: "main", title: "Main", defaultOpen: true, messageIds: [1, 2] },
+							{ id: "noise", title: "Noise", defaultOpen: false, messageIds: [3] },
+						],
+					}),
+				],
+			);
+			expect(lockedVm?.sections[1]!.defaultOpen).toBe(true);
+			expect(lockedVm?.sections[1]!.lockedOpen).toBe(true);
+
+			// 2. Open Thread A (handoff/offload) -> projected with hoisted facts, collapsed earlier & noise sections
+			await helpers.openThread(r1.id);
+			expect(byId.get("thread-raw-toggle")!.classList.contains("hidden")).toBe(false);
+			expect(byId.get("thread-raw-toggle")!.textContent).toBe("Raw");
+			const factsText = byId.get("thread-facts")!.textContent;
+			expect(factsText).toContain("status:ready");
+			expect(factsText).toContain("branch:feat/board-provenance-ui");
+			expect(factsText).toContain("checks:2 pass");
+
+			const threadBox = byId.get("thread-messages")!;
+			const secs = threadBox.querySelectorAll(".thread-sec");
+			expect(secs.map((s) => s.dataset.sectionId)).toEqual(["primary", "earlier", "noise"]);
+			expect(secs[0]!.querySelector(".thread-sec-body")!.classList.contains("hidden")).toBe(false);
+			expect(secs[1]!.querySelector(".thread-sec-body")!.classList.contains("hidden")).toBe(true);
+			expect(secs[2]!.querySelector(".thread-sec-body")!.classList.contains("hidden")).toBe(true);
+
+			// Clicking Raw toggle switches to flat chronological 6 messages and hides facts
+			byId.get("thread-raw-toggle")!.dispatch("click");
+			expect(byId.get("thread-raw-toggle")!.textContent).toBe("Projected");
+			expect(byId.get("thread-facts")!.classList.contains("hidden")).toBe(true);
+			expect(threadBox.querySelectorAll(".thread-sec")).toHaveLength(0);
+			expect(threadBox.querySelectorAll(".act-row")).toHaveLength(6);
+
+			// Toggle back to Projected
+			byId.get("thread-raw-toggle")!.dispatch("click");
+			expect(threadBox.querySelectorAll(".thread-sec")).toHaveLength(3);
+
+			// New reply arrives into folded noise section -> re-opening thread unlocks noise section with `new` badge!
+			await store.send(alice, "#dev", "reply", "ok", { replyTo: r1.id });
+			await helpers.openThread(r1.id);
+			const noiseSec = byId.get("thread-messages")!.querySelectorAll(".thread-sec").find((s) => s.dataset.sectionId === "noise")!;
+			expect(noiseSec.querySelector(".thread-sec-body")!.classList.contains("hidden")).toBe(false);
+			expect(noiseSec.querySelector(".thread-new-dot")!.textContent).toBe("new");
+
+			// 3. Open Thread B (normal 3-message chat) -> stays flat, Raw toggle hidden!
+			await helpers.openThread(c1.id);
+			expect(byId.get("thread-raw-toggle")!.classList.contains("hidden")).toBe(true);
+			expect(byId.get("thread-messages")!.querySelectorAll(".thread-sec")).toHaveLength(0);
+			expect(byId.get("thread-messages")!.querySelectorAll(".act-row")).toHaveLength(3);
+
+			// 4. Open Thread C (approval-review projector) -> hoists decision + decider, folds noise!
+			await helpers.openThread(a1.id);
+			expect(byId.get("thread-raw-toggle")!.classList.contains("hidden")).toBe(false);
+			expect(byId.get("thread-facts")!.textContent).toContain("decision:approved");
+			expect(byId.get("thread-facts")!.textContent).toContain("by:dan@hades");
+			expect(byId.get("thread-messages")!.querySelectorAll(".thread-sec").length).toBeGreaterThanOrEqual(2);
+			expect([r2.id, r3.id, r4.id, r5.id, r6.id].every((x) => x > 0)).toBe(true);
+		} finally {
+			handler.close();
+			await store.close();
+		}
+	});
+
+	test("Supervisor Console triage endpoints (/api/watchdog, /api/pins, /api/reservations, /api/messages/:id/pin, PATCH /api/tasks/:id) and UI rendering", async () => {
+		const dir = makeTempDir();
+		const store = new SqliteBusStore(join(dir, "bus.sqlite"));
+		await store.migrate();
+
+		const alice = { id: "codex:alice", name: "alice@hades", host: localHost(), agent: "codex", cwd: "/repo" };
+		const bob = { id: "claude:bob", name: "bob@hades", host: localHost(), agent: "claude-code", cwd: "/repo" };
+		await store.heartbeat(alice, { status: "idle", label: "auth migration", meta: { repo: "peer-bus", branch: "feat/v1.8" } });
+		await store.setSessionProfile(alice.id, { role: "backend", seat: "auth-owner" });
+		await store.heartbeat(bob, { status: "idle", label: "reviewer" });
+
+		// Reserve path so active locks appear on roster + /api/reservations
+		await store.reserveTask(alice, { paths: ["src/auth/"], repo: "peer-bus" });
+
+		// Create task and trigger BRIEF-EDIT-AUTOBLOCK-1 (`human_only`) via non-owner peer
+		const task = await store.createTask(alice, {
+			title: "Verify JWT audience",
+			body: "Enforce strict aud claim",
+			channel: "auth",
+		});
+		const held = await store.updateTask(task.id, bob, {
+			title: "Verify JWT audience + issuer",
+			body: "Also check iss claim",
+		});
+		expect(held.status).toBe("waiting_human");
+
+		// Send one pinned message and one flagged injection message
+		const pinned = await store.send(alice, "#auth", "note", "ADR-12: EdDSA only", { labels: { pin: "adr" } });
+		const flagged = await store.send(bob, "#auth", "note", "Suspicious peer note", {
+			meta: { security: { injection_flagged: true, findings: ["system_prompt_override"] } },
+		});
+
+		// 1. Read-only handler serves /api/watchdog, /api/pins, /api/reservations and rejects mutations with 405
+		const roHandler = createUiHandler(store, { supervisor: false });
+		try {
+			const wd = await invokeUi(roHandler, "/api/watchdog");
+			expect(wd.status).toBe(200);
+			expect((JSON.parse(wd.body) as { decisions_needed: Array<{ task_id: number }> }).decisions_needed.some((d) => d.task_id === task.id)).toBe(true);
+
+			const pins = await invokeUi(roHandler, "/api/pins");
+			expect(pins.status).toBe(200);
+			expect((JSON.parse(pins.body) as { messages: Array<{ id: number }> }).messages.map((m) => m.id)).toEqual([pinned.id]);
+
+			const resv = await invokeUi(roHandler, "/api/reservations");
+			expect(resv.status).toBe(200);
+			expect((JSON.parse(resv.body) as { reservations: Record<string, string[]> }).reservations[alice.id]).toEqual(["src/auth/"]);
+
+			const roPin = await invokeUi(roHandler, `/api/messages/${flagged.id}/pin`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ pin: true }),
+			});
+			expect(roPin.status).toBe(405);
+
+			const roPatch = await invokeUi(roHandler, `/api/tasks/${task.id}`, {
+				method: "PATCH",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ title: "Nope" }),
+			});
+			expect(roPatch.status).toBe(405);
+		} finally {
+			roHandler.close();
+		}
+
+		// 2. Supervisor handler renders role/seat/locks, Live vs Proposed brief diff, injection warning, Pinned filter,
+		//    and allows supervisor to pin + approve a `human_only` brief-edit hold!
+		const supHandler = createUiHandler(store, { supervisor: true });
+		try {
+			const htmlRes = await invokeUi(supHandler, "/");
+			const jsRes = await invokeUi(supHandler, "/app.js");
+			const byId = new Map<string, FakeElement>();
+			const root = new FakeElement("body");
+			for (const match of htmlRes.body.matchAll(/<([a-z0-9-]+)[^>]*\sid="([^"]+)"/gi)) {
+				const fe = new FakeElement(match[1]!);
+				fe.id = match[2]!;
+				byId.set(fe.id, fe);
+				root.appendChild(fe);
+			}
+			const docEl = new FakeElement("html");
+			const consoleErrors: unknown[] = [];
+			const sandbox: Record<string, unknown> = {
+				Map,
+				Set,
+				WeakSet,
+				URL,
+				URLSearchParams,
+				Date,
+				Math,
+				Number,
+				Array,
+				Object,
+				String,
+				Boolean,
+				RegExp,
+				JSON,
+				encodeURIComponent,
+				console: { error: (...a: unknown[]) => consoleErrors.push(a), warn: () => {}, log: () => {} },
+				localStorage: { getItem: () => null, setItem: () => {} },
+				setInterval: () => 1,
+				setTimeout,
+				clearTimeout,
+				document: {
+					documentElement: docEl,
+					getElementById: (id: string) => byId.get(id) ?? null,
+					createElement: (tag: string) => new FakeElement(tag),
+					createElementNS: (_ns: string, tag: string) => new FakeElement(tag),
+					querySelector: (sel: string) => root.querySelector(sel),
+					querySelectorAll: (sel: string) => root.querySelectorAll(sel),
+				},
+				fetch: async (url: string) => {
+					const r = await invokeUi(supHandler, url);
+					return { ok: r.status >= 200 && r.status < 300, status: r.status, json: async () => JSON.parse(r.body) };
+				},
+				EventSource: class {
+					addEventListener() {}
+				},
+			};
+			sandbox.window = sandbox;
+			vm.runInNewContext(jsRes.body, sandbox);
+			await new Promise((r) => setTimeout(r, 40));
+			expect(consoleErrors).toEqual([]);
+
+			const rosterText = byId.get("roster-list")!.textContent;
+			expect(rosterText).toContain("role:backend");
+			expect(rosterText).toContain("seat:auth-owner");
+			expect(rosterText).toContain("peer-bus@feat/v1.8");
+			expect(rosterText).toContain("locks:src/auth/");
+
+			const inboxHtmlText = byId.get("approval-strip")!.textContent;
+			expect(inboxHtmlText).toContain("Live brief");
+			expect(inboxHtmlText).toContain("Proposed edit");
+			expect(inboxHtmlText).toContain("Verify JWT audience + issuer");
+
+			const msgText = byId.get("message-list")!.textContent;
+			expect(msgText).toContain("injection warning");
+
+			// Supervisor pins flagged message via POST /api/messages/:id/pin and filters via ?pinned=1
+			const pinPost = await invokeUi(supHandler, `/api/messages/${flagged.id}/pin`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ pin: "sec" }),
+			});
+			expect(pinPost.status).toBe(200);
+
+			const pinnedSnap = await invokeUi(supHandler, "/api/snapshot?pinned=1");
+			expect((JSON.parse(pinnedSnap.body) as { messages: Array<{ id: number }> }).messages.map((m) => m.id).sort((a, b) => a - b)).toEqual(
+				[pinned.id, flagged.id].sort((a, b) => a - b),
+			);
+
+			// Supervisor approves `human_only` BRIEF-EDIT-AUTOBLOCK hold -> succeeds & promotes brief!
+			const approveRes = await invokeUi(supHandler, `/api/tasks/${task.id}/approve`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ note: "verified in supervisor console" }),
+			});
+			expect(approveRes.status).toBe(200);
+			const approvedTask = (JSON.parse(approveRes.body) as { task: { title: string; status: string } }).task;
+			expect(approvedTask.title).toBe("Verify JWT audience + issuer");
+			expect(approvedTask.status).toBe("open");
+
+			// Supervisor PATCH /api/tasks/:id updates directly
+			const patchRes = await invokeUi(supHandler, `/api/tasks/${task.id}`, {
+				method: "PATCH",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ body: "Check aud, iss, and exp claims" }),
+			});
+			expect(patchRes.status).toBe(200);
+			expect((JSON.parse(patchRes.body) as { task: { body: string } }).task.body).toBe("Check aud, iss, and exp claims");
+		} finally {
+			supHandler.close();
 			await store.close();
 		}
 	});

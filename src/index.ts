@@ -35,6 +35,7 @@ import { basename, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { prepareAttachments, type AttachmentInput } from "./attachments.ts";
+import { detectEnvironmentMeta } from "./context.ts";
 import {
 	COALESCE_MS,
 	HANDSHAKE_MS,
@@ -55,6 +56,7 @@ import {
 	type WireMessage,
 	type WireSession,
 } from "./protocol.ts";
+import { scanTextForInjection, wrapUntrustedPeerEnvelope } from "./security.ts";
 import { BusError, type BusErrorCode } from "./store/types.ts";
 
 const DAEMON_PATH = fileURLToPath(new URL("./daemon.ts", import.meta.url));
@@ -516,7 +518,7 @@ export default function peerBus(pi: ExtensionAPI, options: PeerBusExtensionOptio
 			hello = null;
 			accepted.resolve(false);
 		}, HANDSHAKE_MS);
-		socket.write(encode({ t: "hello", session: me, label }));
+		socket.write(encode({ t: "hello", session: me, label, meta: detectEnvironmentMeta(me.cwd) }));
 		pi.logger.debug(`peer-bus: hello as ${me.name}`);
 		const ok = await accepted.promise.finally(() => clearTimeout(giveUp));
 		if (!ok) {
@@ -572,15 +574,32 @@ export default function peerBus(pi: ExtensionAPI, options: PeerBusExtensionOptio
 		}
 		const rows = pending.splice(0, pending.length);
 		try {
-			const hasSteer = rows.some((row) => row.kind === "steer");
-			const hasAsk = rows.some((row) => row.kind === "ask");
-			const requests = rows.filter((row) => row.kind === "ask" || row.kind === "steer");
-			// The daemon already decided what the wire carries: a `note` as an
-			// excerpt, an `ask`/`steer` whole. Nothing is re-clipped here — a
-			// second cap would silently shorten the question the peer must answer.
+			const wakeRows = rows.filter((row) => !row.suppress_wake);
+			const hasSteer = wakeRows.some((row) => row.kind === "steer");
+			const hasAsk = wakeRows.some((row) => row.kind === "ask");
+			const requests = wakeRows.filter((row) => row.kind === "ask" || row.kind === "steer");
+			// Wrap each incoming peer message in an untrusted-data <peer-bus-message> fence
+			// so malicious peer text can never be confused with system or human instructions.
 			const lines = rows.map((row) => {
-				const when = new Date(row.ts).toISOString().slice(11, 19);
-				return `#${row.id} ${row.kind} ${row.from_name} ${when}Z "${row.excerpt}"${row.more ? " …" : ""}`;
+				const scope = row.to_id ? "direct" : row.channel ? `#${row.channel}` : "broadcast";
+				const scan = scanTextForInjection(row.excerpt);
+				const findings =
+					row.injection_findings && row.injection_findings.length > 0
+						? row.injection_findings
+						: scan.flagged
+							? scan.findings
+							: null;
+				return wrapUntrustedPeerEnvelope({
+					id: row.id,
+					from: row.from_name,
+					kind: row.kind,
+					scope,
+					replyTo: row.reply_to,
+					trust: row.trust ?? "untrusted",
+					sig: row.sig ?? null,
+					injectionFindings: findings,
+					text: row.more ? `${row.excerpt} …` : row.excerpt,
+				});
 			});
 			const truncated = rows.some((row) => row.more);
 			const hint = requests.length
@@ -634,15 +653,29 @@ export default function peerBus(pi: ExtensionAPI, options: PeerBusExtensionOptio
 		name: "peer_sessions",
 		label: "Peer sessions",
 		description:
-			"List live coding agent sessions on the shared peer-bus (omp, Claude Code, Codex, agy, OpenCode, Hermes, T3 Code) with harness, host, model, status and what each is working on. " +
-			"Use before messaging a peer, or when the human asks what else is running.",
+			"List live coding agent sessions on the shared peer-bus (omp, Claude Code, Codex, agy, OpenCode, Hermes, T3 Code) with harness, host, model, status, role, seat, repo@branch, active file locks, and label.",
 		parameters: pi.zod.object({
 			limit: pi.zod.number().optional().describe("max rows, default 40"),
 			include_self: pi.zod.boolean().optional().describe("include this session, default false"),
+			role: pi.zod.string().optional().describe("optional role or capability filter (e.g. 'reviewer', 'backend')"),
+			repo: pi.zod.string().optional().describe("optional repo substring filter (e.g. 'peer-bus')"),
 		}),
-		async execute(_id, params: { limit?: number; include_self?: boolean }, _signal, _update, ctx) {
+		async execute(
+			_id,
+			params: { limit?: number; include_self?: boolean; role?: string; repo?: string },
+			_signal,
+			_update,
+			ctx,
+		) {
 			const reply = expect(
-				await request({ t: "sessions", n: 0, limit: params.limit, includeSelf: params.include_self }),
+				await request({
+					t: "sessions",
+					n: 0,
+					limit: params.limit,
+					includeSelf: params.include_self,
+					role: params.role,
+					repo: params.repo,
+				}),
 			);
 			const rows: WireSession[] = reply.rows ?? [];
 			return {
@@ -798,6 +831,10 @@ export default function peerBus(pi: ExtensionAPI, options: PeerBusExtensionOptio
 			thread_id: pi.zod.number().optional().describe("read an entire ordered thread containing this message id"),
 			labels: pi.zod.record(pi.zod.string()).optional().describe("filter by exact key-value labels"),
 			search: pi.zod.string().optional().describe("case-insensitive text substring filter"),
+			pinned_only: pi.zod
+				.boolean()
+				.optional()
+				.describe("return only pinned blackboard messages (survive prune)"),
 		}),
 		async execute(
 			_id,
@@ -809,6 +846,7 @@ export default function peerBus(pi: ExtensionAPI, options: PeerBusExtensionOptio
 				thread_id?: number;
 				labels?: Record<string, string>;
 				search?: string;
+				pinned_only?: boolean;
 			},
 		) {
 			const reply = expect(
@@ -822,6 +860,7 @@ export default function peerBus(pi: ExtensionAPI, options: PeerBusExtensionOptio
 					threadId: params.thread_id,
 					labels: params.labels,
 					search: params.search,
+					pinnedOnly: params.pinned_only,
 				}),
 			);
 			return {
@@ -833,11 +872,26 @@ export default function peerBus(pi: ExtensionAPI, options: PeerBusExtensionOptio
 
 	pi.registerTool({
 		name: "peer_label",
-		label: "Set my bus label, channel subscriptions, or message labels",
+		label: "Set my bus label, role/seat, channel subscriptions, or message labels",
 		description:
-			"Set the one-line label other sessions see in the roster, subscribe this session to channels (channels: null clears filter), or atomically update labels on a message with compare-and-swap (pass message_id with set/unset/if_match).",
+			"Set session label, role, capabilities, persistent seat (survives /clear & harness swaps), channel subscriptions (channels: null clears), or atomically CAS-update/pin message labels (pass message_id with set/unset/if_match/pin).",
 		parameters: pi.zod.object({
 			label: pi.zod.string().optional().describe("what this session is working on, one line"),
+			role: pi.zod
+				.string()
+				.nullable()
+				.optional()
+				.describe("session role for role:<role> anycast routing (e.g. 'reviewer', 'backend'); null clears"),
+			capabilities: pi.zod
+				.array(pi.zod.string())
+				.nullable()
+				.optional()
+				.describe("capability tags (e.g. ['rust', 'postgres']); null clears"),
+			seat: pi.zod
+				.string()
+				.nullable()
+				.optional()
+				.describe("persistent seat name transferred atomically across /clear or harness swaps; null clears"),
 			channels: pi.zod
 				.array(pi.zod.string())
 				.nullable()
@@ -853,20 +907,35 @@ export default function peerBus(pi: ExtensionAPI, options: PeerBusExtensionOptio
 				.record(pi.zod.string().nullable())
 				.optional()
 				.describe("compare-and-swap preconditions on message_id ('' or null asserts absence)"),
+			pin: pi.zod
+				.unknown()
+				.optional()
+				.describe("shorthand with message_id to pin/unpin a blackboard decision (true or category string pins; false unpins)"),
 		}),
 		async execute(
 			_id,
 			params: {
 				label?: string;
+				role?: string | null;
+				capabilities?: string[] | null;
+				seat?: string | null;
 				channels?: string[] | null;
 				message_id?: number;
 				set?: Record<string, string>;
 				unset?: string[];
 				if_match?: Record<string, string | null>;
+				pin?: boolean | string;
 			},
 		) {
-			if (params.label === undefined && params.channels === undefined && params.message_id === undefined) {
-				throw new Error("peer_label requires label, channels, or message_id");
+			const hasProfile =
+				params.role !== undefined || params.capabilities !== undefined || params.seat !== undefined;
+			if (
+				params.label === undefined &&
+				params.channels === undefined &&
+				params.message_id === undefined &&
+				!hasProfile
+			) {
+				throw new Error("peer_label requires label, channels, role, capabilities, seat, or message_id");
 			}
 			const parts: string[] = [];
 			let updatedMessage: WireMessage | undefined;
@@ -879,10 +948,29 @@ export default function peerBus(pi: ExtensionAPI, options: PeerBusExtensionOptio
 						set: params.set,
 						unset: params.unset,
 						ifMatch: params.if_match,
+						pin: params.pin,
 					}),
 				);
 				updatedMessage = reply.message;
 				parts.push(reply.text ?? `updated labels on #${params.message_id}`);
+			}
+			if (hasProfile) {
+				const profReply = expect(
+					await request({
+						t: "profile",
+						n: 0,
+						role: params.role,
+						roleSet: params.role !== undefined,
+						capabilities: params.capabilities,
+						capabilitiesSet: params.capabilities !== undefined,
+						seat: params.seat,
+						seatSet: params.seat !== undefined,
+					}),
+				);
+				if (profReply.profile?.channels !== undefined && params.seat !== undefined && params.channels === undefined) {
+					subscribedChannels = profReply.profile.channels ?? null;
+				}
+				if (profReply.text) parts.push(profReply.text);
 			}
 			if (params.label !== undefined) {
 				label = params.label.trim() || null;
@@ -933,10 +1021,14 @@ export default function peerBus(pi: ExtensionAPI, options: PeerBusExtensionOptio
 		name: "peer_tasks",
 		label: "Shared task queue",
 		description:
-			"Create, list, inspect, claim (with TTL lease and fencing epoch), renew, hold (for human approval), approve, reject, complete, fail, release, or cancel shared peer-bus tasks with `needs` dependencies.",
+			"Manage the shared claimable task queue with TTL leases, fencing epochs, `needs` dependencies, advisory file reservations (`reserve`/`paths`), provenance assignment (`assign`/`for`/`pool`), brief updates (`update`), and stall watchdog (`stalled`).",
 		parameters: pi.zod.object({
 			action: pi.zod.enum([
 				"create",
+				"reserve",
+				"update",
+				"assign",
+				"stalled",
 				"list",
 				"get",
 				"claim",
@@ -950,11 +1042,23 @@ export default function peerBus(pi: ExtensionAPI, options: PeerBusExtensionOptio
 				"cancel",
 			]),
 			id: pi.zod.number().optional().describe("task id"),
-			title: pi.zod.string().optional().describe("short task title (for create)"),
-			body: pi.zod.string().optional().describe("task details (for create)"),
+			title: pi.zod.string().optional().describe("short task title (for create/reserve/update)"),
+			body: pi.zod.string().optional().describe("task details (for create/reserve/update)"),
 			channel: pi.zod.string().optional().describe("optional channel scope"),
 			labels: pi.zod.record(pi.zod.string()).optional().describe("key-value labels"),
-			needs: pi.zod.array(pi.zod.number()).optional().describe("prerequisite task ids (for create)"),
+			needs: pi.zod.array(pi.zod.number()).optional().describe("prerequisite task ids (for create/update)"),
+			for: pi.zod
+				.string()
+				.nullable()
+				.optional()
+				.describe("target peer/role/seat assignment (for create/update/assign; null returns to open pool)"),
+			pool: pi.zod.boolean().optional().describe("set true on assign/update to return task to open pool"),
+			paths: pi.zod
+				.array(pi.zod.string())
+				.optional()
+				.describe("repo-relative files/dirs/globs to reserve (for create/reserve/claim)"),
+			repo: pi.zod.string().optional().describe("optional repo slug for path reservations"),
+			exclusive: pi.zod.boolean().optional().describe("whether path reservation is exclusive (default true)"),
 			status: pi.zod
 				.enum(["open", "claimed", "waiting_human", "ready", "blocked", "completed", "failed", "cancelled", "all"])
 				.optional()
@@ -977,6 +1081,11 @@ export default function peerBus(pi: ExtensionAPI, options: PeerBusExtensionOptio
 				channel?: string;
 				labels?: Record<string, string>;
 				needs?: number[];
+				for?: string | null;
+				pool?: boolean;
+				paths?: string[];
+				repo?: string;
+				exclusive?: boolean;
 				status?: TasksRequest["status"];
 				limit?: number;
 				lease_seconds?: number;
@@ -987,6 +1096,8 @@ export default function peerBus(pi: ExtensionAPI, options: PeerBusExtensionOptio
 				reopen?: boolean;
 			},
 		) {
+			const forTargetSet = params.pool === true || params.for !== undefined;
+			const forTarget = params.pool === true ? null : params.for;
 			const reply = expect(
 				await request({
 					t: "tasks",
@@ -998,6 +1109,12 @@ export default function peerBus(pi: ExtensionAPI, options: PeerBusExtensionOptio
 					channel: params.channel,
 					labels: params.labels,
 					needs: params.needs,
+					needsSet: params.needs !== undefined,
+					forTarget,
+					forTargetSet,
+					paths: params.paths,
+					repo: params.repo,
+					exclusive: params.exclusive,
 					status: params.status,
 					limit: params.limit,
 					leaseSeconds: params.lease_seconds,
@@ -1247,6 +1364,7 @@ export default function peerBus(pi: ExtensionAPI, options: PeerBusExtensionOptio
 				label,
 				status: busy ? "working" : "idle",
 				activity,
+				meta: detectEnvironmentMeta(me.cwd),
 				...(channelsSet ? { channels: subscribedChannels, channelsSet: true } : {}),
 			}),
 		);

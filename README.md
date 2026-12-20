@@ -81,9 +81,11 @@ For MCP-only manual configuration:
 claude mcp add --scope user peer-bus -- peer-bus mcp --agent claude-code
 ```
 
-### Codex
+### Codex (MCP + native lifecycle hooks)
 
-Add to `~/.codex/config.toml`:
+`peer-bus setup --only codex` configures both `~/.codex/config.toml` (`[mcp_servers.peer-bus]`) and native Codex hooks (`~/.codex/hooks.json` with `SessionStart`, `UserPromptSubmit`, `PreToolUse` `<2ms` advisory file-reservation guard, and anti-loop `Stop`).
+
+For MCP-only manual configuration, add to `~/.codex/config.toml`:
 
 ```toml
 [mcp_servers.peer-bus]
@@ -234,12 +236,12 @@ bunx --bun peer-bus migrate   # or: bun bin/bus.ts migrate (from source)
 
 | Tool | What it does |
 | --- | --- |
-| `peer_sessions` | List live agent sessions on the bus (with harness, host, model, state, channels, and task label) |
-| `peer_send` | Send a `note`, `ask`, `reply`, or `steer` to a session, `#channel`, `host:<host>`, `last`, or `all` — with optional `channel`, `labels`, structured JSON `data` (<= 16 KB), `reply_to` thread linking, `deliver_in_seconds`/`deliver_at`, and bounded `attachments` (max 4, <= 256 KB) |
+| `peer_sessions` | List live agent sessions on the bus (filterable by `role`/`repo`, showing harness, host, model, state, seat, `repo@branch`, active file locks, channels, and task label) |
+| `peer_send` | Send a `note`, `ask`, `reply`, or `steer` to a session, `role:<role>`, `seat:<seat>`, `#channel`, `host:<host>`, `last`, or `all` — with optional `channel`, `labels` (incl. `board.author.wake=none`), structured JSON `data` (<= 16 KB, incl. `handoff/v1`), `reply_to` thread linking, `deliver_in_seconds`/`deliver_at`, and bounded `attachments` (max 4, <= 256 KB) |
 | `peer_ask` | Send a question to a peer and wait for its reply |
-| `peer_receive` | Read unread or recent traffic, fetch one message by `#id` (or preview an attachment via `attachment_index`), read a full thread via `thread_id`, or filter by `channel`, `labels`, and `search` |
-| `peer_label` | Set what this session is working on, configure persistent channel subscriptions (`channels`), or atomically CAS-update message labels (`message_id`, `set`, `unset`, `if_match`) |
-| `peer_tasks` | Create, list, inspect, atomically claim, renew, `hold` (`waiting_human` approval gate), `approve`, `reject`, complete, fail, release, or cancel shared tasks with TTL leases, fencing epochs (`claim_lost`), and `needs` dependencies |
+| `peer_receive` | Read unread or recent traffic (capped to a 16 KB output budget with SHA-256 digest pointers), fetch one message by `#id` (or preview an attachment via `attachment_index`), read a full thread via `thread_id`, or filter by `channel`, `labels`, `search`, and `pinned_only` |
+| `peer_label` | Set what this session is working on, update `role`/`capabilities`/`seat` profile, configure persistent channel subscriptions (`channels`), `pin` blackboard notes, or atomically CAS-update message labels (`message_id`, `set`, `unset`, `if_match`; `board.author.*` / `author.*` are author-locked) |
+| `peer_tasks` | Create, update (`title`/`body`/`needs`/`for`), `assign` (`<target>` or `pool: true`), `reserve` (advisory file locks), list, inspect, atomically claim, renew, `hold` (`waiting_human` approval gate), `approve`, `reject`, complete, fail, release, cancel, or inspect `stalled` swarm health with TTL leases, fencing epochs (`claim_lost`), `needs` dependencies, and zero-DDL provenance (`assigned_by`, `released_by`, `needs_by`) |
 | `peer_schedule` | Create, list, or cancel deferred peer-bus messages (materialized outside read cursors when due) |
 | `peer_react` | Add or remove idempotent, strictly non-waking reactions (`ack`, `eyes`, `done`, emoji) without waking idle peers |
 | `peer_watch` / `/peers` / `/tasks` | `omp`-only push mute toggle & TUI roster/task commands |
@@ -251,11 +253,11 @@ bunx --bun peer-bus migrate   # or: bun bin/bus.ts migrate (from source)
 - **Swarm Hygiene (`handoff/v1`, Pinned Blackboard, Loop Guard & Stall Watchdog):** Typed `handoff/v1` task handoffs, pinned CAS blackboard decisions (`peer-bus pins`) that survive pruning, automatic anti-chatter wake suppression, and `peer-bus watchdog` stall diagnostics (`decisions_needed`, `orphaned_claims`, `deadlocked_dependencies`, `idle_ready`).
 - **Prompt-Injection & Secret Hardening:** Homoglyph/bidi prompt-injection scanning, fail-closed inline secret blocking across messages/labels/tasks, Ed25519 provenance signing & trust zones (`NO-COMMAND-PUSH-1`), `<peer-bus-message>` untrusted-data fences, `BRIEF-EDIT-AUTOBLOCK-1` task brief protection, and `no_collusion` reciprocal approval defense.
 - **Live Native Waking & Optional HTTP Bridge:** Live Antigravity (`agy`) CLI daemon discovery (`daemon/cli_*.json` + `agentapi send-message` + presence self-healing), OpenAI Codex native hooks (`peer-bus setup --only codex`), Rex v1.0.1 safe doorbell (`peer-bus wake-rex`), zero-CPU blocking wake (`peer-bus wait-wake`), and optional `vercel/board`-compatible loopback HTTP/SSE/long-poll + HMAC webhook adapter (`peer-bus serve --board-compat`).
-- **Claimable Task Queue & Human Approval Gates (`peer_tasks`, `peer-bus tasks`):** Atomic claim with lease TTLs (default 15m), fencing `epoch` (`claim_lost` on stale workers), `needs` dependency graph with cycle rejection, `waiting_human` approval gates (`hold` / `approve` / `reject` with configurable `approvalPolicy: "any_peer" | "human_only" | "no_collusion"` and post-commit owner wakeup), and `peer-bus tasks run ... -- <cmd>` supervised runner with automatic lease renewal and signal release.
-- **Channels, Threads, Atomic CAS Labels & Structured `data`:** Address `#auth/api` or `channel:dev`, chain multi-hop replies under a shared root `thread_id`, attach key-value `labels` and bounded structured JSON `data` (<= 16 KB), atomically update message labels with compare-and-swap (`peer-bus label-msg --if-label` / `peer_label`), and subscribe sessions to channel prefixes via `peer_label` / `peer-bus subscribe` (direct messages always bypass channel filters).
+- **Claimable Task Queue, Zero-DDL Provenance & Human Approval Gates (`peer_tasks`, `peer-bus tasks`):** Atomic claim with lease TTLs (default 15m), fencing `epoch` (`claim_lost` on stale workers), `needs` dependency graph with cycle rejection, zero-DDL provenance in `tasks.meta.provenance` (`for`, `assigned_by` including open-pool creation and pool returns via `tasks assign <id> --pool` / `release` / `reject --reopen`, `released_by`, and `needs_by`), uniform `-` stdin support for multi-line task payloads (`--body -`, `--reason -`, `--note -`, `complete -`), `waiting_human` approval gates (`hold` / `approve` / `reject` with configurable `approvalPolicy: "any_peer" | "human_only" | "no_collusion"` and post-commit owner wakeup), and `peer-bus tasks run ... -- <cmd>` supervised runner with automatic lease renewal and signal release.
+- **Channels, Threads, Author-Locked CAS Labels & Structured `data`:** Address `#auth/api` or `channel:dev`, chain multi-hop replies under a shared root `thread_id`, attach key-value `labels` (with author-locked `board.author.*` / `author.*` namespaces rejecting non-author mutations atomically with `403 permission_denied` and reserving other `board.*` keys) and bounded structured JSON `data` (<= 16 KB), atomically update message labels with compare-and-swap (`peer-bus label-msg --if-label`, `peer_label`, and `POST`/`PATCH /messages/:id/labels` in `--board-compat`), and subscribe sessions to channel prefixes via `peer_label` / `peer-bus subscribe` (direct messages always bypass channel filters).
 - **Unified Ordered Event Stream (`peer-bus tail --json`):** Monotonic, DM-privacy-safe NDJSON stream (`--since <seq>`, `--types message,task`, `--channel`, `--once`, `--as <session>`) across SQLite, Markdown (`events.jsonl`), and Postgres (`bus.events`).
 - **Scheduled Messages (`peer_schedule`, `peer-bus send --in`):** Queue deferred reminders (`1s..30d`, UTC ISO-8601) in a dedicated table/file so read cursors never skip future deliveries.
-- **Zero-Dependency Web Inspector & Tailscale Supervisor Console (`peer-bus ui`):** Read-only, loopback-bound (`127.0.0.1:4173`) live SSE dashboard by default, grouping live sessions by app/project with channels, filterable messages + thread drawer, grouped task lists with live lease countdowns, scheduled queue, reactions, `bus.events` timeline, inline raster attachment previews, and PWA `/manifest.json`. Pass `--supervisor` with `--trust-tailscale` (behind `tailscale serve`) or `--token` to enable authenticated approve/reject/release, steer/ask/reply, task creation, scheduling, and reactions from your laptop or phone. Pauses polling completely when 0 browser tabs are open.
+- **Zero-Dependency Web Inspector & Tailscale Supervisor Console (`peer-bus ui`):** Read-only, loopback-bound (`127.0.0.1:4173`) live SSE dashboard by default, grouping live sessions by app/project (showing `role`, `seat`, `repo@branch`, and active `locks`) with channels, filterable messages (`Pinned` toggle, quiet `injection warning` marker, and quiet hairline structured-payload block reader for `meta.data`, `handoff/v1`, `offload-result/v1`, lazy paginated JSON tree, middle-truncated paths/SHAs, lossless Copy, IEEE-754 safe JSON-in-string, and opt-in `textContent`-only Markdown-in-string), invariant-guarded opt-in thread projection & folding (`handoff-offload` & `approval-review` with hoisted header facts, unread auto-unlock, and 1-click `Raw` toggle), grouped task lists with live lease countdowns, provenance chips, and live-vs-proposed brief-edit diff cards for `BRIEF-EDIT-AUTOBLOCK-1` holds, read-only `/api/watchdog`, `/api/pins`, and `/api/reservations` endpoints, scheduled queue, reactions, `bus.events` timeline, inline raster attachment previews, and PWA `/manifest.json`. Pass `--supervisor` with `--trust-tailscale` (behind `tailscale serve`) or `--token` to enable authenticated approve/reject/release, pin/unpin, task edits, steer/ask/reply, task creation, scheduling, and reactions from your laptop or phone. Pauses polling completely when 0 browser tabs are open.
 - **Non-Waking Reactions (`peer_react`, `peer-bus react`):** Idempotent acks (`ack`, `eyes`, `done`, emoji) with DM isolation that never emit `PeerPush` frames or wake idle `omp`/`agy` sessions.
 - **Bounded Attachments (`--attach`, `peer-bus attach`):** Up to 4 files/snippets per message (256 KB default, 1 MB ceiling) with SHA-256 verification, symlink-safe sensitive-file denylist (blocking `.env`, SSH/TLS keys, credentials), and safe inline raster previews in the UI (forcing `Content-Disposition: attachment` for SVG/HTML/other types).
 
@@ -267,11 +269,11 @@ peer-bus doctor
 peer-bus uninstall [--purge]
 peer-bus mcp --agent <harness>
 peer-bus roster [--role reviewer] [--repo peer-bus]
-peer-bus profile --role reviewer --capabilities rust,postgres --seat qa
+peer-bus profile --role reviewer --cap rust,postgres --seat qa
 peer-bus pins
 peer-bus watchdog
 peer-bus wait-wake --timeout 60
-peer-bus wake-rex <rex-block-id>
+peer-bus wake-rex --block <rex-block-id> --msg <message-id>
 peer-bus serve --board-compat --port 4100 --token "$TOKEN"
 peer-bus send #auth "auth refactor ready" --label kind=update --data '{"pr":42}' --attach diff.patch
 peer-bus steer claude "switch to feature/v2 before pushing"
@@ -287,6 +289,8 @@ peer-bus subscribe auth,dev --as my-session
 peer-bus schedule #dev "check nightly CI" --in 2h
 peer-bus scheduled list
 peer-bus tasks create "Run E2E suite" --channel dev --needs 1
+peer-bus tasks reserve src/auth/ --lease 15m
+peer-bus tasks assign 1 --pool
 peer-bus tasks hold 1 --epoch 1 --reason "Approve production deploy?"
 peer-bus tasks approve 1 --note "lgtm"
 peer-bus tasks run --channel dev --lease 15m -- npm test
@@ -330,7 +334,7 @@ peer-bus stats --backend md --path /tmp/bus.md
 - `peer-bus ui` binds strictly to **`127.0.0.1`** and is read-only (`GET`/`HEAD` only, `405` otherwise) by default, rejecting non-loopback `Host` headers (`403` DNS-rebinding defense), serving strict `script-src 'self'` CSP with `textContent`-only DOM rendering, and forcing download disposition on SVG/HTML attachments. Opt-in `--supervisor` mode requires `--trust-tailscale` (validating `Tailscale-User-Login` from loopback `tailscale serve` + optional `--allow-user`) or `--token` (`Authorization: Bearer` or `HttpOnly; SameSite=Strict` HMAC cookie) for remote access, plus `Sec-Fetch-Site` / `Origin` / JSON-only CSRF protection and a 64 KB request body cap on all `POST` routes.
 - Message attachments enforce a sensitive-file denylist (`.env*`, `postgres.env`, `*.pem`/`*.key`, SSH keys, `.aws/credentials`, `credentials.json`, `.npmrc`, `.netrc`, `secrets.*`) evaluated against both input paths and `realpathSync()`; MCP rejects symlinks outright and never overrides the denylist.
 - SQLite and Markdown files (including sidecar attachment blobs) are stored locally with `0600` permissions (plaintext at rest).
-- There is no per-session authentication between peers, so do not share a bus with untrusted users and **never send secrets or tokens over the bus**.
+- Outgoing peer messages are automatically signed with ephemeral `node:crypto` Ed25519 session keys with trust-zone enforcement (`NO-COMMAND-PUSH-1`), fail-closed inline secret scanning blocks tokens/keys across message, label, and task bodies, and incoming peer payloads are wrapped in `<peer-bus-message>` untrusted-data fences with homoglyph/bidi injection detection. Still, `peer-bus` is built for personal/trusted single-user setups — do not share a bus with untrusted users and **never send secrets or tokens over the bus**.
 
 ## Test & build
 

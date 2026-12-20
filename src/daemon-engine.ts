@@ -5,10 +5,12 @@
  */
 import type { Socket } from "node:net";
 import { formatAttachmentPreview } from "./attachments.ts";
+import { budgetOutput, detectEnvironmentMeta } from "./context.ts";
 import { formatMessage, formatRoster, formatScheduled, formatTaskDetail, formatTasks } from "./format.ts";
 import { LeaseKeeper } from "./lease-keeper.ts";
 import {
 	REQUEST_CHARS,
+	STATE_DIR,
 	encode,
 	excerpt,
 	type BeatMessage,
@@ -18,6 +20,7 @@ import {
 	type HelloMessage,
 	type LabelMsgRequest,
 	type PeerPush,
+	type ProfileRequest,
 	type ReactRequest,
 	type ScheduleRequest,
 	type SessionIdentity,
@@ -26,15 +29,41 @@ import {
 	type WireMessage,
 } from "./protocol.ts";
 import {
+	buildReservationsBySession,
+	normalizeRepoKey,
+	syncLocalReservationCache,
+} from "./reservations.ts";
+import {
+	assertNoInlineSecrets,
+	createSessionSigner,
+	enforceSteerTrust,
+	inferTrustZone,
+	isWakeSuppressed,
+	scanValueForInjection,
+	type SessionSigner,
+} from "./security.ts";
+import {
 	BusError,
 	channelMatchesSubscription,
+	localHost,
 	normalizeChannelList,
 	notifyTaskApprovalDecision,
 	resolveApprovalPolicy,
+	sessionMatchesRole,
 	type BusStore,
 	type Identity,
+	type Kind,
 	type MessageRow,
+	type SessionProfilePatch,
 } from "./store/index.ts";
+import {
+	analyzeThreadChatter,
+	formatWatchdogReport,
+	inspectSwarmHealth,
+	isHandoffV1Data,
+	PIN_LABEL_KEY,
+	validateHandoffV1,
+} from "./swarm.ts";
 
 export interface DaemonSocketLike {
 	write(chunk: string): unknown;
@@ -50,11 +79,14 @@ export interface AttachedSession {
 	activity: string | null;
 	channels: string[] | null;
 	delivering: boolean;
+	signer: SessionSigner;
+	meta: Record<string, unknown>;
 }
 
 export interface DaemonEngineOptions {
 	reader?: string;
 	log?: (message: string) => void;
+	stateDir?: string;
 }
 
 const PUSH_MEMORY = 500;
@@ -63,10 +95,24 @@ const PUSH_SESSIONS = 64;
 export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions = {}) {
 	const READER = options.reader ?? "daemon";
 	const log = options.log ?? (() => {});
+	const stateDir = options.stateDir ?? STATE_DIR;
+	const host = localHost();
 	const attached = new Map<string, AttachedSession>();
 	const delivered = new Map<string, Set<number>>();
 	const leaseKeeper = new LeaseKeeper(bus);
 	let lastEvent = Date.now();
+	let lastReservationSyncAt = 0;
+
+	async function refreshLocalReservationCache(force = false): Promise<void> {
+		const now = Date.now();
+		if (!force && now - lastReservationSyncAt < 10_000) return;
+		lastReservationSyncAt = now;
+		try {
+			syncLocalReservationCache(await bus.listTasks({ status: "all", limit: 200 }), stateDir, now);
+		} catch {
+			// best effort
+		}
+	}
 
 	function identity(conn: AttachedSession): Identity {
 		return {
@@ -102,6 +148,9 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 		if (!conn.delivering) return;
 		const request = row.kind === "ask" || row.kind === "steer";
 		const clipped = excerpt(row.text, request ? REQUEST_CHARS : undefined);
+		const prov = row.meta?.provenance as { trust?: string; sig_verified?: boolean } | undefined;
+		const sec = row.meta?.security as { findings?: string[] } | undefined;
+		const suppressWake = isWakeSuppressed(row);
 		const payload: PeerPush = {
 			t: "msg",
 			id: row.id,
@@ -114,6 +163,10 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 			channel: row.channel ?? null,
 			thread_id: row.thread_id ?? null,
 			labels: row.labels ?? {},
+			...(prov?.trust ? { trust: prov.trust } : {}),
+			...(prov?.sig_verified ? { sig: "verified" } : {}),
+			...(sec?.findings?.length ? { injection_findings: sec.findings } : {}),
+			...(suppressWake ? { suppress_wake: true } : {}),
 			excerpt: clipped.text,
 			more: clipped.more,
 		};
@@ -151,6 +204,13 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 	async function handleHello(socket: DaemonSocketLike, message: HelloMessage): Promise<DaemonHello> {
 		const previous = attached.get(message.session.id);
 		if (previous && previous.socket !== socket) previous.socket.destroy();
+		const signer = previous?.signer ?? createSessionSigner();
+		const envMeta = detectEnvironmentMeta(message.session.cwd);
+		const mergedMeta: Record<string, unknown> = {
+			...envMeta,
+			...(message.meta ?? {}),
+			pubkey: signer.pubkeyB64,
+		};
 		const conn: AttachedSession = {
 			socket,
 			session: message.session,
@@ -159,11 +219,13 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 			activity: null,
 			channels: null,
 			delivering: true,
+			signer,
+			meta: mergedMeta,
 		};
 		attached.set(message.session.id, conn);
 		lastEvent = Date.now();
 		try {
-			await bus.heartbeat(identity(conn), { status: conn.status, label: conn.label });
+			await bus.heartbeat(identity(conn), { status: conn.status, label: conn.label, meta: conn.meta });
 			await bus.initCursor(READER, message.session.id);
 		} catch (error) {
 			if (attached.get(message.session.id) === conn) attached.delete(message.session.id);
@@ -176,24 +238,52 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 	}
 
 	async function handleSend(conn: AttachedSession, message: ToDaemon & { t: "send" }): Promise<DaemonReply> {
-		const me = { id: conn.session.id, name: conn.session.name };
+		const me = identity(conn);
+		let data = message.data;
+		if (data && isHandoffV1Data(data)) {
+			data = validateHandoffV1(data) as unknown as Record<string, unknown>;
+		}
+		assertNoInlineSecrets({ text: message.text, data, labels: message.labels }, "peer_send");
+		const senderTrust = inferTrustZone(me, host);
+		let kind: Kind = enforceSteerTrust(message.kind, senderTrust);
+		const injScan = scanValueForInjection({ text: message.text, data });
+
 		if (message.deliverInSeconds !== undefined || message.deliverAt !== undefined) {
 			if (message.replyTo !== undefined) {
 				const orig = await bus.getMessage(message.replyTo);
 				const ok = orig && (orig.from_id === me.id || orig.to_id === me.id || orig.to_id === null);
 				if (!ok) throw new BusError("validation_error", `no peer-bus message #${message.replyTo}`);
 			}
+			const provenance = {
+				trust: senderTrust,
+				origin_kind: me.agent ?? "omp",
+				origin_host: host,
+				pubkey: conn.signer.pubkeyB64,
+				sig: conn.signer.signMessage({
+					fromId: me.id,
+					toRef: message.to,
+					kind,
+					channel: message.channel,
+					text: message.text,
+					data,
+				}),
+				sig_verified: true,
+			};
 			const sched = await bus.scheduleMessage(me, {
 				to: message.to,
-				kind: message.kind,
+				kind,
 				text: message.text,
 				replyTo: message.replyTo,
 				channel: message.channel,
 				labels: message.labels,
-				data: message.data,
+				data,
 				deliverInSeconds: message.deliverInSeconds,
 				deliverAt: message.deliverAt,
-				meta: message.attachments && message.attachments.length > 0 ? { attachments: message.attachments } : undefined,
+				meta: {
+					provenance,
+					...(injScan.flagged ? { security: { injection_flagged: true, findings: injScan.findings } } : {}),
+					...(message.attachments && message.attachments.length > 0 ? { attachments: message.attachments } : {}),
+				},
 			});
 			return {
 				t: "reply",
@@ -203,12 +293,62 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 				text: `scheduled #${sched.id} ${sched.kind} -> ${sched.to_ref} at ${sched.deliver_at}`,
 			};
 		}
-		const result = await bus.send(me, message.to, message.kind, message.text, {
+
+		let loopGuardMeta: Record<string, unknown> | undefined;
+		let loopHint: string | null = null;
+		if (message.replyTo !== undefined) {
+			try {
+				const thread = await bus.getThread(message.replyTo);
+				const chatter = analyzeThreadChatter({
+					thread,
+					senderId: me.id,
+					kind,
+					text: message.text,
+				});
+				if (chatter.tripped) {
+					loopGuardMeta = {
+						tripped: true,
+						reason: chatter.reason,
+						suppressWake: chatter.suppressWake,
+						hint: chatter.hint,
+						pairTurns: chatter.pairTurns,
+						threadCount: chatter.threadCount,
+					};
+					loopHint = chatter.hint;
+					if (kind === "ask") kind = "note";
+				}
+			} catch {
+				// best effort
+			}
+		}
+
+		const provenance = {
+			trust: senderTrust,
+			origin_kind: me.agent ?? "omp",
+			origin_host: host,
+			pubkey: conn.signer.pubkeyB64,
+			sig: conn.signer.signMessage({
+				fromId: me.id,
+				toRef: message.to,
+				kind,
+				channel: message.channel,
+				text: message.text,
+				data,
+			}),
+			sig_verified: true,
+		};
+		const extraMeta: Record<string, unknown> = {
+			provenance,
+			...(loopGuardMeta ? { loop_guard: loopGuardMeta } : {}),
+			...(injScan.flagged ? { security: { injection_flagged: true, findings: injScan.findings } } : {}),
+		};
+		const result = await bus.send(me, message.to, kind, message.text, {
 			replyTo: message.replyTo,
 			channel: message.channel,
 			labels: message.labels,
-			data: message.data,
+			data,
 			attachments: message.attachments,
+			meta: extraMeta,
 		});
 		const row = await bus.getMessage(result.id);
 		for (const recipient of result.recipients) {
@@ -220,13 +360,28 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 		const names =
 			result.recipients.map((recipient) => recipient.name).join(", ") ||
 			(row?.channel ? `#${row.channel}` : "(broadcast)");
-		return { t: "reply", n: message.n, ok: true, messageId: result.id, text: `#${result.id} ${message.kind} -> ${names}` };
+		const suffix = loopHint ? `\n[loop-guard: ${loopHint}]` : "";
+		return {
+			t: "reply",
+			n: message.n,
+			ok: true,
+			messageId: result.id,
+			text: `#${result.id} ${kind} -> ${names}${suffix}`,
+		};
 	}
 
 	async function handleSchedule(conn: AttachedSession, message: ScheduleRequest): Promise<DaemonReply> {
-		const me = { id: conn.session.id, name: conn.session.name };
+		const me = identity(conn);
 		switch (message.action) {
 			case "create": {
+				let data = message.data;
+				if (data && isHandoffV1Data(data)) {
+					data = validateHandoffV1(data) as unknown as Record<string, unknown>;
+				}
+				const schedText = message.text ?? "";
+				assertNoInlineSecrets({ text: schedText, data, labels: message.labels }, "peer_schedule create");
+				const senderTrust = inferTrustZone(me, host);
+				const kind = enforceSteerTrust(message.kind ?? "note", senderTrust);
 				if (message.replyTo !== undefined) {
 					const orig = await bus.getMessage(message.replyTo);
 					const ok = orig && (orig.from_id === me.id || orig.to_id === me.id || orig.to_id === null);
@@ -234,12 +389,12 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 				}
 				const sched = await bus.scheduleMessage(me, {
 					to: message.to ?? "",
-					kind: message.kind ?? "note",
-					text: message.text ?? "",
+					kind,
+					text: schedText,
 					replyTo: message.replyTo,
 					channel: message.channel,
 					labels: message.labels,
-					data: message.data,
+					data,
 					deliverInSeconds: message.deliverInSeconds,
 					deliverAt: message.deliverAt,
 				});
@@ -314,7 +469,10 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 				t: "reply",
 				n: message.n,
 				ok: true,
-				text: thread.map((row) => formatMessage(row, conn.session.id, { reactions: rxMap[row.id] })).join("\n\n"),
+				text: budgetOutput(
+					thread.map((row) => formatMessage(row, conn.session.id, { reactions: rxMap[row.id] })).join("\n\n"),
+					{ hint: "fetch individual messages via peer_receive({ id })" },
+				),
 				message: thread[thread.length - 1] ? wireMessage(thread[thread.length - 1]!) : undefined,
 			};
 		}
@@ -322,15 +480,26 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 			channel: message.channel,
 			labels: message.labels,
 			search: message.search,
+			pinnedOnly: message.pinnedOnly || undefined,
 		});
-		if (rows.length === 0) return { t: "reply", n: message.n, ok: true, text: "peer-bus: no traffic yet" };
+		if (rows.length === 0) {
+			return {
+				t: "reply",
+				n: message.n,
+				ok: true,
+				text: message.pinnedOnly ? "peer-bus: no pinned blackboard notes" : "peer-bus: no traffic yet",
+			};
+		}
 		const ordered = rows.reverse();
 		const rxMap = await bus.listReactions(ordered.map((r) => r.id));
 		return {
 			t: "reply",
 			n: message.n,
 			ok: true,
-			text: ordered.map((row) => formatMessage(row, conn.session.id, { reactions: rxMap[row.id] })).join("\n\n"),
+			text: budgetOutput(
+				ordered.map((row) => formatMessage(row, conn.session.id, { reactions: rxMap[row.id] })).join("\n\n"),
+				{ hint: "narrow with channel/labels/search/limit or fetch by id" },
+			),
 			message: ordered[ordered.length - 1] ? wireMessage(ordered[ordered.length - 1]!) : undefined,
 		};
 	}
@@ -366,9 +535,24 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 
 	async function handleLabelMsg(conn: AttachedSession, message: LabelMsgRequest): Promise<DaemonReply> {
 		const me = { id: conn.session.id, name: conn.session.name };
+		const set: Record<string, string> | undefined =
+			message.set ? { ...message.set } : message.pin !== undefined && message.pin !== false ? {} : undefined;
+		const unset: string[] | undefined = message.unset
+			? [...message.unset]
+			: message.pin === false
+				? []
+				: undefined;
+		if (message.pin !== undefined) {
+			if (message.pin === false) {
+				if (unset && !unset.includes(PIN_LABEL_KEY)) unset.push(PIN_LABEL_KEY);
+			} else if (set) {
+				set[PIN_LABEL_KEY] =
+					typeof message.pin === "string" && message.pin.trim() ? message.pin.trim() : "true";
+			}
+		}
 		const updated = await bus.updateMessageLabels(message.messageId, me, {
-			set: message.set,
-			unset: message.unset,
+			set,
+			unset,
 			ifMatch: message.ifMatch,
 		});
 		const entries = Object.entries(updated.labels ?? {}).map(([k, v]) => `${k}=${v}`);
@@ -381,14 +565,63 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 		};
 	}
 
-	async function handleSessions(conn: AttachedSession, message: ToDaemon & { t: "sessions" }): Promise<DaemonReply> {
-		const rows = await bus.listSessions(message.limit ?? 40);
-		const visible = message.includeSelf ? rows : rows.filter((row) => row.id !== conn.session.id);
+	async function handleProfile(conn: AttachedSession, message: ProfileRequest): Promise<DaemonReply> {
+		const patch: SessionProfilePatch = {};
+		if (message.roleSet) patch.role = message.role ?? null;
+		if (message.capabilitiesSet) patch.capabilities = message.capabilities ?? null;
+		if (message.seatSet) patch.seat = message.seat ?? null;
+		const updated = await bus.setSessionProfile(conn.session.id, patch);
+		if (updated && updated.channels !== undefined && message.seatSet) {
+			conn.channels = updated.channels ?? null;
+		}
+		const parts: string[] = [];
+		if (message.roleSet) parts.push(`role = ${updated?.role ?? "(cleared)"}`);
+		if (message.capabilitiesSet) parts.push(`capabilities = ${updated?.capabilities?.join(",") ?? "(cleared)"}`);
+		if (message.seatSet) parts.push(`seat = ${updated?.seat ?? "(cleared)"}`);
 		return {
 			t: "reply",
 			n: message.n,
 			ok: true,
-			text: formatRoster(visible, conn.session.id),
+			profile: {
+				role: updated?.role ?? null,
+				capabilities: updated?.capabilities ?? null,
+				seat: updated?.seat ?? null,
+				channels: updated?.channels ?? null,
+			},
+			text: parts.join("; ") || `${conn.session.name}: profile updated`,
+		};
+	}
+
+	async function handleSessions(conn: AttachedSession, message: ToDaemon & { t: "sessions" }): Promise<DaemonReply> {
+		const limit = message.limit ?? 40;
+		const roleFilter = message.role?.trim() || null;
+		const repoFilter = message.repo?.trim().toLowerCase() || null;
+		const rows = await bus.listSessions(roleFilter || repoFilter ? Math.max(limit, 100) : limit);
+		let visible = message.includeSelf ? rows : rows.filter((row) => row.id !== conn.session.id);
+		if (roleFilter) visible = visible.filter((row) => sessionMatchesRole(row, roleFilter));
+		if (repoFilter) {
+			visible = visible.filter(
+				(row) =>
+					(row.repo && row.repo.toLowerCase().includes(repoFilter)) ||
+					(row.cwd && row.cwd.toLowerCase().includes(repoFilter)),
+			);
+		}
+		visible = visible.slice(0, limit);
+		let reservationsBySession: Record<string, string[]> | undefined;
+		try {
+			const activeTasks = await bus.listTasks({ status: "all", limit: 200 });
+			const map = buildReservationsBySession(activeTasks);
+			if (Object.keys(map).length > 0) reservationsBySession = map;
+		} catch {
+			// best effort
+		}
+		return {
+			t: "reply",
+			n: message.n,
+			ok: true,
+			text: budgetOutput(formatRoster(visible, conn.session.id, { reservationsBySession }), {
+				hint: "narrow with role/repo/limit",
+			}),
 			rows: visible.map((row) => ({
 				id: row.id,
 				name: row.name,
@@ -399,22 +632,112 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 				label: row.label,
 				activity: row.activity,
 				age_seconds: row.age_seconds,
+				role: row.role ?? null,
+				capabilities: row.capabilities ?? null,
+				seat: row.seat ?? null,
+				repo: row.repo ?? null,
+				branch: row.branch ?? null,
+				rex_block: row.rex_block ?? null,
 			})),
 		};
 	}
 
 	async function handleTasks(conn: AttachedSession, message: TasksRequest): Promise<DaemonReply> {
-		const me = { id: conn.session.id, name: conn.session.name };
+		const me = identity(conn);
+		const repo =
+			message.repo ??
+			(message.paths && message.paths.length > 0 ? normalizeRepoKey(null, conn.session.cwd ?? process.cwd()) : undefined);
 		switch (message.action) {
 			case "create": {
+				assertNoInlineSecrets({ title: message.title, body: message.body, labels: message.labels }, "peer_tasks create");
 				const task = await bus.createTask(me, {
 					title: message.title ?? "",
 					body: message.body,
 					channel: message.channel,
 					labels: message.labels,
 					needs: message.needs,
+					...(message.forTargetSet ? { for: message.forTarget ?? null } : {}),
+					paths: message.paths,
+					repo,
+					exclusive: message.exclusive,
 				});
 				return { t: "reply", n: message.n, ok: true, task, text: `created #${task.id}: ${task.title}` };
+			}
+			case "reserve": {
+				if (!message.paths || message.paths.length === 0) {
+					throw new BusError("validation_error", "reserve requires non-empty paths[]");
+				}
+				assertNoInlineSecrets({ title: message.title, body: message.body, labels: message.labels }, "peer_tasks reserve");
+				const task = await bus.reserveTask(me, {
+					paths: message.paths,
+					repo: normalizeRepoKey(message.repo ?? null, conn.session.cwd ?? process.cwd()),
+					title: message.title,
+					body: message.body,
+					channel: message.channel,
+					labels: message.labels,
+					exclusive: message.exclusive,
+					leaseSeconds: message.leaseSeconds,
+				});
+				leaseKeeper.track(task.id, me, message.leaseSeconds);
+				await refreshLocalReservationCache(true);
+				return {
+					t: "reply",
+					n: message.n,
+					ok: true,
+					task,
+					text: `reserved #${task.id} (epoch ${task.epoch}, lease until ${task.lease_expires_at}): ${message.paths.join(", ")}`,
+				};
+			}
+			case "update": {
+				if (message.id === undefined) throw new BusError("validation_error", "update requires id");
+				assertNoInlineSecrets({ title: message.title, body: message.body }, "peer_tasks update");
+				const task = await bus.updateTask(message.id, me, {
+					title: message.title,
+					body: message.body,
+					...(message.needsSet ? { needs: message.needs ?? [] } : {}),
+					...(message.forTargetSet ? { for: message.forTarget ?? null } : {}),
+				});
+				await refreshLocalReservationCache(true);
+				if (task.status === "waiting_human") {
+					return {
+						t: "reply",
+						n: message.n,
+						ok: true,
+						task,
+						text: `held #${task.id} (waiting_human — brief edit auto-blocked for human_only review, epoch ${task.epoch}): ${task.title}`,
+					};
+				}
+				return { t: "reply", n: message.n, ok: true, task, text: `updated #${task.id}: ${task.title}` };
+			}
+			case "assign": {
+				if (message.id === undefined) throw new BusError("validation_error", "assign requires id");
+				if (!message.forTargetSet) {
+					throw new BusError("validation_error", "assign requires 'for' (string|null) or pool: true");
+				}
+				const targetFor = message.forTarget ?? null;
+				const task = await bus.assignTask(message.id, me, { for: targetFor });
+				if (targetFor === null) leaseKeeper.untrack(task.id);
+				await refreshLocalReservationCache(true);
+				return {
+					t: "reply",
+					n: message.n,
+					ok: true,
+					task,
+					text:
+						targetFor === null
+							? `returned #${task.id} to open pool: ${task.title}`
+							: `assigned #${task.id} to ${targetFor}: ${task.title}`,
+				};
+			}
+			case "stalled": {
+				const [sessions, tasks] = await Promise.all([
+					bus.listSessions(200),
+					bus.listTasks({ status: "all", limit: 500 }),
+				]);
+				const report = inspectSwarmHealth(sessions, tasks, {
+					staleReadyMinutes: message.staleReadyMinutes,
+				});
+				return { t: "reply", n: message.n, ok: true, text: formatWatchdogReport(report) };
 			}
 			case "list": {
 				const all = await bus.listTasks({ status: "all", limit: 500 });
@@ -424,7 +747,15 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 					labels: message.labels,
 					limit: message.limit ?? 50,
 				});
-				return { t: "reply", n: message.n, ok: true, tasks: rows, text: formatTasks(rows, all) };
+				return {
+					t: "reply",
+					n: message.n,
+					ok: true,
+					tasks: rows,
+					text: budgetOutput(formatTasks(rows, all), {
+						hint: "narrow with status/channel/labels/limit or peer_tasks({ action: 'get', id })",
+					}),
+				};
 			}
 			case "get": {
 				const task = await bus.getTask(message.id ?? 0);
@@ -438,11 +769,15 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 					channel: message.channel,
 					labels: message.labels,
 					leaseSeconds: message.leaseSeconds,
+					paths: message.paths,
+					repo,
+					exclusive: message.exclusive,
 				});
 				if (!task) {
 					return { t: "reply", n: message.n, ok: true, text: "peer-bus: no ready task available to claim" };
 				}
 				leaseKeeper.track(task.id, me, message.leaseSeconds);
+				await refreshLocalReservationCache(true);
 				return {
 					t: "reply",
 					n: message.n,
@@ -457,6 +792,7 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 				}
 				const task = await bus.renewTask(message.id, message.epoch, me, message.leaseSeconds);
 				leaseKeeper.track(task.id, me, message.leaseSeconds);
+				await refreshLocalReservationCache(true);
 				return {
 					t: "reply",
 					n: message.n,
@@ -469,16 +805,20 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 				if (message.id === undefined || message.epoch === undefined) {
 					throw new BusError("validation_error", "complete requires id and epoch");
 				}
+				assertNoInlineSecrets(message.result, "peer_tasks complete");
 				const task = await bus.completeTask(message.id, message.epoch, me, message.result);
 				leaseKeeper.untrack(task.id);
+				await refreshLocalReservationCache(true);
 				return { t: "reply", n: message.n, ok: true, task, text: `completed #${task.id}: ${task.title}` };
 			}
 			case "fail": {
 				if (message.id === undefined || message.epoch === undefined) {
 					throw new BusError("validation_error", "fail requires id and epoch");
 				}
+				assertNoInlineSecrets(message.result, "peer_tasks fail");
 				const task = await bus.failTask(message.id, message.epoch, me, message.result);
 				leaseKeeper.untrack(task.id);
+				await refreshLocalReservationCache(true);
 				return { t: "reply", n: message.n, ok: true, task, text: `failed #${task.id}: ${task.title}` };
 			}
 			case "release": {
@@ -487,13 +827,17 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 				}
 				const task = await bus.releaseTask(message.id, message.epoch, me);
 				leaseKeeper.untrack(task.id);
+				await refreshLocalReservationCache(true);
 				return { t: "reply", n: message.n, ok: true, task, text: `released #${task.id}: ${task.title}` };
 			}
 			case "hold": {
 				if (message.id === undefined || message.epoch === undefined) {
 					throw new BusError("validation_error", "hold requires id and epoch");
 				}
-				const task = await bus.holdTask(message.id, message.epoch, me, message.reason ?? message.result ?? "");
+				const reason = message.reason ?? message.result ?? "";
+				assertNoInlineSecrets(reason, "peer_tasks hold");
+				const task = await bus.holdTask(message.id, message.epoch, me, reason);
+				await refreshLocalReservationCache(true);
 				return {
 					t: "reply",
 					n: message.n,
@@ -510,16 +854,19 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 					);
 				}
 				if (message.id === undefined) throw new BusError("validation_error", "approve requires id");
+				const note = message.note ?? message.result;
+				assertNoInlineSecrets(note, "peer_tasks approve");
 				const decider = { id: conn.session.id, name: conn.session.name, agent: conn.session.agent ?? "omp" };
 				const task = await bus.approveTask(message.id, decider, {
-					note: message.note ?? message.result,
+					note,
 					leaseSeconds: message.leaseSeconds,
 				});
-				const notified = await notifyTaskApprovalDecision(bus, decider, task, "approved", message.note ?? message.result);
+				const notified = await notifyTaskApprovalDecision(bus, decider, task, "approved", note);
 				if (notified && notified.to_id) {
 					const local = attached.get(notified.to_id);
 					if (local) push(local, notified);
 				}
+				await refreshLocalReservationCache(true);
 				return {
 					t: "reply",
 					n: message.n,
@@ -536,16 +883,19 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 					);
 				}
 				if (message.id === undefined) throw new BusError("validation_error", "reject requires id");
+				const note = message.note ?? message.result;
+				assertNoInlineSecrets(note, "peer_tasks reject");
 				const decider = { id: conn.session.id, name: conn.session.name, agent: conn.session.agent ?? "omp" };
 				const task = await bus.rejectTask(message.id, decider, {
-					note: message.note ?? message.result,
+					note,
 					reopen: message.reopen,
 				});
-				const notified = await notifyTaskApprovalDecision(bus, decider, task, "rejected", message.note ?? message.result);
+				const notified = await notifyTaskApprovalDecision(bus, decider, task, "rejected", note);
 				if (notified && notified.to_id) {
 					const local = attached.get(notified.to_id);
 					if (local) push(local, notified);
 				}
+				await refreshLocalReservationCache(true);
 				return {
 					t: "reply",
 					n: message.n,
@@ -558,6 +908,7 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 				if (message.id === undefined) throw new BusError("validation_error", "cancel requires id");
 				const task = await bus.cancelTask(message.id, me);
 				leaseKeeper.untrack(task.id);
+				await refreshLocalReservationCache(true);
 				return { t: "reply", n: message.n, ok: true, task, text: `cancelled #${task.id}: ${task.title}` };
 			}
 		}
@@ -571,9 +922,20 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 		conn.label = nextLabel;
 		conn.status = nextStatus;
 		conn.activity = message.activity ?? null;
+		conn.meta = {
+			...conn.meta,
+			...detectEnvironmentMeta(conn.session.cwd),
+			...(message.meta ?? {}),
+			pubkey: conn.signer.pubkeyB64,
+		};
 		lastEvent = Date.now();
 		if (labelChanged || statusChanged) {
-			await bus.heartbeat(identity(conn), { status: conn.status, label: conn.label, activity: conn.activity });
+			await bus.heartbeat(identity(conn), {
+				status: conn.status,
+				label: conn.label,
+				activity: conn.activity,
+				meta: conn.meta,
+			});
 		}
 		if (message.channelsSet) {
 			conn.channels = normalizeChannelList(message.channels ?? null);
@@ -611,6 +973,8 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 				return { conn, out: await handleSend(requireSession(conn), message) };
 			case "label_msg":
 				return { conn, out: await handleLabelMsg(requireSession(conn), message) };
+			case "profile":
+				return { conn, out: await handleProfile(requireSession(conn), message) };
 			case "inbox":
 				return { conn, out: await handleInbox(requireSession(conn), message) };
 			case "sessions":
@@ -661,16 +1025,22 @@ export function createDaemonEngine(bus: BusStore, options: DaemonEngineOptions =
 
 	async function publishRegistry(): Promise<void> {
 		for (const conn of attached.values()) {
-			await bus.heartbeat(identity(conn), { status: conn.status, label: conn.label, activity: conn.activity });
+			await bus.heartbeat(identity(conn), {
+				status: conn.status,
+				label: conn.label,
+				activity: conn.activity,
+				meta: { ...conn.meta, ...detectEnvironmentMeta(conn.session.cwd), pubkey: conn.signer.pubkeyB64 },
+			});
 		}
 		await leaseKeeper.tick();
+		await refreshLocalReservationCache(false);
 	}
 
 	function detach(conn: AttachedSession | null, socket: Socket | DaemonSocketLike): void {
 		if (conn && attached.get(conn.session.id)?.socket === socket) {
 			attached.delete(conn.session.id);
 			leaseKeeper.untrackOwner(conn.session.id);
-			void bus.setStatus(conn.session.id, "offline");
+			void bus.setStatus(conn.session.id, "offline").catch(() => {});
 			log(`bye ${conn.session.name} (${attached.size} attached)`);
 		}
 	}

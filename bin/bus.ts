@@ -129,11 +129,21 @@ async function readStdin(): Promise<string> {
 }
 
 /** Positional text after the recipient, or stdin when the text is `-`. */
+async function readStdinText(): Promise<string> {
+	return (await readStdin()).replace(/\r?\n$/, "");
+}
+
+async function resolveDashArg(raw: string | undefined): Promise<string | undefined> {
+	if (raw === undefined) return undefined;
+	if (raw === "-") return await readStdinText();
+	return raw;
+}
+
 async function messageText(args: ParsedCliArgs): Promise<string> {
 	const inline = flagString(args, "text");
 	const positional = args.positional.join(" ").trim();
 	const text = inline ?? positional;
-	if (text === "-") return (await readStdin()).trim();
+	if (text === "-") return await readStdinText();
 	return text;
 }
 
@@ -172,8 +182,8 @@ async function runTasksCommand(bus: BusStore, args: ParsedCliArgs): Promise<numb
 	switch (sub) {
 		case "create": {
 			const title = args.positional.join(" ").trim();
-			let body = flagString(args, "body");
-			if (body === "-") body = (await readStdin()).trim();
+			const body = await resolveDashArg(flagString(args, "body"));
+			const targetFor = flagString(args, "for");
 			if (!args.flags["allow-sensitive"]) {
 				assertNoInlineSecrets({ title, body, labels }, "tasks create");
 			}
@@ -184,6 +194,7 @@ async function runTasksCommand(bus: BusStore, args: ParsedCliArgs): Promise<numb
 				channel,
 				labels,
 				needs: parseNeedsFlag(flagString(args, "needs")),
+				for: targetFor ?? null,
 			});
 			if (args.flags.json) console.log(JSON.stringify(task, null, 2));
 			else console.log(`created task #${task.id}: ${task.title}`);
@@ -192,24 +203,53 @@ async function runTasksCommand(bus: BusStore, args: ParsedCliArgs): Promise<numb
 		case "edit":
 		case "update": {
 			const id = Number(args.positional.shift() ?? 0);
-			if (!id) throw new Error("tasks edit needs a task id: `peer-bus tasks edit <id> [--title ...] [--body ...]`");
+			if (!id) {
+				throw new Error(
+					"tasks edit needs a task id: `peer-bus tasks edit <id> [--title ...] [--body ...] [--needs 1,2|--clear-needs] [--for <target>|--pool]`",
+				);
+			}
 			const title = flagString(args, "title");
-			let body = flagString(args, "body");
-			if (body === "-") body = (await readStdin()).trim();
-			if (title === undefined && body === undefined) {
-				throw new Error("tasks edit requires --title and/or --body");
+			const body = await resolveDashArg(flagString(args, "body"));
+			const needsRaw = flagString(args, "needs");
+			const clearNeeds = Boolean(args.flags["clear-needs"]);
+			const needs = clearNeeds ? [] : needsRaw !== undefined ? parseNeedsFlag(needsRaw) : undefined;
+			const forFlag = flagString(args, "for");
+			const poolFlag = Boolean(args.flags.pool);
+			if (forFlag !== undefined && poolFlag) {
+				throw new Error("tasks edit cannot specify both --for and --pool");
+			}
+			const targetFor = poolFlag ? null : forFlag !== undefined ? forFlag : undefined;
+			if (title === undefined && body === undefined && needs === undefined && targetFor === undefined) {
+				throw new Error("tasks edit requires --title, --body, --needs/--clear-needs, or --for/--pool");
 			}
 			if (!args.flags["allow-sensitive"]) {
 				assertNoInlineSecrets({ title, body }, "tasks edit");
 			}
 			const me = await resolveIdentity(bus, args);
-			const task = await bus.updateTask(id, me, { title, body });
+			const task = await bus.updateTask(id, me, { title, body, needs, for: targetFor });
 			if (args.flags.json) console.log(JSON.stringify(task, null, 2));
 			else if (task.status === "waiting_human") {
 				console.log(`held task #${task.id} (waiting_human — brief edit auto-blocked, epoch ${task.epoch}): ${task.title}`);
 			} else {
 				console.log(`updated task #${task.id}: ${task.title}`);
 			}
+			return 0;
+		}
+		case "assign": {
+			const id = Number(args.positional.shift() ?? 0);
+			const poolFlag = Boolean(args.flags.pool);
+			const targetArg = flagString(args, "for") ?? args.positional.shift();
+			if (!id || (!poolFlag && !targetArg)) {
+				throw new Error("tasks assign needs id and target or --pool: `peer-bus tasks assign <id> <target|--pool>`");
+			}
+			if (poolFlag && targetArg) {
+				throw new Error("tasks assign cannot specify both a target and --pool");
+			}
+			const me = await resolveIdentity(bus, args);
+			const task = await bus.assignTask(id, me, { for: poolFlag ? null : targetArg! });
+			if (args.flags.json) console.log(JSON.stringify(task, null, 2));
+			else if (poolFlag) console.log(`returned task #${task.id} to open pool: ${task.title}`);
+			else console.log(`assigned task #${task.id} to ${targetArg}: ${task.title}`);
 			return 0;
 		}
 		case "list":
@@ -238,10 +278,19 @@ async function runTasksCommand(bus: BusStore, args: ParsedCliArgs): Promise<numb
 			const me = await resolveIdentity(bus, args);
 			const waitFlag = flagString(args, "wait");
 			const waitMs = waitFlag ? parseDurationSeconds(waitFlag) * 1000 : 0;
+			const targetFor = flagString(args, "for");
+			const force = Boolean(args.flags.force);
 			const deadline = Date.now() + waitMs;
 			for (;;) {
 				try {
-					const task = await bus.claimTask(me, { id, channel, labels, leaseSeconds });
+					const task = await bus.claimTask(me, {
+						id,
+						channel,
+						labels,
+						leaseSeconds,
+						for: targetFor,
+						force,
+					});
 					if (task) {
 						if (args.flags.json) console.log(JSON.stringify(task, null, 2));
 						else console.log(`claimed task #${task.id} (epoch ${task.epoch}, lease until ${task.lease_expires_at}): ${task.title}`);
@@ -267,16 +316,17 @@ async function runTasksCommand(bus: BusStore, args: ParsedCliArgs): Promise<numb
 			}
 		}
 		case "reserve": {
-			const paths = [...args.positional, ...flagList(args, "path")];
+			const paths = [...args.positional, ...flagList(args, "file")];
 			if (paths.length === 0) {
 				throw new Error("tasks reserve needs at least one path: `peer-bus tasks reserve src/auth/ [--lease 15m]`");
 			}
 			const me = await resolveIdentity(bus, args);
+			const reserveBody = await resolveDashArg(flagString(args, "body"));
 			const task = await bus.reserveTask(me, {
 				paths,
 				repo: normalizeRepoKey(flagString(args, "repo"), me.cwd ?? process.cwd()),
 				title: flagString(args, "title") ?? flagString(args, "reason"),
-				body: flagString(args, "body"),
+				body: reserveBody,
 				channel,
 				labels,
 				exclusive: !Boolean(args.flags.shared),
@@ -339,10 +389,10 @@ async function runTasksCommand(bus: BusStore, args: ParsedCliArgs): Promise<numb
 		case "hold": {
 			const id = Number(args.positional.shift() ?? 0);
 			const epoch = Number(flagString(args, "epoch") ?? NaN);
-			const reason = flagString(args, "reason") ?? (await messageText(args));
+			const reason = (await resolveDashArg(flagString(args, "reason"))) ?? (await messageText(args));
 			if (!id || !Number.isInteger(epoch)) {
 				throw new Error(
-					'tasks hold needs id and --epoch: `peer-bus tasks hold <id> --epoch <n> --reason "<prompt>"`',
+					'tasks hold needs id and --epoch: `peer-bus tasks hold <id> --epoch <n> --reason "<prompt|->"`',
 				);
 			}
 			const me = await resolveIdentity(bus, args);
@@ -353,9 +403,9 @@ async function runTasksCommand(bus: BusStore, args: ParsedCliArgs): Promise<numb
 		}
 		case "approve": {
 			const id = Number(args.positional.shift() ?? 0);
-			if (!id) throw new Error('tasks approve needs a task id: `peer-bus tasks approve <id> [--note "<text>"]`');
+			if (!id) throw new Error('tasks approve needs a task id: `peer-bus tasks approve <id> [--note "<text|->"]`');
 			const me = await resolveIdentity(bus, args);
-			const note = flagString(args, "note") ?? (await messageText(args)) ?? undefined;
+			const note = (await resolveDashArg(flagString(args, "note"))) ?? (await messageText(args)) ?? undefined;
 			const task = await bus.approveTask(id, me, {
 				note: note || undefined,
 				leaseSeconds,
@@ -368,9 +418,9 @@ async function runTasksCommand(bus: BusStore, args: ParsedCliArgs): Promise<numb
 		}
 		case "reject": {
 			const id = Number(args.positional.shift() ?? 0);
-			if (!id) throw new Error('tasks reject needs a task id: `peer-bus tasks reject <id> [--note "<text>"] [--reopen]`');
+			if (!id) throw new Error('tasks reject needs a task id: `peer-bus tasks reject <id> [--note "<text|->"] [--reopen]`');
 			const me = await resolveIdentity(bus, args);
-			const note = flagString(args, "note") ?? (await messageText(args)) ?? undefined;
+			const note = (await resolveDashArg(flagString(args, "note"))) ?? (await messageText(args)) ?? undefined;
 			const task = await bus.rejectTask(id, me, {
 				note: note || undefined,
 				reopen: Boolean(args.flags.reopen),
@@ -566,7 +616,7 @@ const USAGE = [
 	"  steer <to|#ch|all|last> <text|-> [--channel <ch>] [--label k=v] [--data '{...}'] [--attach <file>] [--in <dur>|--at <iso>] [--as <session>]",
 	"  reply <id> <text|->",
 	"  react <message-id> <reaction> [--remove] [--as <session>] [--json]",
-	"  label-msg <id> [k=v ...] [--unset k ...] [--if-label k=v ...] [--as <session>] [--json]",
+	"  label-msg <id> [k=v ...] [--unset k ...] [--if-label k=v ...] [--force] [--as <session>] [--json]",
 	"  inbox [--limit n] [--channel <ch>] [--thread <id>] [--label k=v] [--search <q>] [--as <session>]",
 	"  tail [--json [--since <seq>] [--types <csv>] [--once]] [--channel <ch>] [--label k=v] [--search <q>] [--as <session>] [--interval seconds]",
 	"  channels [--json]",
@@ -574,12 +624,14 @@ const USAGE = [
 	"  subscribe <ch1,ch2|all> --as <session>",
 	"  label <text> --as <session>",
 	"  whoami --as <session>",
-	"  tasks create <title> [--body <text|->] [--channel <ch>] [--label k=v] [--needs 1,2]",
+	"  tasks create <title> [--body <text|->] [--channel <ch>] [--label k=v] [--needs 1,2] [--for <target>]",
+	"  tasks edit|update <id> [--title ...] [--body <text|->] [--needs 1,2|--clear-needs] [--for <target>|--pool]",
+	"  tasks assign <id> <target|--pool>",
 	"  tasks list [--status ready|open|claimed|waiting_human|blocked|completed|failed|cancelled|all] [--channel <ch>] [--label k=v]",
 	"  tasks get <id> | tasks cancel <id>",
-	"  tasks claim [<id>] [--channel <ch>] [--label k=v] [--lease 15m] [--wait 10m]",
+	"  tasks claim [<id>] [--channel <ch>] [--label k=v] [--for <target>] [--lease 15m] [--wait 10m]",
 	"  tasks renew|complete|fail|release <id> --epoch <n> [<text|->]",
-	"  tasks hold <id> --epoch <n> --reason <text> | tasks approve|reject <id> [--note <text>] [--reopen] [--force]",
+	"  tasks hold <id> --epoch <n> --reason <text|-> | tasks approve|reject <id> [--note <text|->] [--reopen] [--force]",
 	"  tasks reserve <path...> [--repo <r>] [--shared] [--lease 15m]  claim advisory file reservation",
 	"  tasks stalled [--stale-ready <mins>] [--json]                  run swarm stall watchdog",
 	"  tasks run [<id>] [--channel <ch>] [--label k=v] [--lease 15m] -- <command...>",
@@ -1255,7 +1307,8 @@ async function main(argv: string[]): Promise<number> {
 				await sleep(interval);
 			}
 		}
-		case "label-msg": {
+		case "label-msg":
+		case "msg-label": {
 			const msgId = Number(args.positional.shift() ?? 0);
 			if (!Number.isInteger(msgId) || msgId <= 0) {
 				throw new Error(
@@ -1268,10 +1321,14 @@ async function main(argv: string[]): Promise<number> {
 			const rawIf = flagList(args, "if-label");
 			const ifMatch = rawIf.length > 0 ? parseLabelConditions(rawIf) : undefined;
 			const me = await resolveIdentity(bus, args);
+			const force = Boolean(args.flags.force);
+			const actorTrust = inferTrustZone(me, localHost());
 			const updated = await bus.updateMessageLabels(msgId, me, {
 				set,
 				unset: unset.length > 0 ? unset : undefined,
 				ifMatch,
+				force,
+				actorTrust,
 			});
 			if (args.flags.json) {
 				console.log(JSON.stringify(updated, null, 2));

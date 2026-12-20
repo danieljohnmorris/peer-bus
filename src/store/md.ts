@@ -52,6 +52,9 @@ import {
 	alive,
 	applyLabelMutation,
 	applySessionProfilePatch,
+	buildCreatedTaskProvenance,
+	buildReleasedTaskProvenance,
+	buildUpdatedTaskProvenance,
 	canonicalIso,
 	channelMatchesPrefix,
 	channelMatchesSubscription,
@@ -61,10 +64,12 @@ import {
 	extractSessionChannels,
 	extractSessionProfile,
 	extractTaskApproval,
+	extractTaskProvenance,
 	isLeaseActive,
 	labelsMatch,
 	localHost,
 	messageMatchesFilter,
+	normalizeAssignee,
 	normalizeChannel,
 	normalizeChannelList,
 	normalizeLabels,
@@ -79,13 +84,16 @@ import {
 	sleep,
 	sortSessionsForAnycast,
 	taskEffectiveState,
+	taskMatchesClaimTarget,
 	taskMatchesFilter,
 	validateApprovalReason,
 	validateMessageData,
+	validateNeedsCycle,
 	validateNeedsInput,
 	validateTaskResult,
 	validateTaskTitle,
 	type ApproveTaskOptions,
+	type AssignTaskOptions,
 	type AttachmentData,
 	type AttachmentMeta,
 	type BusEventRow,
@@ -104,6 +112,7 @@ import {
 	type MessageFilter,
 	type MessageRow,
 	type PollOptions,
+	type ProvenanceActor,
 	type PruneReport,
 	type ReactionRow,
 	type RejectTaskOptions,
@@ -1047,8 +1056,11 @@ export class MarkdownBusStore implements BusStore {
 		options: SendOptions = {},
 	): Promise<SendResult> {
 		if (!KINDS.includes(kind)) throw new Error(`peer-bus: unknown kind '${kind}' (use ${KINDS.join(", ")})`);
-		const body = text?.trim();
-		if (!body) throw new Error("peer-bus: empty message");
+		const body = (text ?? "").trim();
+		const hasData = Boolean(
+			options.data && typeof options.data === "object" && !Array.isArray(options.data) && Object.keys(options.data).length > 0,
+		);
+		if (!body && !hasData) throw new Error("peer-bus: empty message");
 
 		const ref = (to ?? "").trim();
 		if (!ref) {
@@ -1215,7 +1227,12 @@ export class MarkdownBusStore implements BusStore {
 				throw new BusError("not_found", `message #${messageId} not found`);
 			}
 			const previous = { ...(row.labels ?? {}) };
-			const nextLabels = applyLabelMutation(previous, options);
+			const nextLabels = applyLabelMutation(previous, options, {
+				authorId: row.from_id,
+				actorId: me.id,
+				actorTrust: options.actorTrust,
+				force: options.force,
+			});
 			row.labels = nextLabels;
 			this.writeMessages(messages);
 			return { updated: { ...row, labels: nextLabels }, prevLabels: previous };
@@ -1483,12 +1500,23 @@ export class MarkdownBusStore implements BusStore {
 		}
 	}
 
-	async createTask(me: { id: string; name: string }, options: CreateTaskOptions): Promise<TaskRow> {
+	async createTask(
+		me: { id: string; name: string; host?: string | null; agent?: string | null },
+		options: CreateTaskOptions,
+	): Promise<TaskRow> {
 		const title = validateTaskTitle(options.title);
 		const body = (options.body ?? "").trim();
 		const channel = normalizeChannel(options.channel);
 		const labels = normalizeLabels(options.labels);
 		const needs = validateNeedsInput(options.needs);
+		const targetFor = normalizeAssignee(options.for);
+		const now = canonicalIso();
+		const actor: ProvenanceActor = {
+			id: me.id,
+			name: me.name,
+			trust: inferTrustZone(me, localHost(), options.trust),
+			at: now,
+		};
 		const meta: Record<string, unknown> =
 			options.meta && typeof options.meta === "object" && !Array.isArray(options.meta) ? { ...options.meta } : {};
 		meta.brief = {
@@ -1496,6 +1524,7 @@ export class MarkdownBusStore implements BusStore {
 			rev: 1,
 			original_author_id: me.id,
 		} satisfies TaskBriefMeta;
+		meta.provenance = buildCreatedTaskProvenance(actor, targetFor, needs);
 		if (options.paths && options.paths.length > 0) {
 			meta.reservation = {
 				repo: normalizeRepoKey(options.repo),
@@ -1503,7 +1532,6 @@ export class MarkdownBusStore implements BusStore {
 				exclusive: options.exclusive !== false,
 			} satisfies TaskReservationMeta;
 		}
-		const now = canonicalIso();
 
 		const created = await withFileLock(this.tasksFile, () => {
 			const tasks = this.readTasks();
@@ -1543,7 +1571,15 @@ export class MarkdownBusStore implements BusStore {
 			entityId: created.id,
 			channel: created.channel,
 			actor: me,
-			payload: { id: created.id, title: created.title, status: created.status, epoch: created.epoch, needs: created.needs },
+			payload: {
+				id: created.id,
+				title: created.title,
+				status: created.status,
+				epoch: created.epoch,
+				needs: created.needs,
+				for: targetFor,
+				assigned_by: actor,
+			},
 		});
 		return created;
 	}
@@ -1556,6 +1592,17 @@ export class MarkdownBusStore implements BusStore {
 		const nowMs = options.nowMs ?? Date.now();
 		const nowIso = canonicalIso(nowMs);
 		const trust = inferTrustZone(me, localHost(), options.trust);
+		const hasTitleOrBody =
+			(options.title !== undefined && options.title !== null) ||
+			(options.body !== undefined && options.body !== null);
+		const hasNeeds = options.needs !== undefined;
+		const hasFor = options.for !== undefined;
+		if ((hasNeeds || hasFor) && (trust === "external_bridge" || trust === "untrusted")) {
+			throw new BusError("permission_denied", `trust zone '${trust}' cannot modify task assignment or dependencies`);
+		}
+		const parsedNeeds = hasNeeds ? validateNeedsInput(options.needs) : null;
+		const parsedFor = hasFor ? normalizeAssignee(options.for) : null;
+		const actor: ProvenanceActor = { id: me.id, name: me.name, trust, at: nowIso };
 		let heldReasons: string[] | null = null;
 		let heldPrompt: string | null = null;
 		let nextRev = 1;
@@ -1569,49 +1616,68 @@ export class MarkdownBusStore implements BusStore {
 			const nextTitle =
 				options.title !== undefined && options.title !== null ? validateTaskTitle(options.title) : task.title;
 			const nextBody = options.body !== undefined && options.body !== null ? options.body.trim() : task.body;
-			const evaluation = evaluateBriefEdit(task, me, nextTitle, nextBody, trust);
 
-			if (evaluation.mustHold) {
-				const pending: PendingBriefEdit = {
-					title: nextTitle,
-					body: nextBody,
-					sha256: computeBriefHash(nextTitle, nextBody),
-					editor_id: me.id,
-					editor_name: me.name,
-					editor_trust: trust,
-					edited_at: nowIso,
-					prev_status: task.status === "claimed" ? "claimed" : "open",
-					reasons: evaluation.reasons,
-					...(evaluation.injectionFindings.length > 0 ? { injection_findings: evaluation.injectionFindings } : {}),
-				};
-				heldReasons = evaluation.reasons;
-				heldPrompt = `Brief edit by ${me.name} auto-blocked (${evaluation.reasons.join("; ")}) — approve to apply or reject to keep original brief`;
-				const approval: TaskApprovalMeta = {
-					prompt: heldPrompt,
-					requested_at: nowIso,
-					requested_by_id: me.id,
-					requested_by_name: me.name,
-					required_policy: "human_only",
-				};
-				task.status = "waiting_human";
-				task.lease_expires_at = null;
-				task.epoch += 1;
-				task.meta = { ...task.meta, pending_brief_edit: pending, approval };
-				task.updated_at = nowIso;
-				this.writeTasks(tasks);
-				return { ...task };
+			if (hasNeeds) {
+				validateNeedsCycle(id, parsedNeeds!, tasks);
 			}
 
+			if (hasTitleOrBody) {
+				const evaluation = evaluateBriefEdit(task, me, nextTitle, nextBody, trust);
+				if (evaluation.mustHold) {
+					const pending: PendingBriefEdit = {
+						title: nextTitle,
+						body: nextBody,
+						sha256: computeBriefHash(nextTitle, nextBody),
+						editor_id: me.id,
+						editor_name: me.name,
+						editor_trust: trust,
+						edited_at: nowIso,
+						prev_status: task.status === "claimed" ? "claimed" : "open",
+						reasons: evaluation.reasons,
+						...(evaluation.injectionFindings.length > 0 ? { injection_findings: evaluation.injectionFindings } : {}),
+					};
+					heldReasons = evaluation.reasons;
+					heldPrompt = `Brief edit by ${me.name} auto-blocked (${evaluation.reasons.join("; ")}) — approve to apply or reject to keep original brief`;
+					const approval: TaskApprovalMeta = {
+						prompt: heldPrompt,
+						requested_at: nowIso,
+						requested_by_id: me.id,
+						requested_by_name: me.name,
+						required_policy: "human_only",
+					};
+					task.status = "waiting_human";
+					task.lease_expires_at = null;
+					task.epoch += 1;
+					task.meta = { ...task.meta, pending_brief_edit: pending, approval };
+					task.updated_at = nowIso;
+					this.writeTasks(tasks);
+					return { ...task };
+				}
+			}
+
+			const nextNeeds = hasNeeds ? parsedNeeds! : task.needs;
+			const nextMeta: Record<string, unknown> = { ...task.meta };
 			const prevBrief = extractTaskBrief(task.meta);
-			nextRev = (prevBrief?.rev ?? 1) + 1;
-			const nextBrief: TaskBriefMeta = {
-				sha256: computeBriefHash(nextTitle, nextBody),
-				rev: nextRev,
-				original_author_id: prevBrief?.original_author_id || task.created_by_id,
-			};
+			nextRev = prevBrief?.rev ?? 1;
+			if (hasTitleOrBody) {
+				nextRev = (prevBrief?.rev ?? 1) + 1;
+				nextMeta.brief = {
+					sha256: computeBriefHash(nextTitle, nextBody),
+					rev: nextRev,
+					original_author_id: prevBrief?.original_author_id || task.created_by_id,
+				} satisfies TaskBriefMeta;
+			}
+			const nextProv = buildUpdatedTaskProvenance(task, actor, {
+				hasFor,
+				nextFor: parsedFor,
+				hasNeeds,
+				nextNeeds,
+			});
+			if (nextProv) nextMeta.provenance = nextProv;
 			task.title = nextTitle;
 			task.body = nextBody;
-			task.meta = { ...task.meta, brief: nextBrief };
+			task.needs = nextNeeds;
+			task.meta = nextMeta;
 			task.updated_at = nowIso;
 			this.writeTasks(tasks);
 			return { ...task };
@@ -1633,15 +1699,100 @@ export class MarkdownBusStore implements BusStore {
 				},
 			});
 		} else {
+			const prov = extractTaskProvenance(updated.meta);
 			await this.appendEvent({
 				ts: nowIso,
 				type: "task.updated",
 				entityId: updated.id,
 				channel: updated.channel,
 				actor: me,
-				payload: { id: updated.id, title: updated.title, status: updated.status, rev: nextRev },
+				payload: {
+					id: updated.id,
+					title: updated.title,
+					status: updated.status,
+					rev: nextRev,
+					needs: updated.needs,
+					...(prov
+						? {
+								for: prov.for,
+								assigned_by: prov.assigned_by,
+								released_by: prov.released_by,
+								needs_by: prov.needs_by,
+							}
+						: {}),
+				},
 			});
 		}
+		return updated;
+	}
+
+	async assignTask(
+		id: number,
+		me: { id: string; name: string; host?: string | null; agent?: string | null },
+		options: AssignTaskOptions,
+	): Promise<TaskRow> {
+		const nowMs = options.nowMs ?? Date.now();
+		const nowIso = canonicalIso(nowMs);
+		const trust = inferTrustZone(me, localHost(), options.trust);
+		if (trust === "external_bridge" || trust === "untrusted") {
+			throw new BusError("permission_denied", `trust zone '${trust}' cannot assign tasks`);
+		}
+		const nextFor = normalizeAssignee(options.for);
+		const actor: ProvenanceActor = { id: me.id, name: me.name, trust, at: nowIso };
+		let released = false;
+		const updated = await withFileLock(this.tasksFile, () => {
+			const tasks = this.readTasks();
+			const task = tasks.find((t) => t.id === id);
+			if (!task) throw new BusError("task_not_found", `task #${id} not found`);
+			if (task.status === "completed" || task.status === "failed" || task.status === "cancelled" || task.status === "waiting_human") {
+				throw new BusError("invalid_state", `task #${id} cannot be assigned while ${task.status}`);
+			}
+			if (task.status === "claimed" && nextFor === null) {
+				if (task.claimed_by_id !== me.id && trust !== "human_supervisor") {
+					throw new BusError(
+						"permission_denied",
+						`task #${id} is claimed by ${task.claimed_by_name ?? task.claimed_by_id}; only owner or human_supervisor can return it to the pool`,
+					);
+				}
+				released = true;
+				task.status = "open";
+				task.claimed_by_id = null;
+				task.claimed_by_name = null;
+				task.lease_expires_at = null;
+				task.epoch += 1;
+				task.meta = { ...task.meta, provenance: buildReleasedTaskProvenance(task, actor) };
+				task.updated_at = nowIso;
+				this.writeTasks(tasks);
+				return { ...task };
+			}
+			const nextProv = buildUpdatedTaskProvenance(task, actor, {
+				hasFor: true,
+				nextFor,
+				hasNeeds: false,
+				nextNeeds: task.needs,
+			});
+			if (nextProv) task.meta = { ...task.meta, provenance: nextProv };
+			task.updated_at = nowIso;
+			this.writeTasks(tasks);
+			return { ...task };
+		});
+		const prov = extractTaskProvenance(updated.meta);
+		await this.appendEvent({
+			ts: nowIso,
+			type: released ? "task.released" : "task.updated",
+			entityId: updated.id,
+			channel: updated.channel,
+			actor: me,
+			payload: {
+				id: updated.id,
+				title: updated.title,
+				status: updated.status,
+				epoch: updated.epoch,
+				for: prov?.for ?? nextFor,
+				assigned_by: prov?.assigned_by ?? null,
+				released_by: prov?.released_by ?? null,
+			},
+		});
 		return updated;
 	}
 
@@ -1718,13 +1869,17 @@ export class MarkdownBusStore implements BusStore {
 		return all.filter((t) => taskMatchesFilter(t, byId, options, nowMs)).slice(0, limit);
 	}
 
-	async claimTask(me: { id: string; name: string }, options: ClaimTaskOptions = {}): Promise<TaskRow | null> {
+	async claimTask(
+		me: { id: string; name: string; host?: string | null; agent?: string | null },
+		options: ClaimTaskOptions = {},
+	): Promise<TaskRow | null> {
 		const leaseSec = clampLeaseSeconds(options.leaseSeconds);
 		const nowMs = options.nowMs ?? Date.now();
 		const nowIso = canonicalIso(nowMs);
 		const expiresIso = canonicalIso(nowMs + leaseSec * 1000);
 		const channelFilter = normalizeChannel(options.channel);
 		const labelsFilter = options.labels ? normalizeLabels(options.labels) : null;
+		const claimTrust = inferTrustZone(me, localHost(), options.trust);
 
 		const claimed = await withFileLock(this.tasksFile, () => {
 			const tasks = this.readTasks().sort((a, b) => a.id - b.id);
@@ -1755,12 +1910,19 @@ export class MarkdownBusStore implements BusStore {
 				if (eff !== "ready") {
 					throw new BusError("invalid_state", `task #${candidate.id} cannot be claimed in state ${eff}`);
 				}
+				if (!taskMatchesClaimTarget(candidate, me, { for: options.for })) {
+					if (!(options.force && claimTrust === "human_supervisor")) {
+						const assignedTo = extractTaskProvenance(candidate.meta)?.for ?? "another peer";
+						throw new BusError("permission_denied", `task #${candidate.id} is assigned to '${assignedTo}'`);
+					}
+				}
 			} else {
 				candidate = tasks.find(
 					(t) =>
 						taskEffectiveState(t, byId, nowMs) === "ready" &&
 						channelMatchesPrefix(t.channel, channelFilter) &&
-						labelsMatch(t.labels, labelsFilter),
+						labelsMatch(t.labels, labelsFilter) &&
+						taskMatchesClaimTarget(t, me, { for: options.for }),
 				);
 				if (!candidate) return null;
 			}
@@ -1914,14 +2076,22 @@ export class MarkdownBusStore implements BusStore {
 	async releaseTask(
 		id: number,
 		epoch: number,
-		me: { id: string; name: string },
+		me: { id: string; name: string; host?: string | null; agent?: string | null },
 		nowMs = Date.now(),
 	): Promise<TaskRow> {
+		let actorSnap: ProvenanceActor | null = null;
 		const updated = await this.updateClaimedTask(id, epoch, me, nowMs, (task, nowIso) => {
+			actorSnap = {
+				id: me.id,
+				name: me.name,
+				trust: inferTrustZone(me, localHost()),
+				at: nowIso,
+			};
 			task.status = "open";
 			task.claimed_by_id = null;
 			task.claimed_by_name = null;
 			task.lease_expires_at = null;
+			task.meta = { ...task.meta, provenance: buildReleasedTaskProvenance(task, actorSnap) };
 			task.updated_at = nowIso;
 		});
 		await this.appendEvent({
@@ -1930,7 +2100,15 @@ export class MarkdownBusStore implements BusStore {
 			entityId: updated.id,
 			channel: updated.channel,
 			actor: me,
-			payload: { id: updated.id, title: updated.title, status: "open", epoch: updated.epoch },
+			payload: {
+				id: updated.id,
+				title: updated.title,
+				status: "open",
+				epoch: updated.epoch,
+				for: null,
+				assigned_by: actorSnap,
+				released_by: actorSnap,
+			},
 		});
 		return updated;
 	}
@@ -2061,7 +2239,7 @@ export class MarkdownBusStore implements BusStore {
 
 	async rejectTask(
 		id: number,
-		me: { id: string; name: string; agent?: string | null },
+		me: { id: string; name: string; host?: string | null; agent?: string | null },
 		options: RejectTaskOptions = {},
 	): Promise<TaskRow> {
 		const nowMs = options.nowMs ?? Date.now();
@@ -2112,6 +2290,14 @@ export class MarkdownBusStore implements BusStore {
 			task.updated_at = nowIso;
 			const restoreOpen = reopen || Boolean(pendingEdit && pendingEdit.prev_status === "open" && !task.claimed_by_id);
 			if (restoreOpen) {
+				const actor: ProvenanceActor = {
+					id: me.id,
+					name: me.name,
+					trust: inferTrustZone(me, localHost()),
+					at: nowIso,
+				};
+				nextMeta.provenance = buildReleasedTaskProvenance(task, actor);
+				task.meta = nextMeta;
 				task.status = "open";
 				task.claimed_by_id = null;
 				task.claimed_by_name = null;

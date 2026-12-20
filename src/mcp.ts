@@ -75,7 +75,7 @@ const DEFAULT_PROTOCOL_VERSION = "2024-11-05";
 const SERVER_INFO = { name: "peer-bus", version: "1.7.2" };
 const SERVER_INSTRUCTIONS =
 	"You are connected to peer-bus, a shared message bus, live roster, and claimable task queue for coding agent sessions (Claude Code, Codex, Cursor, OpenCode, Antigravity/agy, VS Code, Claude Desktop, omp, Hermes, T3 Code). " +
-	"Use peer_sessions to see who is online, peer_label to advertise your task, subscribe to channels, or atomically CAS-update message labels (message_id + set/unset/if_match), peer_send/peer_ask (supporting '#channel', labels, structured JSON data <= 16 KB, reply_to threads, deliver_in_seconds, and bounded attachments) to coordinate, peer_receive (supporting channel/thread_id/labels/search/attachment_index) to read traffic, peer_tasks to create/claim/renew/hold/approve/reject/complete/fail shared tasks with leases, human approval gates, and dependencies, peer_schedule to create/list/cancel deferred messages, and peer_react for lightweight non-waking acknowledgments (ack, eyes, done, emoji) that do not wake idle peers. " +
+	"Use peer_sessions (with optional role/repo filters; shows active file locks), peer_label (advertise task label, set role/capabilities/seat profile, subscribe to channels, pin blackboard notes, or CAS-update message labels; board.author.* / author.* are author-locked), peer_send/peer_ask (address session, role:<role>, seat:<seat>, #channel, host:<host>, last, or all; supports labels including board.author.wake=none for non-waking mail, structured data <= 16 KB incl. handoff/v1, reply_to threads, deliver_in_seconds, and bounded attachments), peer_receive (channel/thread_id/labels/search/pinned_only/attachment_index), peer_tasks (create/update/assign/reserve/claim/renew/hold/approve/reject/complete/fail/stalled with leases, advisory file locks, human approval gates, and dependencies), peer_schedule (deferred messages), and peer_react (non-waking acks). " +
 	"Keep peer chatter terse; write peer_label, approval prompts, and needs_human asks in 1 plain-English line for a human supervisor. Never send secrets or credentials over the bus.";
 
 const TOOLS = [
@@ -259,6 +259,7 @@ const TOOLS = [
 					enum: [
 						"create",
 						"update",
+						"assign",
 						"reserve",
 						"list",
 						"get",
@@ -273,11 +274,19 @@ const TOOLS = [
 						"cancel",
 						"stalled",
 					],
-					description: "Task operation to perform ('reserve' claims leased path locks; 'update' edits title/body with BRIEF-EDIT-AUTOBLOCK; 'stalled' runs swarm stall watchdog)",
+					description: "Task operation to perform ('assign' sets target assignee or returns to open pool; 'reserve' claims leased path locks; 'update' edits title/body/needs/for with BRIEF-EDIT-AUTOBLOCK; 'stalled' runs swarm stall watchdog)",
 				},
-				id: { type: "number", description: "Task id (for get/claim/renew/complete/fail/release/hold/approve/reject/cancel)" },
-				title: { type: "string", description: "Short task title (for create/reserve)" },
-				body: { type: "string", description: "Detailed task description (for create/reserve)" },
+				id: { type: "number", description: "Task id (for get/update/assign/claim/renew/complete/fail/release/hold/approve/reject/cancel)" },
+				title: { type: "string", description: "Short task title (for create/update/reserve)" },
+				body: { type: "string", description: "Detailed task description (for create/update/reserve)" },
+				for: {
+					type: ["string", "null"],
+					description: "Target assignee/peer for create/update/assign/claim (null = open pool)",
+				},
+				pool: {
+					type: "boolean",
+					description: "When true on assign/update, returns the task to the open pool (for=null) and records assigned_by/released_by provenance",
+				},
 				channel: { type: "string", description: "Optional channel scope (for create/reserve/list/claim)" },
 				labels: {
 					type: "object",
@@ -287,7 +296,7 @@ const TOOLS = [
 				needs: {
 					type: "array",
 					items: { type: "number" },
-					description: "Prerequisite task ids that must complete first (for create)",
+					description: "Prerequisite task ids that must complete first (for create/update)",
 				},
 				paths: {
 					type: "array",
@@ -950,6 +959,7 @@ export function runMcpServer(argv: string[]): Promise<number> {
 							const needs = Array.isArray(args.needs) ? args.needs.map(Number) : undefined;
 							const titleStr = String(args.title ?? "");
 							const bodyStr = typeof args.body === "string" ? args.body : undefined;
+							const targetFor = typeof args.for === "string" ? args.for : null;
 							assertNoInlineSecrets({ title: titleStr, body: bodyStr, labels }, "peer_tasks create");
 							const task = await store.createTask(me, {
 								title: titleStr,
@@ -957,6 +967,7 @@ export function runMcpServer(argv: string[]): Promise<number> {
 								channel,
 								labels,
 								needs,
+								for: targetFor,
 								paths,
 								repo,
 								exclusive,
@@ -967,8 +978,22 @@ export function runMcpServer(argv: string[]): Promise<number> {
 							if (id === undefined) throw new BusError("validation_error", "update requires id");
 							const titleStr = typeof args.title === "string" ? args.title : undefined;
 							const bodyStr = typeof args.body === "string" ? args.body : undefined;
+							const needs = Array.isArray(args.needs) ? args.needs.map(Number) : undefined;
+							const targetFor =
+								args.pool === true
+									? null
+									: args.for === null
+										? null
+										: typeof args.for === "string"
+											? args.for
+											: undefined;
 							assertNoInlineSecrets({ title: titleStr, body: bodyStr }, "peer_tasks update");
-							const task = await store.updateTask(id, me, { title: titleStr, body: bodyStr });
+							const task = await store.updateTask(id, me, {
+								title: titleStr,
+								body: bodyStr,
+								needs,
+								for: targetFor,
+							});
 							if (task.status === "waiting_human") {
 								return {
 									content: [
@@ -980,6 +1005,33 @@ export function runMcpServer(argv: string[]): Promise<number> {
 								};
 							}
 							return { content: [{ type: "text", text: `updated #${task.id}: ${task.title}` }] };
+						}
+						case "assign": {
+							if (id === undefined) throw new BusError("validation_error", "assign requires id");
+							const targetFor =
+								args.pool === true
+									? null
+									: args.for === null
+										? null
+										: typeof args.for === "string"
+											? args.for
+											: undefined;
+							if (targetFor === undefined) {
+								throw new BusError("validation_error", "assign requires 'for' (string|null) or pool: true");
+							}
+							const task = await store.assignTask(id, me, { for: targetFor });
+							if (targetFor === null) leaseKeeper.untrack(task.id);
+							return {
+								content: [
+									{
+										type: "text",
+										text:
+											targetFor === null
+												? `returned #${task.id} to open pool: ${task.title}`
+												: `assigned #${task.id} to ${targetFor}: ${task.title}`,
+									},
+								],
+							};
 						}
 						case "reserve": {
 							if (!paths || paths.length === 0) {
@@ -1031,7 +1083,17 @@ export function runMcpServer(argv: string[]): Promise<number> {
 							return { content: [{ type: "text", text: formatTaskDetail(task, all) }] };
 						}
 						case "claim": {
-							const task = await store.claimTask(me, { id, channel, labels, leaseSeconds, paths, repo, exclusive });
+							const targetFor = typeof args.for === "string" ? args.for : undefined;
+							const task = await store.claimTask(me, {
+								id,
+								channel,
+								labels,
+								leaseSeconds,
+								paths,
+								repo,
+								exclusive,
+								for: targetFor,
+							});
 							if (!task) return { content: [{ type: "text", text: "peer-bus: no ready task available to claim" }] };
 							leaseKeeper.track(task.id, me, leaseSeconds);
 							await refreshLocalCache();

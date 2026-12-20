@@ -18,7 +18,8 @@ import {
 	checkLocalReservationCollision,
 	extractEditedPathsFromToolInput,
 } from "./reservations.ts";
-import { scanTextForInjection, wrapUntrustedPeerEnvelope } from "./security.ts";
+import { isWakeSuppressed, scanTextForInjection, wrapUntrustedPeerEnvelope } from "./security.ts";
+import { syncCrossMachineReservations, type ReservationSyncTracker } from "./wake-dispatch.ts";
 import {
 	drainSpoolMessages,
 	enqueueSpoolMessages,
@@ -191,7 +192,7 @@ export function codexSessionIdentity(
 function toCodexSpoolMessage(row: MessageRow, busId: string): SpoolMessage {
 	const request = row.kind === "ask" || row.kind === "steer";
 	const clipped = excerpt(row.text, request ? REQUEST_CHARS : EXCERPT_CHARS);
-	const loopGuard = row.meta?.loop_guard as { suppressWake?: boolean } | undefined;
+	const suppressed = isWakeSuppressed(row);
 	const prov = row.meta?.provenance as { trust?: string; sig_verified?: boolean } | undefined;
 	const sec = row.meta?.security as { injection_flagged?: boolean } | undefined;
 	return {
@@ -202,7 +203,7 @@ function toCodexSpoolMessage(row: MessageRow, busId: string): SpoolMessage {
 		channel: row.channel ?? null,
 		direct: row.to_id === busId,
 		reply_to: row.reply_to ?? null,
-		...(loopGuard?.suppressWake ? { suppress_wake: true } : {}),
+		...(suppressed ? { suppress_wake: true } : {}),
 		...(prov?.trust ? { trust: prov.trust } : {}),
 		...(prov?.sig_verified ? { sig: "verified" } : {}),
 		...(sec?.injection_flagged ? { injection_warning: true } : {}),
@@ -675,6 +676,7 @@ export async function runCodexWatch(options: RunCodexWatchOptions): Promise<numb
 		await store.initCursor(CODEX_READER, identity.id);
 		let lastBeat = Date.now();
 		let lastActivity = Date.now();
+		const resSyncTracker: ReservationSyncTracker = { lastSyncMs: 0 };
 
 		while (!stopping) {
 			if (parentPid && !pidAlive(parentPid)) break;
@@ -683,6 +685,7 @@ export async function runCodexWatch(options: RunCodexWatchOptions): Promise<numb
 			try {
 				const res = await codexWatchTick(store, identity, sessionId, stateDir, { tryQueue: supportsQueue });
 				if (res.steers > 0 || res.pending > 0) lastActivity = Date.now();
+				await syncCrossMachineReservations(store, stateDir, { tracker: resSyncTracker });
 			} catch {
 				// transient error; retry next tick
 			}

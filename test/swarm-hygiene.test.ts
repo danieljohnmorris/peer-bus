@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { shouldPushAgyMessage } from "../src/agy.ts";
 import { formatMessage } from "../src/format.ts";
 import { MarkdownBusStore } from "../src/store/md.ts";
+import { PostgresBusStore, type DbClient } from "../src/store/postgres.ts";
 import { SqliteBusStore } from "../src/store/sqlite.ts";
 import type { Identity, MessageRow, SessionRow, TaskRow } from "../src/store/types.ts";
 import {
@@ -162,6 +163,24 @@ describe("Shared CAS Blackboard pins survive prune across SQLite & Markdown", ()
 			}
 		});
 	}
+
+	it("PostgresBusStore protects pinned messages in pruneAll and filters pinnedOnly in recent()", async () => {
+		const queries: string[] = [];
+		const mockClient: DbClient = {
+			async begin(fn) {
+				return await fn(mockClient);
+			},
+			async unsafe<T = Record<string, unknown>>(sql: string): Promise<T[]> {
+				queries.push(sql.replace(/\s+/g, " ").trim());
+				return [] as T[];
+			},
+			async close() {},
+		};
+		const pg = new PostgresBusStore("postgres://mock/test", undefined, mockClient);
+		await pg.recent(BOB.id, 20, { pinnedOnly: true });
+		await pg.pruneAll(14);
+		expect(queries.some((q) => /delete from bus\.messages/i.test(q) && /labels->>'pin'/i.test(q))).toBe(true);
+	});
 });
 
 describe("Anti-chatter loop circuit-breaker", () => {

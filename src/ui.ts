@@ -21,6 +21,8 @@ import type { AddressInfo } from "node:net";
 import { INLINE_IMAGE_MIMES, sanitizeAttachmentName } from "./attachments.ts";
 import { sendNodeControl } from "./node.ts";
 import { extractNodeTelemetry, extractOffloadSpec } from "./node-spec.ts";
+import { buildReservationsBySession, extractTaskReservation } from "./reservations.ts";
+import { assertNoInlineSecrets } from "./security.ts";
 import {
 	BusError,
 	isLeaseActive,
@@ -33,6 +35,7 @@ import {
 	type MessageFilter,
 	type TaskFilterStatus,
 } from "./store/index.ts";
+import { inspectSwarmHealth, PIN_LABEL_KEY } from "./swarm.ts";
 import { readLocalSessionTranscript } from "./transcript.ts";
 import { APP_CSS, APP_JS, ICON_SVG, INDEX_HTML, MANIFEST_JSON } from "./ui-assets.ts";
 
@@ -228,11 +231,12 @@ async function computeSnapshot(
 		.filter(Boolean);
 	const labels = labelParams.length > 0 ? parseLabelPairs(labelParams) : undefined;
 	const search = url.searchParams.get("search")?.trim() || undefined;
+	const pinnedOnly = url.searchParams.get("pinned") === "1" || url.searchParams.get("pinned") === "true";
 	const taskStatus = (url.searchParams.get("task_status")?.trim() || "all") as TaskFilterStatus;
 	const rawLimit = Number(url.searchParams.get("limit") ?? 100);
 	const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(500, Math.round(rawLimit))) : 100;
 
-	const filter: MessageFilter = { channel, labels, search };
+	const filter: MessageFilter = { channel, labels, search, pinnedOnly: pinnedOnly || undefined };
 	const [stats, sessions, channels, messages, allTasks, scheduled, events, latestEventSeq] = await Promise.all([
 		store.stats(),
 		store.listSessions(100),
@@ -314,6 +318,7 @@ async function computeSnapshot(
 		channels,
 		messages,
 		tasks,
+		reservations: buildReservationsBySession(allTasks, nowMs),
 		scheduled,
 		reactions,
 		events,
@@ -529,8 +534,9 @@ export function createUiHandler(store: BusStore, options: UiServerOptions = {}):
 
 	const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
 		const method = (req.method ?? "GET").toUpperCase();
-		const allowedMethods = supervisor ? "GET, HEAD, POST" : "GET, HEAD";
-		const methodOk = method === "GET" || method === "HEAD" || (supervisor && method === "POST");
+		const allowedMethods = supervisor ? "GET, HEAD, POST, PATCH" : "GET, HEAD";
+		const methodOk =
+			method === "GET" || method === "HEAD" || (supervisor && (method === "POST" || method === "PATCH"));
 		if (!methodOk) {
 			sendResponse(res, 405, "application/json; charset=utf-8", JSON.stringify({ error: "Method Not Allowed" }), {
 				Allow: allowedMethods,
@@ -550,8 +556,8 @@ export function createUiHandler(store: BusStore, options: UiServerOptions = {}):
 		const tailscaleHost = extractTailscaleHost(hostHeader);
 
 		try {
-			// CSRF check for all POST routes (including /api/auth)
-			if (method === "POST") {
+			// CSRF check for all write routes (including /api/auth)
+			if (method === "POST" || method === "PATCH") {
 				const csrfErr = validateCsrfHeaders(req);
 				if (csrfErr) {
 					sendResponse(res, 403, "application/json; charset=utf-8", JSON.stringify({ error: csrfErr }));
@@ -667,6 +673,59 @@ export function createUiHandler(store: BusStore, options: UiServerOptions = {}):
 						200,
 						"application/json; charset=utf-8",
 						JSON.stringify(snap),
+						{ "Cache-Control": "no-store" },
+						headOnly,
+					);
+					return;
+				}
+				if (pathname === "/api/watchdog") {
+					const staleRaw = Number(url.searchParams.get("stale_ready") ?? 10);
+					const [sessions, tasks] = await Promise.all([
+						store.listSessions(200),
+						store.listTasks({ status: "all", limit: 500 }),
+					]);
+					const report = inspectSwarmHealth(sessions, tasks, {
+						staleReadyMinutes: Number.isFinite(staleRaw) ? staleRaw : 10,
+					});
+					sendResponse(
+						res,
+						200,
+						"application/json; charset=utf-8",
+						JSON.stringify(report),
+						{ "Cache-Control": "no-store" },
+						headOnly,
+					);
+					return;
+				}
+				if (pathname === "/api/pins") {
+					const channel = url.searchParams.get("channel")?.trim() || undefined;
+					const limitRaw = Number(url.searchParams.get("limit") ?? 50);
+					const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(200, Math.round(limitRaw))) : 50;
+					const messages = await store.listMessages(limit, { channel, pinnedOnly: true });
+					sendResponse(
+						res,
+						200,
+						"application/json; charset=utf-8",
+						JSON.stringify({ messages }),
+						{ "Cache-Control": "no-store" },
+						headOnly,
+					);
+					return;
+				}
+				if (pathname === "/api/reservations") {
+					const allTasks = await store.listTasks({ status: "all", limit: 500 });
+					const nowMs = Date.now();
+					const reservations = buildReservationsBySession(allTasks, nowMs);
+					const active = allTasks.filter(
+						(t) =>
+							Boolean(extractTaskReservation(t.meta)) &&
+							(t.status === "waiting_human" || isLeaseActive(t, nowMs)),
+					);
+					sendResponse(
+						res,
+						200,
+						"application/json; charset=utf-8",
+						JSON.stringify({ reservations, tasks: active }),
 						{ "Cache-Control": "no-store" },
 						headOnly,
 					);
@@ -813,8 +872,57 @@ export function createUiHandler(store: BusStore, options: UiServerOptions = {}):
 				return;
 			}
 
-			// Supervisor write API routes (method === "POST" && supervisor === true)
+			// Supervisor write API routes (method === "POST" | "PATCH" && supervisor === true)
 			const body = await readJsonBody(req);
+
+			const taskPatchMatch = method === "PATCH" ? /^\/api\/tasks\/([^/]+)$/.exec(pathname) : null;
+			if (taskPatchMatch) {
+				const rawId = taskPatchMatch[1]!;
+				if (!/^\d+$/.test(rawId)) throw new BusError("validation_error", "invalid task id");
+				const id = Number(rawId);
+				const title = typeof body.title === "string" ? body.title : undefined;
+				const taskBody = typeof body.body === "string" ? body.body : undefined;
+				const needs = Array.isArray(body.needs) ? body.needs.map(Number) : undefined;
+				const targetFor =
+					body.pool === true ? null : body.for === null ? null : typeof body.for === "string" ? body.for : undefined;
+				assertNoInlineSecrets({ title, body: taskBody }, `PATCH /api/tasks/${id}`);
+				const task = await store.updateTask(
+					id,
+					{ ...actor, agent: "supervisor-ui" },
+					{ title, body: taskBody, needs, for: targetFor },
+				);
+				notifyMutation();
+				sendResponse(
+					res,
+					200,
+					"application/json; charset=utf-8",
+					JSON.stringify({ ok: true, task }),
+					{ "Cache-Control": "no-store" },
+				);
+				return;
+			}
+
+			const pinMatch = method === "POST" ? /^\/api\/messages\/([^/]+)\/pin$/.exec(pathname) : null;
+			if (pinMatch) {
+				const rawId = pinMatch[1]!;
+				if (!/^\d+$/.test(rawId)) throw new BusError("validation_error", "invalid message id");
+				const id = Number(rawId);
+				const rawPin = body.pin;
+				const unpin = rawPin === false;
+				const pinVal = typeof rawPin === "string" && rawPin.trim() ? rawPin.trim() : "true";
+				const updated = await store.updateMessageLabels(id, actor, {
+					...(unpin ? { unset: [PIN_LABEL_KEY] } : { set: { [PIN_LABEL_KEY]: pinVal } }),
+				});
+				notifyMutation();
+				sendResponse(
+					res,
+					200,
+					"application/json; charset=utf-8",
+					JSON.stringify({ ok: true, message: updated }),
+					{ "Cache-Control": "no-store" },
+				);
+				return;
+			}
 
 			if (pathname === "/api/send") {
 				const to = typeof body.to === "string" ? body.to.trim() : "";
