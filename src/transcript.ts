@@ -63,6 +63,18 @@ export interface TranscriptPreview {
 	turn_count_hint: number;
 }
 
+export interface TranscriptSessionInput {
+	id: string;
+	host: string;
+	agent?: string | null;
+	cwd?: string | null;
+	status?: string | null;
+	age_seconds?: number | null;
+	started_at?: string | null;
+	last_seen?: string | null;
+	meta?: Record<string, unknown> | null;
+}
+
 export interface ReadTranscriptOptions {
 	localHost: string;
 	limit?: number;
@@ -827,17 +839,164 @@ function findCodexTranscript(home: string, sessionId: string): { path: string; r
 	return null;
 }
 
+const RECOGNIZED_CONTENT_BLOCK_TYPES = new Set([
+	"text",
+	"thinking",
+	"reasoning",
+	"thought",
+	"tool_use",
+	"toolCall",
+	"tool_result",
+	"toolResult",
+	"image",
+	"input_text",
+	"output_text",
+]);
+
+function isRecognizedContentBlock(val: unknown): val is Record<string, unknown> {
+	if (!val || typeof val !== "object" || Array.isArray(val)) return false;
+	const rec = val as Record<string, unknown>;
+	return typeof rec.type === "string" && RECOGNIZED_CONTENT_BLOCK_TYPES.has(rec.type);
+}
+
+function normalizeFsPath(raw: string | null | undefined): string {
+	if (!raw || typeof raw !== "string") return "";
+	const trimmed = raw.trim();
+	if (!trimmed) return "";
+	let candidate = trimmed;
+	try {
+		if (existsSync(trimmed)) candidate = realpathSync(trimmed);
+	} catch {
+		// keep raw path if not resolvable
+	}
+	return candidate.replace(/\\/g, "/").replace(/\/+$/, "");
+}
+
+function parseIsoMs(val: string | number | null | undefined): number {
+	if (typeof val === "number" && Number.isFinite(val) && val > 0) {
+		return val < 1e12 ? val * 1000 : val;
+	}
+	if (typeof val === "string" && val.trim()) {
+		const ms = Date.parse(val);
+		if (Number.isFinite(ms)) return ms;
+	}
+	return 0;
+}
+
+function extractNativeIdFromMeta(meta: Record<string, unknown> | null | undefined, keys: string[]): string | null {
+	if (!meta || typeof meta !== "object") return null;
+	for (const k of keys) {
+		const val = meta[k];
+		if (typeof val === "string") {
+			const trimmed = val.trim();
+			if (SAFE_COMPONENT_RE.test(trimmed) && !trimmed.includes("..")) return trimmed;
+		}
+	}
+	return null;
+}
+
+function pickBestCandidateByTime<T extends { createdMs: number; updatedMs: number }>(
+	candidates: T[],
+	session: TranscriptSessionInput,
+): T | null {
+	if (candidates.length === 0) return null;
+	const startMs = parseIsoMs(session.started_at);
+	const lastMs = parseIsoMs(session.last_seen);
+	const refMs = lastMs || startMs;
+	const ranked = [...candidates].sort((a, b) => {
+		const aEnd = a.updatedMs || a.createdMs;
+		const bEnd = b.updatedMs || b.createdMs;
+		if (startMs > 0 && lastMs > 0) {
+			const aOverlaps = aEnd >= startMs - 120_000 && (a.createdMs || aEnd) <= lastMs + 120_000;
+			const bOverlaps = bEnd >= startMs - 120_000 && (b.createdMs || bEnd) <= lastMs + 120_000;
+			if (aOverlaps !== bOverlaps) return aOverlaps ? -1 : 1;
+		}
+		if (refMs > 0 && aEnd > 0 && bEnd > 0) {
+			const aDiff = Math.abs(aEnd - refMs);
+			const bDiff = Math.abs(bEnd - refMs);
+			if (aDiff !== bDiff) return aDiff - bDiff;
+		}
+		return bEnd - aEnd;
+	});
+	return ranked[0] ?? null;
+}
+
+function resolveOpenCodeSessionIdsFromStorage(home: string, session: TranscriptSessionInput): string[] {
+	const out: string[] = [];
+	const pushId = (id: string | null) => {
+		if (id && SAFE_COMPONENT_RE.test(id) && !id.includes("..") && !out.includes(id)) {
+			out.push(id);
+		}
+	};
+
+	pushId(extractNativeIdFromMeta(session.meta, ["opencode_session_id", "native_session_id", "session_id"]));
+	const stripped = session.id.startsWith("opencode:") ? session.id.slice(9) : session.id;
+	pushId(stripped);
+
+	// Standard MCP registration uses `opencode:<host>:<pid>:<tag>` — resolve native `ses_*` via exact `cwd` match
+	const targetCwd = normalizeFsPath(session.cwd);
+	if (!targetCwd) return out;
+
+	const sessionRoot = join(home, ".local", "share", "opencode", "storage", "session");
+	if (!existsSync(sessionRoot)) return out;
+
+	const matches: Array<{ id: string; createdMs: number; updatedMs: number }> = [];
+	try {
+		const projDirs = readdirSync(sessionRoot, { withFileTypes: true })
+			.filter((d) => d.isDirectory() && !d.isSymbolicLink())
+			.slice(0, 40);
+		let scannedFiles = 0;
+		for (const pd of projDirs) {
+			if (scannedFiles >= 120) break;
+			const pDir = join(sessionRoot, pd.name);
+			if (!isPathInsideRoot(pDir, sessionRoot, true)) continue;
+			let files: string[];
+			try {
+				files = readdirSync(pDir)
+					.filter((f) => f.endsWith(".json"))
+					.sort()
+					.reverse();
+			} catch {
+				continue;
+			}
+			for (const f of files) {
+				if (++scannedFiles > 120) break;
+				const rec = readBoundedJsonFile(join(pDir, f), pDir, 32 * 1024);
+				if (!rec) continue;
+				const dirRaw = typeof rec.directory === "string" ? rec.directory : typeof rec.cwd === "string" ? rec.cwd : "";
+				if (!dirRaw || normalizeFsPath(dirRaw) !== targetCwd) continue;
+				const id = typeof rec.id === "string" ? rec.id.trim() : f.slice(0, -5);
+				if (!SAFE_COMPONENT_RE.test(id) || id.includes("..")) continue;
+				const timeObj = rec.time && typeof rec.time === "object" ? (rec.time as Record<string, unknown>) : null;
+				matches.push({
+					id,
+					createdMs: parseIsoMs(timeObj?.created as number | string | undefined),
+					updatedMs: parseIsoMs((timeObj?.updated ?? timeObj?.created) as number | string | undefined),
+				});
+			}
+		}
+	} catch {
+		return out;
+	}
+
+	const best = pickBestCandidateByTime(matches, session);
+	if (best) pushId(best.id);
+	return out;
+}
+
 function findOpenCodeStorageDir(
 	home: string,
-	sessionId: string,
+	session: TranscriptSessionInput,
 ): { msgDir: string; partRoot: string; cleanId: string } | null {
-	const cleanId = sessionId.startsWith("opencode:") ? sessionId.slice(9) : sessionId;
-	if (!SAFE_COMPONENT_RE.test(cleanId) || cleanId.includes("..")) return null;
 	const storageRoot = join(home, ".local", "share", "opencode", "storage");
 	const msgRoot = join(storageRoot, "message");
-	const msgDir = join(msgRoot, cleanId);
-	if (!isPathInsideRoot(msgDir, msgRoot, true)) return null;
-	return { msgDir, partRoot: join(storageRoot, "part"), cleanId };
+	for (const candidateId of resolveOpenCodeSessionIdsFromStorage(home, session)) {
+		const msgDir = join(msgRoot, candidateId);
+		if (isPathInsideRoot(msgDir, msgRoot, true)) {
+			return { msgDir, partRoot: join(storageRoot, "part"), cleanId: candidateId };
+		}
+	}
+	return null;
 }
 
 function toIsoTs(val: unknown): string | null {
@@ -856,25 +1015,26 @@ function toIsoTs(val: unknown): string | null {
 function readOpenCodeStorageTurns(
 	loc: { msgDir: string; partRoot: string },
 	maxMsgs: number,
-): { turns: TranscriptTurn[]; truncated: boolean; latestPartDir?: string } {
+): { turns: TranscriptTurn[]; truncated: boolean; statTargets: string[] } {
 	let files: string[];
 	try {
 		files = readdirSync(loc.msgDir)
 			.filter((f) => f.endsWith(".json"))
 			.sort();
 	} catch {
-		return { turns: [], truncated: false };
+		return { turns: [], truncated: false, statTargets: [loc.msgDir] };
 	}
-	if (files.length === 0) return { turns: [], truncated: false };
+	if (files.length === 0) return { turns: [], truncated: false, statTargets: [loc.msgDir] };
 
 	// Cap synchronous file reads to a bounded tail window (filenames are monotonic `msg_*`)
 	const scanCap = Math.max(maxMsgs * 3, 60);
 	const filesTruncated = files.length > scanCap;
 	const candidateFiles = filesTruncated ? files.slice(files.length - scanCap) : files;
 
-	const msgs: Array<{ id: string; role: TranscriptRole; created: number; ts: string | null }> = [];
+	const msgs: Array<{ id: string; filePath: string; role: TranscriptRole; created: number; ts: string | null }> = [];
 	for (const f of candidateFiles) {
-		const raw = readBoundedJsonFile(join(loc.msgDir, f), loc.msgDir, MAX_OPENCODE_MSG_BYTES);
+		const filePath = join(loc.msgDir, f);
+		const raw = readBoundedJsonFile(filePath, loc.msgDir, MAX_OPENCODE_MSG_BYTES);
 		if (!raw) continue;
 		const role = raw.role;
 		if (role !== "user" && role !== "assistant") continue;
@@ -883,20 +1043,24 @@ function readOpenCodeStorageTurns(
 		if (!SAFE_COMPONENT_RE.test(rawId) || rawId.includes("..")) continue;
 		const timeObj = raw.time && typeof raw.time === "object" ? (raw.time as Record<string, unknown>) : null;
 		const created = typeof timeObj?.created === "number" ? timeObj.created : 0;
-		msgs.push({ id: rawId, role, created, ts: toIsoTs(timeObj?.created ?? raw.created_at) });
+		msgs.push({ id: rawId, filePath, role, created, ts: toIsoTs(timeObj?.created ?? raw.created_at) });
 	}
 	msgs.sort((a, b) => a.created - b.created || a.id.localeCompare(b.id));
 	const truncated = filesTruncated || msgs.length > maxMsgs;
 	const windowMsgs = msgs.length > maxMsgs ? msgs.slice(msgs.length - maxMsgs) : msgs;
 
 	const turns: InternalTurn[] = [];
-	let latestPartDir: string | undefined;
-	for (const m of windowMsgs) {
+	const trackedStatSet = new Set<string>([loc.msgDir]);
+	const recentMsgStart = Math.max(0, windowMsgs.length - 2);
+	for (let mi = 0; mi < windowMsgs.length; mi++) {
+		const m = windowMsgs[mi]!;
+		const trackFiles = mi >= recentMsgStart;
+		if (trackFiles) trackedStatSet.add(m.filePath);
 		const pDir = join(loc.partRoot, m.id);
 		const texts: string[] = [];
 		const toolCalls: TranscriptToolCall[] = [];
 		if (isPathInsideRoot(pDir, loc.partRoot, true)) {
-			latestPartDir = pDir;
+			if (trackFiles) trackedStatSet.add(pDir);
 			let pFiles: string[];
 			try {
 				pFiles = readdirSync(pDir)
@@ -907,7 +1071,10 @@ function readOpenCodeStorageTurns(
 				pFiles = [];
 			}
 			for (const pf of pFiles) {
-				const part = readBoundedJsonFile(join(pDir, pf), pDir, MAX_OPENCODE_PART_BYTES);
+				const partPath = join(pDir, pf);
+				// Track individual part files for the newest messages so in-place part rewrites bust cache!
+				if (trackFiles && trackedStatSet.size < 20) trackedStatSet.add(partPath);
+				const part = readBoundedJsonFile(partPath, pDir, MAX_OPENCODE_PART_BYTES);
 				if (!part) continue;
 				if (part.type === "text" && typeof part.text === "string" && part.text.trim()) {
 					texts.push(part.text.trim());
@@ -931,67 +1098,122 @@ function readOpenCodeStorageTurns(
 		if (!text && toolCalls.length === 0) continue;
 		turns.push(makeInternalTurn(m.role, m.ts, text, toolCalls));
 	}
-	return { turns: mergeAdjacentAssistantTurns(turns), truncated, latestPartDir };
+	return { turns: mergeAdjacentAssistantTurns(turns), truncated, statTargets: [...trackedStatSet] };
 }
 
 function readOpenCodeSqliteTurns(
 	home: string,
-	sessionId: string,
+	session: TranscriptSessionInput,
 	maxMsgs: number,
 ): { turns: TranscriptTurn[]; truncated: boolean; dbPath: string } | null {
-	const cleanId = sessionId.startsWith("opencode:") ? sessionId.slice(9) : sessionId;
-	if (!SAFE_COMPONENT_RE.test(cleanId) || cleanId.includes("..")) return null;
 	const root = join(home, ".local", "share", "opencode");
 	const dbPath = join(root, "opencode.db");
 	const db = openSqliteReadOnly(dbPath, root);
 	if (!db) return null;
 	try {
-		const msgRows = db
-			.prepare("SELECT id, data, time_created FROM message WHERE session_id = ? ORDER BY time_created DESC LIMIT ?")
-			.all(cleanId, maxMsgs + 1);
-		if (msgRows.length === 0) return null;
-		const truncated = msgRows.length > maxMsgs;
-		const recent = (truncated ? msgRows.slice(0, maxMsgs) : msgRows).reverse();
+		const candidateIds: string[] = [];
+		const pushId = (id: string | null) => {
+			if (id && SAFE_COMPONENT_RE.test(id) && !id.includes("..") && !candidateIds.includes(id)) {
+				candidateIds.push(id);
+			}
+		};
+		pushId(extractNativeIdFromMeta(session.meta, ["opencode_session_id", "native_session_id", "session_id"]));
+		const stripped = session.id.startsWith("opencode:") ? session.id.slice(9) : session.id;
+		pushId(stripped);
 
-		const turns: InternalTurn[] = [];
-		const partStmt = db.prepare("SELECT data FROM part WHERE message_id = ? ORDER BY id ASC LIMIT ?");
-		for (const row of recent) {
-			const msgId = typeof row.id === "string" ? row.id : "";
-			let msgData: Record<string, unknown> = {};
-			if (typeof row.data === "string") {
-				try {
-					msgData = JSON.parse(row.data) as Record<string, unknown>;
-				} catch {
-					continue;
-				}
-			}
-			const role = msgData.role;
-			if (role !== "user" && role !== "assistant") continue;
-			const texts: string[] = [];
-			const toolCalls: TranscriptToolCall[] = [];
-			for (const pr of partStmt.all(msgId, MAX_OPENCODE_PARTS_PER_MSG)) {
-				if (typeof pr.data !== "string" || pr.data.length > MAX_OPENCODE_PART_BYTES) continue;
-				try {
-					const part = JSON.parse(pr.data) as Record<string, unknown>;
-					if (part.type === "text" && typeof part.text === "string" && part.text.trim()) {
-						texts.push(part.text.trim());
-					} else if (part.type === "tool" && typeof part.tool === "string") {
-						const stateObj =
-							part.state && typeof part.state === "object" ? (part.state as Record<string, unknown>) : null;
-						const stRaw = typeof stateObj?.status === "string" ? stateObj.status.toLowerCase() : "";
-						const status: TranscriptToolStatus | undefined =
-							stRaw === "completed" ? "ok" : stRaw === "error" || stRaw === "failed" ? "error" : undefined;
-						toolCalls.push(summarizeToolCall(part.tool, stateObj?.input, status));
+		// Fallback for standard MCP IDs (`opencode:<host>:<pid>:<tag>`): resolve via `session` table matching exact `cwd`
+		const targetCwd = normalizeFsPath(session.cwd);
+		if (targetCwd) {
+			try {
+				const tables = db
+					.prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+					.all()
+					.map((r) => String(r.name ?? ""));
+				if (tables.includes("session")) {
+					const sCols = db
+						.prepare("PRAGMA table_info(session)")
+						.all()
+						.map((r) => String(r.name ?? ""));
+					const dirCol = sCols.includes("directory") ? "directory" : sCols.includes("cwd") ? "cwd" : null;
+					if (dirCol && sCols.includes("id")) {
+						const orderCol = sCols.includes("time_updated")
+							? "time_updated"
+							: sCols.includes("time_created")
+								? "time_created"
+								: "rowid";
+						const sRows = db
+							.prepare(
+								`SELECT id, ${dirCol} AS dir${sCols.includes("time_created") ? ", time_created" : ""}${sCols.includes("time_updated") ? ", time_updated" : ""} FROM session ORDER BY ${orderCol} DESC LIMIT 40`,
+							)
+							.all();
+						const matches: Array<{ id: string; createdMs: number; updatedMs: number }> = [];
+						for (const r of sRows) {
+							if (typeof r.id !== "string" || typeof r.dir !== "string") continue;
+							if (normalizeFsPath(r.dir) !== targetCwd) continue;
+							matches.push({
+								id: r.id.trim(),
+								createdMs: parseIsoMs(r.time_created as number | string | undefined),
+								updatedMs: parseIsoMs((r.time_updated ?? r.time_created) as number | string | undefined),
+							});
+						}
+						const best = pickBestCandidateByTime(matches, session);
+						if (best) pushId(best.id);
 					}
-				} catch {
-					// skip
 				}
+			} catch {
+				// ignore schema variations
 			}
-			const text = cleanHarnessText(texts.join("\n\n"), role);
-			if (!text && toolCalls.length === 0) continue;
-			turns.push(makeInternalTurn(role, toIsoTs(row.time_created), text, toolCalls));
 		}
-		return { turns: mergeAdjacentAssistantTurns(turns), truncated, dbPath };
+
+		for (const cleanId of candidateIds) {
+			const msgRows = db
+				.prepare("SELECT id, data, time_created FROM message WHERE session_id = ? ORDER BY time_created DESC LIMIT ?")
+				.all(cleanId, maxMsgs + 1);
+			if (msgRows.length === 0) continue;
+			const truncated = msgRows.length > maxMsgs;
+			const recent = (truncated ? msgRows.slice(0, maxMsgs) : msgRows).reverse();
+
+			const turns: InternalTurn[] = [];
+			const partStmt = db.prepare("SELECT data FROM part WHERE message_id = ? ORDER BY id ASC LIMIT ?");
+			for (const row of recent) {
+				const msgId = typeof row.id === "string" ? row.id : "";
+				let msgData: Record<string, unknown> = {};
+				if (typeof row.data === "string") {
+					try {
+						msgData = JSON.parse(row.data) as Record<string, unknown>;
+					} catch {
+						continue;
+					}
+				}
+				const role = msgData.role;
+				if (role !== "user" && role !== "assistant") continue;
+				const texts: string[] = [];
+				const toolCalls: TranscriptToolCall[] = [];
+				for (const pr of partStmt.all(msgId, MAX_OPENCODE_PARTS_PER_MSG)) {
+					if (typeof pr.data !== "string" || pr.data.length > MAX_OPENCODE_PART_BYTES) continue;
+					try {
+						const part = JSON.parse(pr.data) as Record<string, unknown>;
+						if (part.type === "text" && typeof part.text === "string" && part.text.trim()) {
+							texts.push(part.text.trim());
+						} else if (part.type === "tool" && typeof part.tool === "string") {
+							const stateObj =
+								part.state && typeof part.state === "object" ? (part.state as Record<string, unknown>) : null;
+							const stRaw = typeof stateObj?.status === "string" ? stateObj.status.toLowerCase() : "";
+							const status: TranscriptToolStatus | undefined =
+								stRaw === "completed" ? "ok" : stRaw === "error" || stRaw === "failed" ? "error" : undefined;
+							toolCalls.push(summarizeToolCall(part.tool, stateObj?.input, status));
+						}
+					} catch {
+						// skip
+					}
+				}
+				const text = cleanHarnessText(texts.join("\n\n"), role);
+				if (!text && toolCalls.length === 0) continue;
+				turns.push(makeInternalTurn(role, toIsoTs(row.time_created), text, toolCalls));
+			}
+			return { turns: mergeAdjacentAssistantTurns(turns), truncated, dbPath };
+		}
+		return null;
 	} catch {
 		return null;
 	} finally {
@@ -1003,15 +1225,106 @@ function readOpenCodeSqliteTurns(
 	}
 }
 
+function resolveT3CodeThreadIds(
+	db: SqliteRoDb,
+	tables: string[],
+	session: TranscriptSessionInput,
+): string[] {
+	const out: string[] = [];
+	const pushId = (id: string | null) => {
+		if (id && SAFE_COMPONENT_RE.test(id) && !id.includes("..") && !out.includes(id)) {
+			out.push(id);
+		}
+	};
+
+	pushId(extractNativeIdFromMeta(session.meta, ["thread_id", "t3_thread_id", "native_session_id", "session_id"]));
+	const stripped = session.id.startsWith("t3-code:") ? session.id.slice(8) : session.id;
+	pushId(stripped);
+
+	// Standard MCP registration uses `t3-code:<host>:<pid>:<tag>` — resolve native thread ID via exact `cwd`
+	const targetCwd = normalizeFsPath(session.cwd);
+	if (!targetCwd) return out;
+
+	const projectCwdById = new Map<string, string>();
+	for (const projTbl of ["projection_projects", "projects"].filter((t) => tables.includes(t))) {
+		try {
+			const cols = db
+				.prepare(`PRAGMA table_info(${projTbl})`)
+				.all()
+				.map((r) => String(r.name ?? ""));
+			const pidCol = cols.includes("project_id") ? "project_id" : cols.includes("id") ? "id" : null;
+			const pathCol =
+				cols.find((c) => ["workspace_root", "workspace_path", "path", "cwd", "directory"].includes(c)) ?? null;
+			if (!pidCol || !pathCol) continue;
+			for (const r of db.prepare(`SELECT ${pidCol} AS pid, ${pathCol} AS p FROM ${projTbl} LIMIT 100`).all()) {
+				if (typeof r.pid === "string" && typeof r.p === "string") {
+					projectCwdById.set(r.pid, normalizeFsPath(r.p));
+				}
+			}
+		} catch {
+			// ignore
+		}
+	}
+
+	const matches: Array<{ id: string; createdMs: number; updatedMs: number }> = [];
+	for (const thrTbl of ["projection_threads", "threads"].filter((t) => tables.includes(t))) {
+		try {
+			const cols = db
+				.prepare(`PRAGMA table_info(${thrTbl})`)
+				.all()
+				.map((r) => String(r.name ?? ""));
+			const idCol = cols.includes("thread_id") ? "thread_id" : cols.includes("id") ? "id" : null;
+			if (!idCol) continue;
+			const pathCols = cols.filter((c) =>
+				["worktree_path", "workspace_path", "workspace_root", "cwd", "directory", "path"].includes(c),
+			);
+			const projCol = cols.includes("project_id") ? "project_id" : null;
+			if (pathCols.length === 0 && (!projCol || projectCwdById.size === 0)) continue;
+			const createdCol = cols.includes("created_at") ? "created_at" : null;
+			const updatedCol = cols.includes("updated_at") ? "updated_at" : createdCol;
+			const selectCols = [
+				`${idCol} AS tid`,
+				...pathCols,
+				...(projCol ? [projCol] : []),
+				...(createdCol ? [`${createdCol} AS c_at`] : []),
+				...(updatedCol ? [`${updatedCol} AS u_at`] : []),
+			];
+			const orderCol = updatedCol ?? "rowid";
+			const rows = db.prepare(`SELECT ${selectCols.join(", ")} FROM ${thrTbl} ORDER BY ${orderCol} DESC LIMIT 60`).all();
+			for (const r of rows) {
+				if (typeof r.tid !== "string") continue;
+				const directHit = pathCols.some((c) => typeof r[c] === "string" && normalizeFsPath(String(r[c])) === targetCwd);
+				const projHit =
+					!directHit &&
+					projCol &&
+					typeof r[projCol] === "string" &&
+					projectCwdById.get(String(r[projCol])) === targetCwd;
+				if (!directHit && !projHit) continue;
+				matches.push({
+					id: r.tid.trim(),
+					createdMs: parseIsoMs(r.c_at as string | number | undefined),
+					updatedMs: parseIsoMs((r.u_at ?? r.c_at) as string | number | undefined),
+				});
+			}
+		} catch {
+			// ignore
+		}
+	}
+
+	const best = pickBestCandidateByTime(matches, session);
+	if (best) pushId(best.id);
+	return out;
+}
+
 function readT3CodeSqliteTurns(
 	t3Home: string,
-	sessionId: string,
+	session: TranscriptSessionInput,
 	maxMsgs: number,
 ): { turns: TranscriptTurn[]; truncated: boolean; dbPath: string } | null {
-	const cleanId = sessionId.startsWith("t3-code:") ? sessionId.slice(8) : sessionId;
-	if (!SAFE_COMPONENT_RE.test(cleanId) || cleanId.includes("..")) return null;
 	const root = join(t3Home, "userdata");
-	const dbPath = join(root, "statev2.sqlite");
+	const dbCandidates = [join(root, "statev2.sqlite"), join(root, "state.sqlite")];
+	const dbPath = dbCandidates.find((p) => existsSync(p));
+	if (!dbPath) return null;
 	const db = openSqliteReadOnly(dbPath, root);
 	if (!db) return null;
 	try {
@@ -1019,76 +1332,96 @@ function readT3CodeSqliteTurns(
 			.prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
 			.all()
 			.map((r) => String(r.name ?? ""));
+		const threadIds = resolveT3CodeThreadIds(db, tables, session);
+		if (threadIds.length === 0) return null;
+
 		const candidateTables = ["projection_thread_messages", "thread_messages", "messages"].filter((t) =>
 			tables.includes(t),
 		);
-		for (const tbl of candidateTables) {
-			const cols = db
-				.prepare(`PRAGMA table_info(${tbl})`)
-				.all()
-				.map((r) => String(r.name ?? ""));
-			const idCol = cols.includes("thread_id") ? "thread_id" : cols.includes("session_id") ? "session_id" : null;
-			const roleCol = cols.includes("role") ? "role" : null;
-			const textCol = cols.includes("text") ? "text" : cols.includes("content") ? "content" : null;
-			const tsCol = cols.includes("created_at")
-				? "created_at"
-				: cols.includes("timestamp")
-					? "timestamp"
-					: cols.includes("updated_at")
-						? "updated_at"
-						: null;
-			if (!idCol || !roleCol || !textCol) continue;
+		for (const cleanId of threadIds) {
+			for (const tbl of candidateTables) {
+				const cols = db
+					.prepare(`PRAGMA table_info(${tbl})`)
+					.all()
+					.map((r) => String(r.name ?? ""));
+				const idCol = cols.includes("thread_id") ? "thread_id" : cols.includes("session_id") ? "session_id" : null;
+				const roleCol = cols.includes("role") ? "role" : null;
+				const textCol = cols.includes("text") ? "text" : cols.includes("content") ? "content" : null;
+				const tsCol = cols.includes("created_at")
+					? "created_at"
+					: cols.includes("timestamp")
+						? "timestamp"
+						: cols.includes("updated_at")
+							? "updated_at"
+							: null;
+				if (!idCol || !roleCol || !textCol) continue;
 
-			const orderCol = tsCol ?? "rowid";
-			const rows = db
-				.prepare(
-					`SELECT ${roleCol} AS role, ${textCol} AS content${tsCol ? `, ${tsCol} AS ts` : ""} FROM ${tbl} WHERE ${idCol} = ? ORDER BY ${orderCol} DESC LIMIT ?`,
-				)
-				.all(cleanId, maxMsgs + 1);
-			if (rows.length === 0) continue;
+				const orderCol = tsCol ?? "rowid";
+				const rows = db
+					.prepare(
+						`SELECT ${roleCol} AS role, ${textCol} AS content${tsCol ? `, ${tsCol} AS ts` : ""} FROM ${tbl} WHERE ${idCol} = ? ORDER BY ${orderCol} DESC LIMIT ?`,
+					)
+					.all(cleanId, maxMsgs + 1);
+				if (rows.length === 0) continue;
 
-			const truncated = rows.length > maxMsgs;
-			const ordered = (truncated ? rows.slice(0, maxMsgs) : rows).reverse();
-			const turns: InternalTurn[] = [];
-			for (const r of ordered) {
-				const roleRaw = String(r.role ?? "").toLowerCase();
-				const role: TranscriptRole | null =
-					roleRaw === "user" ? "user" : roleRaw === "assistant" ? "assistant" : null;
-				if (!role) continue;
-				let textRaw = "";
-				const toolCalls: TranscriptToolCall[] = [];
-				if (typeof r.content === "string") {
-					const trimmed = r.content.trim();
-					if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
-						try {
-							const parsed = JSON.parse(trimmed);
-							if (Array.isArray(parsed)) {
-								// Content-block array: never fall back to raw JSON (prevents leaking thinking/tool_result blocks)
-								const extracted = extractOmpOrClaudeContent(parsed, new Map());
-								textRaw = extracted.text;
-								toolCalls.push(...extracted.toolCalls);
-							} else if (parsed && typeof parsed === "object") {
-								const obj = parsed as Record<string, unknown>;
-								if (typeof obj.text === "string" && obj.type !== "thinking" && obj.type !== "reasoning") {
-									textRaw = obj.text;
-								} else if (Array.isArray(obj.content)) {
-									const extracted = extractOmpOrClaudeContent(obj.content, new Map());
+				const truncated = rows.length > maxMsgs;
+				const ordered = (truncated ? rows.slice(0, maxMsgs) : rows).reverse();
+				const turns: InternalTurn[] = [];
+				for (const r of ordered) {
+					const roleRaw = String(r.role ?? "").toLowerCase();
+					const role: TranscriptRole | null =
+						roleRaw === "user" ? "user" : roleRaw === "assistant" ? "assistant" : null;
+					if (!role) continue;
+					let textRaw = "";
+					const toolCalls: TranscriptToolCall[] = [];
+					if (typeof r.content === "string") {
+						const trimmed = r.content.trim();
+						if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
+							try {
+								const parsed = JSON.parse(trimmed);
+								if (Array.isArray(parsed) && parsed.length > 0 && parsed.every(isRecognizedContentBlock)) {
+									// Recognized LLM content-block array: never fall back to raw JSON (excludes thinking/tool_result blocks)
+									const extracted = extractOmpOrClaudeContent(parsed, new Map());
 									textRaw = extracted.text;
 									toolCalls.push(...extracted.toolCalls);
+								} else if (isRecognizedContentBlock(parsed)) {
+									const blkType = String(parsed.type);
+									if (blkType !== "thinking" && blkType !== "reasoning" && blkType !== "thought") {
+										if (typeof parsed.text === "string") textRaw = parsed.text;
+										else if (blkType === "toolCall" || blkType === "tool_use") {
+											const extracted = extractOmpOrClaudeContent([parsed], new Map());
+											textRaw = extracted.text;
+											toolCalls.push(...extracted.toolCalls);
+										}
+									}
+								} else if (
+									parsed &&
+									typeof parsed === "object" &&
+									!Array.isArray(parsed) &&
+									Array.isArray((parsed as Record<string, unknown>).content) &&
+									((parsed as Record<string, unknown>).content as unknown[]).length > 0 &&
+									((parsed as Record<string, unknown>).content as unknown[]).every(isRecognizedContentBlock)
+								) {
+									const extracted = extractOmpOrClaudeContent((parsed as Record<string, unknown>).content, new Map());
+									textRaw = extracted.text;
+									toolCalls.push(...extracted.toolCalls);
+								} else {
+									// Ordinary JSON payload (e.g. `{"ok":true}` or `[1,2,3]`): preserve verbatim!
+									textRaw = trimmed;
 								}
+							} catch {
+								textRaw = trimmed;
 							}
-						} catch {
+						} else {
 							textRaw = trimmed;
 						}
-					} else {
-						textRaw = trimmed;
 					}
+					const text = cleanHarnessText(textRaw, role);
+					if (!text && toolCalls.length === 0) continue;
+					turns.push(makeInternalTurn(role, toIsoTs(r.ts), text, toolCalls));
 				}
-				const text = cleanHarnessText(textRaw, role);
-				if (!text && toolCalls.length === 0) continue;
-				turns.push(makeInternalTurn(role, toIsoTs(r.ts), text, toolCalls));
+				return { turns: mergeAdjacentAssistantTurns(turns), truncated, dbPath };
 			}
-			return { turns: mergeAdjacentAssistantTurns(turns), truncated, dbPath };
 		}
 		return null;
 	} catch {
@@ -1119,7 +1452,7 @@ function candidateHarnessOrder(session: { id: string; agent?: string | null }): 
 }
 
 function readChronologicalTurnsForSession(
-	session: { id: string; host: string; agent?: string | null },
+	session: TranscriptSessionInput,
 	home: string,
 	t3Home: string,
 	limit: number,
@@ -1151,13 +1484,12 @@ function readChronologicalTurnsForSession(
 			return { harness: "codex", turns: parseCodexLines(lines), truncated, statTargets: [found.path] };
 		}
 		if (candidate === "opencode") {
-			const loc = findOpenCodeStorageDir(home, session.id);
+			const loc = findOpenCodeStorageDir(home, session);
 			if (loc) {
 				const res = readOpenCodeStorageTurns(loc, Math.max(limit * 3, 24));
-				const targets = res.latestPartDir ? [loc.msgDir, res.latestPartDir] : [loc.msgDir];
-				return { harness: "opencode", turns: res.turns, truncated: res.truncated, statTargets: targets };
+				return { harness: "opencode", turns: res.turns, truncated: res.truncated, statTargets: res.statTargets };
 			}
-			const sqlRes = readOpenCodeSqliteTurns(home, session.id, Math.max(limit * 2, 24));
+			const sqlRes = readOpenCodeSqliteTurns(home, session, Math.max(limit * 2, 24));
 			if (sqlRes) {
 				return {
 					harness: "opencode",
@@ -1168,7 +1500,7 @@ function readChronologicalTurnsForSession(
 			}
 		}
 		if (candidate === "t3-code") {
-			const t3Res = readT3CodeSqliteTurns(t3Home, session.id, Math.max(limit * 2, 24));
+			const t3Res = readT3CodeSqliteTurns(t3Home, session, Math.max(limit * 2, 24));
 			if (t3Res) {
 				return {
 					harness: "t3-code",
@@ -1183,7 +1515,7 @@ function readChronologicalTurnsForSession(
 }
 
 export function readLocalSessionTranscript(
-	session: { id: string; host: string; agent?: string | null },
+	session: TranscriptSessionInput,
 	options: ReadTranscriptOptions = { localHost: "" },
 ): TranscriptResult {
 	if (!SAFE_SESSION_ID_RE.test(session.id) || session.id.includes("..")) {
@@ -1287,7 +1619,7 @@ function buildPreviewFromLoaded(loaded: {
  * or `--transcripts`). Never touches remote or idle/stale sessions.
  */
 export function readLocalTranscriptPreviews(
-	sessions: Array<{ id: string; host: string; agent?: string | null; status?: string | null; age_seconds?: number | null }>,
+	sessions: TranscriptSessionInput[],
 	options: { localHost: string; homeDir?: string; t3CodeHome?: string; maxSessions?: number } = { localHost: "" },
 ): Record<string, TranscriptPreview> {
 	const out: Record<string, TranscriptPreview> = {};

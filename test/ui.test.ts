@@ -2633,12 +2633,13 @@ describe("Local Web Inspector (peer-bus ui, FR-18..FR-21)", () => {
 			supNoTr.close();
 		}
 
-		// 4. Supervisor default (transcripts ON): verify VM DOM rendering + pure helpers
+			// 4. Supervisor default (transcripts ON): verify VM DOM rendering + pure helpers + SSE live transcript refresh
 		const supDefault = createUiHandler(store, {
 			host: "127.0.0.1",
 			port: 4173,
 			supervisor: true,
 			allowUnauthenticatedLocal: true,
+			pollIntervalMs: 50,
 			transcriptHomeDir: fakeHome,
 		});
 		try {
@@ -2737,6 +2738,23 @@ describe("Local Web Inspector (peer-bus ui, FR-18..FR-21)", () => {
 					meta: { data: { schema: "handoff/v1", status: "ready", summary: "Auth tests green", branch: "feat/auth" } },
 				}),
 			).toMatchObject({ badge: "handoff · ready", title: "Auth tests green", summary: "branch feat/auth" });
+			// Worker compute offload result shape from `src/node.ts` (`meta.data.offload_result`)
+			expect(
+				helpers.parseHumanMessage({
+					text: "offload #7 succeeded (exit 0) on spark3 in 3.2s",
+					meta: {
+						data: {
+							offload_result: {
+								schema: "offload-result/v1",
+								exit_code: 0,
+								duration_ms: 3200,
+								host: "spark3",
+								stdout_tail: "42 passed",
+							},
+						},
+					},
+				}),
+			).toMatchObject({ badge: "offload ok", title: "exit 0 · 3.2s · on spark3" });
 			expect(helpers.parseHumanMessage({ text: "Looks good to merge." })).toBeNull();
 
 			// Errored session card rendered in #inbox-errors
@@ -2754,6 +2772,38 @@ describe("Local Web Inspector (peer-bus ui, FR-18..FR-21)", () => {
 			const msgListText = byId.get("message-list")!.textContent;
 			expect(msgListText).toContain("Claimed Pixel 6a");
 			expect(msgListText).toContain("Raw");
+
+			// Live SSE refresh fires automatically when local transcript file changes (without any bus event!)
+			const sse = openMockSse(supDefault);
+			await sse.started;
+			await new Promise((r) => setTimeout(r, 120));
+			const beforeChangedCount = sse.events.filter((e) => e.includes("event: changed")).length;
+			writeFileSync(
+				join(dayDir, `rollout-2026-12-20T10-00-00-${codexSid}.jsonl`),
+				[
+					JSON.stringify({
+						timestamp: "2026-12-20T10:00:00Z",
+						type: "event_msg",
+						payload: { type: "user_message", message: "Optimize Docker image size" },
+					}),
+					JSON.stringify({
+						timestamp: "2026-12-20T10:00:12Z",
+						type: "event_msg",
+						payload: { type: "agent_message", message: "Pushed slim image digest sha256:abc123." },
+					}),
+				].join("\n") + "\n",
+				"utf8",
+			);
+			const deadline = Date.now() + 2000;
+			while (sse.events.filter((e) => e.includes("event: changed")).length <= beforeChangedCount && Date.now() < deadline) {
+				await new Promise((r) => setTimeout(r, 30));
+			}
+			expect(sse.events.filter((e) => e.includes("event: changed")).length).toBeGreaterThan(beforeChangedCount);
+			sse.disconnect();
+			const updatedSnap = JSON.parse((await invokeUi(supDefault, "/api/snapshot")).body) as {
+				transcript_previews: Record<string, { last_text: string }>;
+			};
+			expect(updatedSnap.transcript_previews[codexIdent.id]?.last_text).toContain("sha256:abc123");
 		} finally {
 			supDefault.close();
 			await store.close();

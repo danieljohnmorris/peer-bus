@@ -2077,10 +2077,18 @@ export const APP_JS = String.raw`(() => {
     if (!m) return null;
     const rawText = String(m.text || "").trim();
     const meta = m.meta && typeof m.meta === "object" ? m.meta : null;
-    const data =
+    const rawData =
       (meta && meta.data && typeof meta.data === "object" ? meta.data : null) ||
       (meta && meta.offload_result && typeof meta.offload_result === "object" ? meta.offload_result : null) ||
       (m.data && typeof m.data === "object" ? m.data : null);
+    const data =
+      rawData && rawData.offload_result && typeof rawData.offload_result === "object"
+        ? rawData.offload_result
+        : rawData && rawData.offload && typeof rawData.offload === "object"
+          ? rawData.offload
+          : rawData && rawData.handoff && typeof rawData.handoff === "object"
+            ? rawData.handoff
+            : rawData;
 
     // 1. Structured offload-result/v1
     if (data && data.schema === "offload-result/v1") {

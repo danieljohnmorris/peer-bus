@@ -307,6 +307,18 @@ async function computeSnapshot(
 		});
 	}
 
+	const transcriptPreviews = meta.transcriptsEnabled
+		? readLocalTranscriptPreviews(sessions, {
+				localHost: localHost(),
+				homeDir: meta.transcriptHomeDir,
+				t3CodeHome: meta.t3CodeHome,
+			})
+		: {};
+
+	const transcriptSig = Object.entries(transcriptPreviews)
+		.sort(([a], [b]) => a.localeCompare(b))
+		.map(([id, p]) => [id, p.last_ts, p.last_text, p.is_error, p.turn_count_hint, p.tools.map((t) => [t.label, t.status])]);
+
 	const revSource = JSON.stringify({
 		seq: latestEventSeq,
 		stats,
@@ -316,16 +328,9 @@ async function computeSnapshot(
 		r: reactions,
 		t: allTasks.map((x) => [x.id, x.status, x.epoch, x.updated_at]),
 		sc: scheduled.map((x) => [x.id, x.status, x.deliver_at]),
+		tr: transcriptSig,
 	});
 	const rev = createHash("sha1").update(revSource).digest("hex").slice(0, 12);
-
-	const transcriptPreviews = meta.transcriptsEnabled
-		? readLocalTranscriptPreviews(sessions, {
-				localHost: localHost(),
-				homeDir: meta.transcriptHomeDir,
-				t3CodeHome: meta.t3CodeHome,
-			})
-		: {};
 
 	return {
 		ts: new Date(nowMs).toISOString(),
@@ -350,7 +355,11 @@ async function computeSnapshot(
 	};
 }
 
-async function computeLightweightRevision(store: BusStore, localMutationSeq: number): Promise<string> {
+async function computeLightweightRevision(
+	store: BusStore,
+	localMutationSeq: number,
+	transcriptOpts: { enabled: boolean; homeDir?: string; t3CodeHome?: string } = { enabled: false },
+): Promise<string> {
 	await store.materializeDue();
 	const [latestSeq, stats, sessions] = await Promise.all([
 		store.latestEventSeq(),
@@ -365,7 +374,18 @@ async function computeLightweightRevision(store: BusStore, localMutationSeq: num
 				: null;
 		})
 		.filter(Boolean);
-	const src = JSON.stringify({ latestSeq, stats, nodeSig, localMutationSeq });
+	const trSig = transcriptOpts.enabled
+		? Object.entries(
+				readLocalTranscriptPreviews(sessions, {
+					localHost: localHost(),
+					homeDir: transcriptOpts.homeDir,
+					t3CodeHome: transcriptOpts.t3CodeHome,
+				}),
+			)
+				.sort(([a], [b]) => a.localeCompare(b))
+				.map(([id, p]) => [id, p.last_ts, p.last_text, p.is_error, p.turn_count_hint, p.tools.map((t) => [t.label, t.status])])
+		: null;
+	const src = JSON.stringify({ latestSeq, stats, nodeSig, trSig, localMutationSeq });
 	return createHash("sha1").update(src).digest("hex").slice(0, 12);
 }
 
@@ -514,7 +534,11 @@ export function createUiHandler(store: BusStore, options: UiServerOptions = {}):
 		pollTimer = setInterval(() => {
 			if (sseClients.size === 0 || polling) return;
 			polling = true;
-			void computeLightweightRevision(store, localMutationSeq)
+			void computeLightweightRevision(store, localMutationSeq, {
+				enabled: transcriptsEnabled,
+				homeDir: options.transcriptHomeDir,
+				t3CodeHome: options.t3CodeHome,
+			})
 				.then((rev) => {
 					if (rev !== lastRev) {
 						broadcastChanged(rev);

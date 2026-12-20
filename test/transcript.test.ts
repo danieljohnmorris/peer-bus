@@ -1,8 +1,11 @@
 import { afterEach, describe, expect, test } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { SqliteBusStore } from "../src/store/sqlite.ts";
+import { localHost } from "../src/store/index.ts";
 import {
 	cleanHarnessText,
 	clearTranscriptPreviewCache,
@@ -504,5 +507,161 @@ describe("6-harness local transcript reader (src/transcript.ts)", () => {
 		expect(cxRes.turns[0]!.tool_calls?.[0]).toMatchObject({ label: "Ran bun test", status: "error" });
 		expect(cxRes.turns[0]!.tool_calls?.[1]).toMatchObject({ label: "Ran bun test", status: "ok" });
 		expect(cxRes.turns[0]!.is_error).toBeUndefined();
+	});
+
+	test("resolves standard MCP session IDs for OpenCode and T3 Code via cwd, detects OpenCode in-place part edits, and preserves ordinary JSON messages in T3 Code", async () => {
+		const root = makeTempDir("peer-bus-tr-mcp-");
+		const home = join(root, "home");
+		const projectDir = join(root, "my-app");
+		const t3Home = join(home, ".t3");
+		mkdirSync(projectDir, { recursive: true });
+
+		// 1. Seed OpenCode session metadata + messages + parts for `projectDir`
+		const sesId = "ses_mcp_live_001";
+		const sessDir = join(home, ".local", "share", "opencode", "storage", "session", "projhash1");
+		const msgDir = join(home, ".local", "share", "opencode", "storage", "message", sesId);
+		const partDir = join(home, ".local", "share", "opencode", "storage", "part", "msg_02");
+		mkdirSync(sessDir, { recursive: true });
+		mkdirSync(msgDir, { recursive: true });
+		mkdirSync(partDir, { recursive: true });
+		const nowMs = Date.now();
+		writeFileSync(
+			join(sessDir, `${sesId}.json`),
+			JSON.stringify({ id: sesId, directory: projectDir, time: { created: nowMs - 5000, updated: nowMs } }),
+		);
+		writeFileSync(
+			join(msgDir, "msg_02.json"),
+			JSON.stringify({ id: "msg_02", sessionID: sesId, role: "assistant", time: { created: nowMs - 1000 } }),
+		);
+		const toolPartPath = join(partDir, "prt_01.json");
+		const textPartPath = join(partDir, "prt_02.json");
+		writeFileSync(
+			toolPartPath,
+			JSON.stringify({ type: "tool", tool: "bash", state: { status: "running", input: { command: "bun test" } } }),
+		);
+		writeFileSync(textPartPath, JSON.stringify({ type: "text", text: "Running suite now..." }));
+
+		// 2. Seed T3 Code statev2.sqlite with projection_projects + projection_threads + ordinary JSON messages
+		mkdirSync(join(t3Home, "userdata"), { recursive: true });
+		createSqliteTestDb(
+			join(t3Home, "userdata", "statev2.sqlite"),
+			`
+			CREATE TABLE projection_projects (id TEXT PRIMARY KEY, workspace_root TEXT NOT NULL);
+			CREATE TABLE projection_threads (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, updated_at TEXT NOT NULL);
+			CREATE TABLE projection_thread_messages (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL);
+			INSERT INTO projection_projects VALUES ('proj_1', '${projectDir.replace(/'/g, "''")}');
+			INSERT INTO projection_threads VALUES ('thr_mcp_01', 'proj_1', '${new Date(nowMs).toISOString()}');
+			INSERT INTO projection_thread_messages VALUES
+				('m1', 'thr_mcp_01', 'user', '{"ok":true}', '2026-12-20T12:00:00Z'),
+				('m2', 'thr_mcp_01', 'assistant', '[{"type":"thinking","thinking":"PRIVATE_T3_SECRET"}]', '2026-12-20T12:00:01Z'),
+				('m3', 'thr_mcp_01', 'assistant', '[1,2,3]', '2026-12-20T12:00:02Z');
+			`,
+		);
+
+		// 3. Register BOTH harnesses through the real MCP server (`dist/mcp.js --agent opencode` and `--agent t3-code`)
+		//    keeping each server alive while reading its live SessionRow so SIGTERM doesn't mark it offline first!
+		const dbPath = join(root, "bus.sqlite");
+		const mcpBin = resolve(process.cwd(), "dist", "mcp.js");
+		const startMcpSession = async (agentName: string) => {
+			const child = spawn(
+				process.execPath,
+				[mcpBin, "--agent", agentName, "--backend", "sqlite", "--path", dbPath],
+				{ cwd: projectDir, stdio: ["pipe", "pipe", "pipe"] },
+			);
+			await new Promise<void>((resolveDone, rejectDone) => {
+				let out = "";
+				let settled = false;
+				const timer = setTimeout(() => {
+					if (!settled) {
+						settled = true;
+						child.kill("SIGTERM");
+						rejectDone(new Error(`MCP ${agentName} timed out; stdout=${out}`));
+					}
+				}, 8000);
+				child.stdout.on("data", (chunk: Buffer) => {
+					out += chunk.toString("utf8");
+					if (out.includes('"id":2') && !settled) {
+						settled = true;
+						clearTimeout(timer);
+						resolveDone();
+					}
+				});
+				child.on("error", (err) => {
+					if (!settled) {
+						settled = true;
+						clearTimeout(timer);
+						rejectDone(err);
+					}
+				});
+				child.stdin.write(
+					JSON.stringify({
+						jsonrpc: "2.0",
+						id: 1,
+						method: "initialize",
+						params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: agentName, version: "1.0" } },
+					}) +
+						"\n" +
+						JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "peer_sessions", arguments: {} } }) +
+						"\n",
+				);
+			});
+			return child;
+		};
+
+		const ocProc = await startMcpSession("opencode");
+		const t3Proc = await startMcpSession("t3-code");
+
+		const store = new SqliteBusStore(dbPath);
+		try {
+			const sessions = await store.listSessions(20);
+			const ocSession = sessions.find((s) => s.agent === "opencode");
+			const t3Session = sessions.find((s) => s.agent === "t3-code");
+			expect(ocSession).toBeDefined();
+			expect(t3Session).toBeDefined();
+			// Confirm MCP registered standard colon-delimited IDs (NOT native IDs)
+			expect(ocSession!.id).toMatch(/^opencode:[^:]+:\d+:/);
+			expect(t3Session!.id).toMatch(/^t3-code:[^:]+:\d+:/);
+
+			// OpenCode MCP session resolves native `ses_mcp_live_001` chat log cleanly!
+			const ocTr = readLocalSessionTranscript(ocSession!, { localHost: localHost(), homeDir: home, order: "asc" });
+			expect(ocTr.available).toBe(true);
+			expect(ocTr.harness).toBe("opencode");
+			expect(ocTr.turns[0]!.text).toBe("Running suite now...");
+			expect(ocTr.turns[0]!.tool_calls?.[0]).toMatchObject({ label: "Ran bun test", status: "running" });
+
+			// OpenCode preview cache detects in-place rewrite of existing part files (without adding/removing files!)
+			const prev1 = readLocalTranscriptPreviews([ocSession!], { localHost: localHost(), homeDir: home });
+			expect(prev1[ocSession!.id]?.last_text).toBe("Running suite now...");
+			expect(prev1[ocSession!.id]?.tools[0]?.status).toBe("running");
+
+			writeFileSync(
+				toolPartPath,
+				JSON.stringify({ type: "tool", tool: "bash", state: { status: "completed", input: { command: "bun test" } } }),
+			);
+			writeFileSync(textPartPath, JSON.stringify({ type: "text", text: "All 42 tests passed cleanly!" }));
+			const future = new Date(Date.now() + 2000);
+			utimesSync(toolPartPath, future, future);
+			utimesSync(textPartPath, future, future);
+
+			const prev2 = readLocalTranscriptPreviews([ocSession!], { localHost: localHost(), homeDir: home });
+			expect(prev2[ocSession!.id]?.last_text).toBe("All 42 tests passed cleanly!");
+			expect(prev2[ocSession!.id]?.tools[0]?.status).toBe("ok");
+
+			// T3 Code MCP session resolves native `thr_mcp_01`, preserves ordinary JSON `{"ok":true}` & `[1,2,3]`, and drops thinking!
+			const t3Tr = readLocalSessionTranscript(t3Session!, {
+				localHost: localHost(),
+				homeDir: home,
+				t3CodeHome: t3Home,
+				order: "asc",
+			});
+			expect(t3Tr.available).toBe(true);
+			expect(t3Tr.harness).toBe("t3-code");
+			expect(t3Tr.turns.map((t) => t.text)).toEqual(['{"ok":true}', "[1,2,3]"]);
+			expect(JSON.stringify(t3Tr)).not.toContain("PRIVATE_T3_SECRET");
+		} finally {
+			ocProc.kill("SIGTERM");
+			t3Proc.kill("SIGTERM");
+			await store.close();
+		}
 	});
 });
