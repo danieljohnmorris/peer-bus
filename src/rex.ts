@@ -16,6 +16,8 @@ export const DEFAULT_REX_AGENT_ALLOWLIST: ReadonlySet<string> = new Set([
 	"claude-code",
 	"opencode",
 	"hermes",
+	"t3-code",
+	"t3code",
 	"omp",
 	"pi",
 	"agy",

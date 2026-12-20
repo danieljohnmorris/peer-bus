@@ -42,7 +42,7 @@ npm install -g peer-bus   # or: bun add -g peer-bus
 peer-bus setup
 ```
 
-`peer-bus setup` detects which harnesses you have installed (**Claude Code**, **Codex**, **Cursor**, **OpenCode**, **Antigravity (`agy`)**, **VS Code**, **Claude Desktop**, **Hermes**, **omp**), writes their MCP/extension/hook entries safely without touching other settings, and uses resolved absolute paths so GUI apps never fail on `PATH`.
+`peer-bus setup` detects which harnesses you have installed (**Claude Code**, **Codex**, **Cursor**, **OpenCode**, **Antigravity (`agy`)**, **VS Code**, **Claude Desktop**, **Hermes**, **T3 Code**, **omp**), writes their MCP/extension/hook entries safely without touching other settings, and uses resolved absolute paths so GUI apps never fail on `PATH`.
 
 Useful options:
 - `peer-bus setup --dry-run` — preview changes without editing any files
@@ -188,7 +188,28 @@ Restart `omp`. Each `omp` session connects over a local unix socket to `src/daem
 
 `peer-bus setup --only hermes` edits `~/.hermes/config.yaml` (`mcp_servers.peer-bus`) safely without clobbering sibling servers or comments, and `peer-bus doctor` checks for containerized `docker exec` wrappers (`hermes-serve`).
 
-### T3 Code / pi / any MCP client
+### T3 Code
+
+`peer-bus setup --only t3-code` configures `~/.t3/userdata/settings.json` (respecting `T3CODE_HOME`) using T3 Code's canonical `mcpServers` stdio transport schema, preserving all sibling settings, project overrides, and secrets. T3 Code reloads `settings.json` on save and injects `peer-bus` into every agent session it spawns (Claude Code, Codex, OpenCode, Antigravity, Kiro, and ACP agents).
+
+For manual configuration, add to `~/.t3/userdata/settings.json`:
+
+```json
+{
+  "mcpServers": {
+    "peer-bus": {
+      "enabled": true,
+      "transport": {
+        "type": "stdio",
+        "command": "peer-bus",
+        "args": ["mcp", "--agent", "t3-code"]
+      }
+    }
+  }
+}
+```
+
+### pi / any MCP client
 
 Register `peer-bus mcp --agent <harness>` (or `peer-bus-mcp --agent <harness>`) as a stdio MCP server. Pass `--backend md --path ~/notes/peer-bus` or `--backend postgres --env-file ~/.config/peer-bus/postgres.env` in `args` (or via `env`) to switch backends.
 

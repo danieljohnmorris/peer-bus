@@ -21,6 +21,7 @@ import {
 	formatUninstallReport,
 	parseHarnessList,
 	parseHermesPeerBus,
+	parseT3CodePeerBus,
 	removeCodexToml,
 	removeHermesMcpYaml,
 	runDoctor,
@@ -1000,5 +1001,207 @@ describe("Hermes Agent YAML editor, setup, uninstall, and doctor", () => {
 		const un = runUninstall({ only: ["hermes"] }, env);
 		expect(un.find((r) => r.harness === "hermes")?.status).toBe("removed");
 		expect(readFileSync(join(homeDir, ".hermes", "config.yaml"), "utf8")).toContain("mcp_servers: {}");
+	});
+});
+
+describe("T3 Code setup, doctor, and uninstall", () => {
+	test("parses aliases, writes canonical settings.json, preserves siblings/secrets, handles idempotency, doctor, and uninstall", async () => {
+		expect(parseHarnessList("t3, t3code, t3-code")).toEqual(["t3-code"]);
+
+		const homeDir = makeTempDir("peer-bus-t3-home-");
+		const packageRoot = makeFakePackage(makeTempDir("peer-bus-t3-pkg-"));
+		const settingsDir = join(homeDir, ".t3", "userdata");
+		const settingsPath = join(settingsDir, "settings.json");
+		mkdirSync(settingsDir, { recursive: true });
+
+		// Existing rich T3 Code settings.json with sibling MCP servers, project overrides, disabled skills,
+		// and a flat shorthand peer-bus snippet containing both a custom env var and a stale store env var.
+		writeFileSync(
+			settingsPath,
+			JSON.stringify(
+				{
+					disabledSkills: ["grill-me"],
+					providerInstances: { claude: { driver: "claude", enabled: true } },
+					projectSettingsOverrides: { proj1: { mcpServers: { github: { enabled: false } } } },
+					mcpServers: {
+						playwright: {
+							enabled: true,
+							transport: { type: "stdio", command: "npx", args: ["@playwright/mcp@latest"], env: [] },
+						},
+						"peer-bus": {
+							command: "/old/node",
+							args: ["/old/mcp.js"],
+							env: {
+								CUSTOM_FLAG: "keep-me",
+								PEER_BUS_URL: "postgres://stale-host/db",
+							},
+						},
+					},
+				},
+				null,
+				2,
+			),
+		);
+
+		const env: SetupEnv = {
+			homeDir,
+			packageRoot,
+			execPath: process.execPath,
+			isBun: false,
+			platform: "darwin",
+			which: () => null,
+		};
+
+		// Auto-detects ~/.t3 and upgrades flat entry to canonical T3 Code schema, stripping stale store env on explicit backend
+		const mdPath = join(homeDir, "notes", "bus.md");
+		const first = runSetup({ backend: "md", path: mdPath }, env);
+		const t3Res = first.results.find((r) => r.harness === "t3-code");
+		expect(t3Res?.status).toBe("updated");
+		expect(t3Res?.configPath).toBe(settingsPath);
+
+		const saved = JSON.parse(readFileSync(settingsPath, "utf8")) as {
+			disabledSkills: string[];
+			providerInstances: Record<string, unknown>;
+			projectSettingsOverrides: Record<string, unknown>;
+			mcpServers: Record<
+				string,
+				{
+					enabled?: boolean;
+					transport?: {
+						type: string;
+						command: string;
+						args: string[];
+						env?: Array<{ name: string; value: string; sensitive?: boolean; valueRedacted?: boolean }>;
+					};
+				}
+			>;
+		};
+		expect(saved.disabledSkills).toEqual(["grill-me"]);
+		expect(saved.providerInstances.claude).toBeDefined();
+		expect(saved.projectSettingsOverrides.proj1).toBeDefined();
+		expect(saved.mcpServers.playwright?.transport?.command).toBe("npx");
+		expect(saved.mcpServers["peer-bus"]).toEqual({
+			enabled: true,
+			transport: {
+				type: "stdio",
+				command: process.execPath,
+				args: [join(packageRoot, "dist", "mcp.js"), "--agent", "t3-code", "--backend", "md", "--path", mdPath],
+				env: [{ name: "CUSTOM_FLAG", value: "keep-me" }],
+			},
+		});
+
+		// Idempotent repeat
+		const second = runSetup({ backend: "md", path: mdPath }, env);
+		expect(second.results.find((r) => r.harness === "t3-code")?.status).toBe("unchanged");
+
+		// Simulate T3 Code itself saving settings.json with redacted secret metadata on a custom env var
+		saved.mcpServers["peer-bus"]!.transport!.env = [
+			{ name: "CUSTOM_SECRET", value: "", sensitive: true, valueRedacted: true },
+		];
+		writeFileSync(settingsPath, JSON.stringify(saved, null, 2));
+		const third = runSetup({ only: ["t3-code"] }, env);
+		expect(third.results.find((r) => r.harness === "t3-code")?.status).toBe("updated");
+		const afterRedacted = JSON.parse(readFileSync(settingsPath, "utf8")) as typeof saved;
+		expect(afterRedacted.mcpServers["peer-bus"]?.transport?.env).toEqual([
+			{ name: "CUSTOM_SECRET", value: "", sensitive: true, valueRedacted: true },
+		]);
+
+		// Simulate T3 Code saving `transport.env: []` on a clean entry — re-running setup stays `unchanged`
+		afterRedacted.mcpServers["peer-bus"]!.transport!.env = [];
+		writeFileSync(settingsPath, JSON.stringify(afterRedacted, null, 2));
+		const fourth = runSetup({ only: ["t3-code"] }, env);
+		expect(fourth.results.find((r) => r.harness === "t3-code")?.status).toBe("unchanged");
+
+		// Doctor validates canonical entry
+		const dbPath = join(homeDir, "bus.sqlite");
+		const doc = await runDoctor({ backend: "sqlite", path: dbPath }, env);
+		const docT3 = doc.harnesses.find((h) => h.harness === "t3-code");
+		expect(docT3?.detected).toBe(true);
+		expect(docT3?.configured).toBe(true);
+		expect(docT3?.healthy).toBe(true);
+
+		// Doctor notices disabled state cleanly
+		afterRedacted.mcpServers["peer-bus"]!.enabled = false;
+		writeFileSync(settingsPath, JSON.stringify(afterRedacted, null, 2));
+		const docDisabled = await runDoctor({ backend: "sqlite", path: dbPath }, env);
+		const docT3Disabled = docDisabled.harnesses.find((h) => h.harness === "t3-code");
+		expect(docT3Disabled?.configured).toBe(true);
+		expect(docT3Disabled?.healthy).toBe(true);
+		expect(docT3Disabled?.detail).toContain("disabled in T3 Code settings");
+
+		// Doctor also accepts T3 Code's documented flat `{ command, args }` shorthand and rejects malformed transport
+		expect(parseT3CodePeerBus({ command: "/usr/bin/node", args: ["/pkg/dist/mcp.js"] })).toEqual({
+			command: "/usr/bin/node",
+			args: ["/pkg/dist/mcp.js"],
+			enabled: true,
+		});
+		expect(parseT3CodePeerBus({ enabled: true, transport: { type: "http", url: "https://example.com" } }).malformed).toContain(
+			"expected stdio",
+		);
+
+		// Uninstall removes only peer-bus, preserving siblings & unrelated T3 Code settings
+		const un = runUninstall({ only: ["t3-code"] }, env);
+		expect(un.find((r) => r.harness === "t3-code")?.status).toBe("removed");
+		const afterUn = JSON.parse(readFileSync(settingsPath, "utf8")) as typeof saved;
+		expect(afterUn.mcpServers["peer-bus"]).toBeUndefined();
+		expect(afterUn.mcpServers.playwright).toBeDefined();
+		expect(afterUn.disabledSkills).toEqual(["grill-me"]);
+	});
+
+	test("supports custom T3CODE_HOME (t3HomeDir), desktop app-data detection, and Bun runtime selection for Postgres transport.env", () => {
+		const homeDir = makeTempDir("peer-bus-t3-custom-home-");
+		const customT3Home = join(homeDir, "custom-t3-state");
+		const packageRoot = makeFakePackage(makeTempDir("peer-bus-t3-custom-pkg-"));
+		const fakeBun = join(homeDir, "fake-bun");
+		writeFileSync(fakeBun, "#!/bin/sh\n", { mode: 0o755 });
+
+		// Existing entry requests Postgres via canonical transport.env array
+		const settingsPath = join(customT3Home, "userdata", "settings.json");
+		mkdirSync(join(customT3Home, "userdata"), { recursive: true });
+		writeFileSync(
+			settingsPath,
+			JSON.stringify({
+				mcpServers: {
+					"peer-bus": {
+						enabled: true,
+						transport: {
+							type: "stdio",
+							command: process.execPath,
+							args: [join(packageRoot, "dist", "mcp.js"), "--agent", "t3-code"],
+							env: [{ name: "PEER_BUS_BACKEND", value: "postgres" }],
+						},
+					},
+				},
+			}),
+		);
+
+		const res = runSetup(
+			{},
+			{
+				homeDir,
+				t3HomeDir: customT3Home,
+				packageRoot,
+				execPath: process.execPath,
+				isBun: false,
+				platform: "linux",
+				which: (bin) => (bin === "bun" ? fakeBun : null),
+			},
+		);
+		const t3 = res.results.find((r) => r.harness === "t3-code");
+		expect(t3?.status).toBe("updated");
+		expect(t3?.configPath).toBe(settingsPath);
+		const written = JSON.parse(readFileSync(settingsPath, "utf8")) as {
+			mcpServers: { "peer-bus": { transport: { command: string } } };
+		};
+		expect(written.mcpServers["peer-bus"].transport.command).toBe(fakeBun);
+
+		// Desktop app-data detection (`t3code-v2`) without ~/.t3 created yet
+		const macHome = makeTempDir("peer-bus-t3-mac-");
+		mkdirSync(join(macHome, "Library", "Application Support", "t3code-v2"), { recursive: true });
+		const macRes = runSetup(
+			{},
+			{ homeDir: macHome, packageRoot, execPath: process.execPath, isBun: false, platform: "darwin", which: () => null },
+		);
+		expect(macRes.results.find((r) => r.harness === "t3-code")?.status).toBe("configured");
 	});
 });

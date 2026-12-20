@@ -1,8 +1,8 @@
 {
   "name": "peer-bus",
   "mcpName": "io.github.danieljohnmorris/peer-bus",
-  "version": "1.8.0",
-  "description": "Shared message bus, live roster, claimable task queue, channels/threads, schedules, non-waking reactions, bounded attachments, and local web inspector for coding agents (Claude Code, Codex, Cursor, OpenCode, Antigravity, VS Code, Claude Desktop, omp)",
+  "version": "1.8.1",
+  "description": "Shared message bus, live roster, claimable task queue, channels/threads, schedules, non-waking reactions, bounded attachments, and local web inspector for coding agents (Claude Code, Codex, Cursor, OpenCode, Antigravity, VS Code, Claude Desktop, Hermes, T3 Code, omp)",
   "type": "module",
   "main": "src/index.ts",
   "omp": {
@@ -44,6 +44,7 @@
     "vscode",
     "opencode",
     "antigravity",
+    "t3-code",
     "omp",
     "sqlite",
     "markdown",

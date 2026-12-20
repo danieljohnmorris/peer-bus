@@ -48,6 +48,7 @@ export type HarnessId =
 	| "vscode"
 	| "claude-desktop"
 	| "hermes"
+	| "t3-code"
 	| "omp";
 export const ALL_HARNESSES: readonly HarnessId[] = [
 	"claude-code",
@@ -58,6 +59,7 @@ export const ALL_HARNESSES: readonly HarnessId[] = [
 	"vscode",
 	"claude-desktop",
 	"hermes",
+	"t3-code",
 	"omp",
 ];
 
@@ -71,6 +73,7 @@ export interface SetupEnv {
 	isBun?: boolean;
 	platform?: NodeJS.Platform;
 	appDataDir?: string;
+	t3HomeDir?: string;
 	which?: (bin: string) => string | null;
 }
 
@@ -251,6 +254,9 @@ export function parseHarnessList(raw?: string): HarnessId[] | undefined {
 		opencode: "opencode",
 		hermes: "hermes",
 		"hermes-agent": "hermes",
+		"t3-code": "t3-code",
+		t3code: "t3-code",
+		t3: "t3-code",
 	};
 	const out: HarnessId[] = [];
 	for (const item of items) {
@@ -265,15 +271,23 @@ export function parseHarnessList(raw?: string): HarnessId[] | undefined {
 
 function resolvedEnv(env?: SetupEnv) {
 	const homeDir = env?.homeDir ?? homedir();
+	const cwd = env?.cwd ?? process.cwd();
 	const platform = env?.platform ?? process.platform;
+	const envT3Home = !env?.homeDir ? process.env.T3CODE_HOME?.trim() : undefined;
+	const t3HomeDir = env?.t3HomeDir
+		? expandAndResolvePath(env.t3HomeDir, cwd, homeDir)
+		: envT3Home
+			? expandAndResolvePath(envT3Home, cwd, homeDir)
+			: join(homeDir, ".t3");
 	return {
 		homeDir,
-		cwd: env?.cwd ?? process.cwd(),
+		cwd,
 		packageRoot: env?.packageRoot ?? defaultPackageRoot(),
 		execPath: env?.execPath ?? process.execPath,
 		isBun: env?.isBun ?? "Bun" in globalThis,
 		platform,
 		appDataDir: env?.appDataDir ?? process.env.APPDATA ?? join(homeDir, "AppData", "Roaming"),
+		t3HomeDir,
 		which: env?.which ?? defaultWhich,
 	};
 }
@@ -294,6 +308,7 @@ function configPathFor(
 	homeDir: string,
 	platform: NodeJS.Platform = process.platform,
 	appDataDir = process.env.APPDATA ?? join(homeDir, "AppData", "Roaming"),
+	t3HomeDir = join(homeDir, ".t3"),
 ): string {
 	switch (harness) {
 		case "omp":
@@ -314,6 +329,8 @@ function configPathFor(
 			return join(platformAppConfigDir("Claude", homeDir, platform, appDataDir), "claude_desktop_config.json");
 		case "hermes":
 			return join(homeDir, ".hermes", "config.yaml");
+		case "t3-code":
+			return join(t3HomeDir, "userdata", "settings.json");
 	}
 }
 
@@ -323,6 +340,7 @@ function detectHarness(
 	which: (bin: string) => string | null,
 	platform: NodeJS.Platform = process.platform,
 	appDataDir = process.env.APPDATA ?? join(homeDir, "AppData", "Roaming"),
+	t3HomeDir = join(homeDir, ".t3"),
 ): boolean {
 	switch (harness) {
 		case "omp":
@@ -353,6 +371,13 @@ function detectHarness(
 				existsSync(join(homeDir, ".hermes")) ||
 				existsSync(join(homeDir, ".local", "bin", platform === "win32" ? "hermes.exe" : "hermes")) ||
 				Boolean(which("hermes"))
+			);
+		case "t3-code":
+			return (
+				existsSync(t3HomeDir) ||
+				existsSync(platformAppConfigDir("t3code-v2", homeDir, platform, appDataDir)) ||
+				existsSync(platformAppConfigDir("T3 Code (Alpha)", homeDir, platform, appDataDir)) ||
+				Boolean(which("t3code"))
 			);
 	}
 }
@@ -429,7 +454,7 @@ function packageVersion(packageRoot: string): string {
 	} catch {
 		// fall back to default
 	}
-	return "1.8.0";
+	return "1.8.1";
 }
 
 function resolveMcpCommand(
@@ -598,11 +623,7 @@ function deepEqual(a: unknown, b: unknown): boolean {
 	return JSON.stringify(a) === JSON.stringify(b);
 }
 
-function entryEnvWantsPostgres(entry: unknown): boolean {
-	if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
-	const obj = entry as Record<string, unknown>;
-	const envMap = (obj.env ?? obj.environment) as Record<string, unknown> | undefined;
-	if (!envMap || typeof envMap !== "object" || Array.isArray(envMap)) return false;
+function envRecordWantsPostgres(envMap: Record<string, unknown>): boolean {
 	const backend = String(envMap.PEER_BUS_BACKEND ?? envMap.OMP_PEER_BUS_BACKEND ?? "").trim().toLowerCase();
 	if (backend === "postgres" || backend === "postgresql" || backend === "pg" || backend === "neon") return true;
 	if (backend === "sqlite" || backend === "md" || backend === "markdown") return false;
@@ -610,6 +631,31 @@ function entryEnvWantsPostgres(entry: unknown): boolean {
 	if (url) return true;
 	const pathVal = String(envMap.PEER_BUS_PATH ?? envMap.OMP_PEER_BUS_PATH ?? "").trim();
 	return /^postgres(ql)?:\/\//i.test(pathVal);
+}
+
+function entryEnvWantsPostgres(entry: unknown): boolean {
+	if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
+	const obj = entry as Record<string, unknown>;
+	// T3 Code canonical shape: `{ enabled, transport: { type: "stdio", env: [{ name, value }] } }`
+	const transport = obj.transport;
+	if (transport && typeof transport === "object" && !Array.isArray(transport)) {
+		const tEnv = (transport as Record<string, unknown>).env;
+		if (Array.isArray(tEnv)) {
+			const mapped: Record<string, unknown> = {};
+			for (const item of tEnv) {
+				if (item && typeof item === "object" && !Array.isArray(item)) {
+					const name = (item as Record<string, unknown>).name;
+					if (typeof name === "string" && name.trim()) {
+						mapped[name.trim()] = (item as Record<string, unknown>).value ?? "";
+					}
+				}
+			}
+			return envRecordWantsPostgres(mapped);
+		}
+	}
+	const envMap = (obj.env ?? obj.environment) as Record<string, unknown> | undefined;
+	if (!envMap || typeof envMap !== "object" || Array.isArray(envMap)) return false;
+	return envRecordWantsPostgres(envMap);
 }
 
 const STORE_ENV_KEYS = new Set([
@@ -735,6 +781,147 @@ function removeJsonMcp(
 		configPath: filePath,
 		status: "removed",
 		detail: dryRun ? `would remove ${containerKey}["peer-bus"]` : `removed ${containerKey}["peer-bus"]`,
+	};
+}
+
+// ── T3 Code (`~/.t3/userdata/settings.json`) helpers ─────────────────────────
+
+/**
+ * Extract preserved `McpServerVariable[]` entries from an existing T3 Code
+ * `mcpServers["peer-bus"]` record (supporting both T3 Code's canonical
+ * `{ enabled, transport: { type: "stdio", command, args, env: [{ name, value, ... }] } }`
+ * format and flat `{ command, args, env: { KEY: "val" } }` snippets).
+ */
+function extractT3CodeEnvVars(previous: unknown, clearStoreEnv: boolean): Array<Record<string, unknown>> {
+	if (!previous || typeof previous !== "object" || Array.isArray(previous)) return [];
+	const obj = previous as Record<string, unknown>;
+	const out: Array<Record<string, unknown>> = [];
+	const transport = obj.transport;
+	if (transport && typeof transport === "object" && !Array.isArray(transport)) {
+		const tEnv = (transport as Record<string, unknown>).env;
+		if (Array.isArray(tEnv)) {
+			for (const item of tEnv) {
+				if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+				const rec = item as Record<string, unknown>;
+				const name = typeof rec.name === "string" ? rec.name.trim() : "";
+				if (!name) continue;
+				if (clearStoreEnv && STORE_ENV_KEYS.has(name)) continue;
+				out.push({ ...rec });
+			}
+			return out;
+		}
+	}
+	const rawEnv = obj.env;
+	if (rawEnv && typeof rawEnv === "object" && !Array.isArray(rawEnv)) {
+		for (const [k, v] of Object.entries(rawEnv as Record<string, unknown>)) {
+			if (clearStoreEnv && STORE_ENV_KEYS.has(k)) continue;
+			out.push({ name: k, value: typeof v === "string" ? v : String(v ?? "") });
+		}
+	}
+	return out;
+}
+
+/**
+ * Parse a T3 Code `mcpServers["peer-bus"]` entry (either canonical `McpServerConfig`
+ * or T3 Code's accepted flat `{ command, args }` snippet) for `peer-bus doctor`.
+ */
+export function parseT3CodePeerBus(
+	entry: unknown,
+): { command?: string; args?: string[]; enabled: boolean; malformed?: string } {
+	if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+		return { enabled: false, malformed: "malformed peer-bus entry" };
+	}
+	const obj = entry as Record<string, unknown>;
+	const enabled =
+		"enabled" in obj ? obj.enabled !== false : obj.disabled === true ? false : true;
+	if ("transport" in obj) {
+		const t = obj.transport;
+		if (!t || typeof t !== "object" || Array.isArray(t)) {
+			return { enabled, malformed: "malformed peer-bus transport" };
+		}
+		const rec = t as Record<string, unknown>;
+		if (rec.type !== "stdio") {
+			return { enabled, malformed: `unexpected transport type '${String(rec.type ?? "")}' (expected stdio)` };
+		}
+		const command = typeof rec.command === "string" ? rec.command : undefined;
+		const args = Array.isArray(rec.args) ? (rec.args as string[]) : undefined;
+		return { command, args, enabled };
+	}
+	const command = typeof obj.command === "string" ? obj.command : undefined;
+	const args = Array.isArray(obj.args) ? (obj.args as string[]) : undefined;
+	return { command, args, enabled };
+}
+
+function upsertT3Code(
+	filePath: string,
+	buildCommand: (previous: unknown) => string,
+	args: string[],
+	dryRun: boolean,
+	clearStoreEnv = false,
+): HarnessResult {
+	const loaded = readJsonObject(filePath);
+	if (!loaded.ok) {
+		return { harness: "t3-code", configPath: filePath, status: "error", detail: loaded.error };
+	}
+	const root = loaded.data;
+	const existingContainer = root.mcpServers;
+	if (
+		existingContainer !== undefined &&
+		(typeof existingContainer !== "object" || existingContainer === null || Array.isArray(existingContainer))
+	) {
+		return {
+			harness: "t3-code",
+			configPath: filePath,
+			status: "error",
+			detail: `expected 'mcpServers' in ${filePath} to be an object`,
+		};
+	}
+	const servers: Record<string, unknown> = existingContainer
+		? { ...(existingContainer as Record<string, unknown>) }
+		: {};
+	const previous = servers["peer-bus"];
+	const command = buildCommand(previous);
+	const preservedEnv = extractT3CodeEnvVars(previous, clearStoreEnv);
+
+	const desiredTransport: Record<string, unknown> = {
+		type: "stdio",
+		command,
+		args,
+		...(preservedEnv.length > 0 ? { env: preservedEnv } : {}),
+	};
+	const merged: Record<string, unknown> = {
+		enabled: true,
+		transport: desiredTransport,
+	};
+
+	// Treat T3 Code's serialized `transport.env: []` as equivalent to omitted `env`
+	// so re-running `peer-bus setup` after T3 Code saves settings is a clean no-op.
+	const normalizeForEq = (val: unknown): unknown => {
+		if (!val || typeof val !== "object" || Array.isArray(val)) return val;
+		const obj = { ...(val as Record<string, unknown>) };
+		if (obj.transport && typeof obj.transport === "object" && !Array.isArray(obj.transport)) {
+			const t = { ...(obj.transport as Record<string, unknown>) };
+			if (Array.isArray(t.env) && t.env.length === 0) delete t.env;
+			obj.transport = t;
+		}
+		return obj;
+	};
+
+	if (previous !== undefined && deepEqual(normalizeForEq(previous), normalizeForEq(merged))) {
+		return { harness: "t3-code", configPath: filePath, status: "unchanged", detail: "already up to date" };
+	}
+	servers["peer-bus"] = merged;
+	const next = { ...root, mcpServers: servers };
+	if (!dryRun) {
+		writeAtomic(filePath, `${JSON.stringify(next, null, 2)}\n`);
+	}
+	return {
+		harness: "t3-code",
+		configPath: filePath,
+		status: previous === undefined ? "configured" : "updated",
+		detail: dryRun
+			? `would ${previous === undefined ? "add" : "update"} mcpServers["peer-bus"]`
+			: `${previous === undefined ? "added" : "updated"} mcpServers["peer-bus"]`,
 	};
 }
 
@@ -2054,7 +2241,9 @@ export function runSetup(options: SetupOptions = {}, envInput?: SetupEnv): Setup
 		? options.only
 		: options.all
 			? [...ALL_HARNESSES]
-			: ALL_HARNESSES.filter((h) => detectHarness(h, env.homeDir, env.which, env.platform, env.appDataDir));
+			: ALL_HARNESSES.filter((h) =>
+					detectHarness(h, env.homeDir, env.which, env.platform, env.appDataDir, env.t3HomeDir),
+				);
 
 	const selected = new Set(targets);
 	const scopedUrlOnly = Boolean(storeSel.postgresUrl && options.only && !selected.has("omp"));
@@ -2121,7 +2310,7 @@ export function runSetup(options: SetupOptions = {}, envInput?: SetupEnv): Setup
 	const results: HarnessResult[] = [];
 
 	for (const harness of ALL_HARNESSES) {
-		const configPath = configPathFor(harness, env.homeDir, env.platform, env.appDataDir);
+		const configPath = configPathFor(harness, env.homeDir, env.platform, env.appDataDir, env.t3HomeDir);
 		if (!selected.has(harness)) {
 			results.push({ harness, configPath, status: "skipped", detail: "not detected" });
 			continue;
@@ -2259,6 +2448,15 @@ export function runSetup(options: SetupOptions = {}, envInput?: SetupEnv): Setup
 					storeSel.hasExplicit,
 				);
 				break;
+			case "t3-code":
+				res = upsertT3Code(
+					configPath,
+					(prev) => commandForEntry(prev, preservedScopedPg),
+					mcpArgs,
+					dryRun,
+					storeSel.hasExplicit,
+				);
+				break;
 			case "opencode":
 				res = upsertJsonMcp(
 					harness,
@@ -2308,7 +2506,7 @@ export function runUninstall(
 	const results: HarnessResult[] = [];
 
 	for (const harness of targets) {
-		const configPath = configPathFor(harness, env.homeDir, env.platform, env.appDataDir);
+		const configPath = configPathFor(harness, env.homeDir, env.platform, env.appDataDir, env.t3HomeDir);
 		let res: HarnessResult;
 		switch (harness) {
 			case "omp":
@@ -2381,6 +2579,9 @@ export function runUninstall(
 			case "hermes":
 				res = removeHermes(configPath, dryRun);
 				break;
+			case "t3-code":
+				res = removeJsonMcp(harness, configPath, "mcpServers", dryRun);
+				break;
 			case "opencode":
 				res = removeJsonMcp(harness, configPath, "mcp", dryRun);
 				break;
@@ -2429,9 +2630,10 @@ function inspectHarnessHealth(
 	which: (bin: string) => string | null,
 	platform: NodeJS.Platform = process.platform,
 	appDataDir = process.env.APPDATA ?? join(homeDir, "AppData", "Roaming"),
+	t3HomeDir = join(homeDir, ".t3"),
 ): DoctorHarnessStatus {
-	const configPath = configPathFor(harness, homeDir, platform, appDataDir);
-	const detected = detectHarness(harness, homeDir, which, platform, appDataDir);
+	const configPath = configPathFor(harness, homeDir, platform, appDataDir, t3HomeDir);
+	const detected = detectHarness(harness, homeDir, which, platform, appDataDir, t3HomeDir);
 
 	if (harness === "omp") {
 		const info = inspectPath(configPath);
@@ -2553,6 +2755,15 @@ function inspectHarnessHealth(
 		const check = checkCommandHealth(cmdArr?.[0], cmdArr?.slice(1), which);
 		return { harness, configPath, detected: true, configured: true, ...check };
 	}
+	if (harness === "t3-code") {
+		const parsed = parseT3CodePeerBus(entry);
+		if (parsed.malformed) {
+			return { harness, configPath, detected: true, configured: true, healthy: false, detail: parsed.malformed };
+		}
+		const check = checkCommandHealth(parsed.command, parsed.args, which);
+		const suffix = parsed.enabled ? "" : " (disabled in T3 Code settings)";
+		return { harness, configPath, detected: true, configured: true, healthy: check.healthy, detail: `${check.detail}${suffix}` };
+	}
 	const command = typeof entry.command === "string" ? entry.command : undefined;
 	const args = Array.isArray(entry.args) ? (entry.args as string[]) : undefined;
 	const check = checkCommandHealth(command, args, which);
@@ -2632,7 +2843,7 @@ export async function runDoctor(storeConfig: StoreConfig = {}, envInput?: SetupE
 	}
 
 	const harnesses = ALL_HARNESSES.map((h) =>
-		inspectHarnessHealth(h, env.homeDir, env.which, env.platform, env.appDataDir),
+		inspectHarnessHealth(h, env.homeDir, env.which, env.platform, env.appDataDir, env.t3HomeDir),
 	);
 	const anyBroken = harnesses.some((h) => !h.healthy);
 
