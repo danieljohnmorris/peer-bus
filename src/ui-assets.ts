@@ -243,6 +243,24 @@ export const INDEX_HTML = `<!doctype html>
       <div class="ws-scroll">
         <!-- VIEW: Waiting on you / Inbox -->
         <div id="view-inbox" class="ws-inner view">
+          <section class="pulse-strip" id="fleet-pulse" aria-label="Fleet pulse">
+            <button type="button" class="pulse-tile" id="pulse-agents-btn">
+              <span class="pulse-label">Agents</span>
+              <span class="pulse-val" id="pulse-agents-val">0</span>
+              <span class="pulse-sub" id="pulse-agents-sub">0 working</span>
+            </button>
+            <button type="button" class="pulse-tile" id="pulse-nodes-btn">
+              <span class="pulse-label">Nodes</span>
+              <span class="pulse-val" id="pulse-nodes-val">0</span>
+              <span class="pulse-sub" id="pulse-nodes-sub">local only</span>
+            </button>
+            <button type="button" class="pulse-tile" id="pulse-tasks-btn">
+              <span class="pulse-label">Active tasks</span>
+              <span class="pulse-val" id="pulse-tasks-val">0</span>
+              <span class="pulse-sub" id="pulse-tasks-sub">all clear</span>
+            </button>
+          </section>
+
           <section class="section" id="inbox-attention-sec">
             <div class="section-head">
               <h1 class="section-title">Waiting on you</h1>
@@ -252,6 +270,14 @@ export const INDEX_HTML = `<!doctype html>
             <div id="inbox-asks" class="stack"></div>
             <div id="inbox-stale" class="stack"></div>
             <div id="inbox-empty" class="empty-note hidden">Nothing waiting on you right now.</div>
+          </section>
+
+          <section class="section hidden" id="inbox-running-sec" aria-label="Running tasks">
+            <div class="section-head">
+              <h2 class="section-title">Running tasks</h2>
+              <span id="inbox-running-meta" class="section-meta">0 running</span>
+            </div>
+            <div id="inbox-running-list" class="flat-list"></div>
           </section>
 
           <section class="section hidden" id="nodes-strip-sec" aria-label="Compute nodes">
@@ -979,6 +1005,60 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 .attach-link { color: var(--accent); font-family: var(--mono); font-size: 12px; text-decoration: none; }
 .attach-link:hover { text-decoration: underline; }
 
+/* Fleet Pulse Strip (glanceable mobile + desktop overview) */
+.pulse-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.pulse-tile {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 10px 12px;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  cursor: pointer;
+}
+.pulse-tile:hover { border-color: var(--line-strong); background: var(--hover); }
+.pulse-label {
+  font-size: 11px;
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink-3);
+}
+.pulse-val {
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  line-height: 1.15;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+.pulse-val.pulse-accent { color: var(--accent); }
+.pulse-val.pulse-warn { color: var(--warn-ink); }
+.pulse-sub {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--ink-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.run-row-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+.run-row-left .dot { flex-shrink: 0; }
+.lease-timer { white-space: nowrap; flex-shrink: 0; }
+
 /* Tasks */
 /* Nodes capacity strip */
 .nodes-grid {
@@ -1601,6 +1681,10 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   .ev-ts { display: none; }
   .task-row { flex-direction: column; align-items: flex-start; gap: 6px; }
   .task-right { padding-left: 25px; justify-content: flex-start; }
+  .pulse-strip { gap: 8px; }
+  .pulse-tile { padding: 9px 10px; }
+  .pulse-val { font-size: 18px; }
+  .pulse-sub { font-size: 10.5px; }
 }
 `;
 
@@ -2597,6 +2681,106 @@ export const APP_JS = String.raw`(() => {
     const sessions = data.sessions || [];
     const taskByOwner = buildTaskOwnerMap(data.tasks);
     const { trees, staleGhosts, liveCount } = buildSessionTrees(sessions, taskByOwner);
+    const nodes = Array.isArray(data.nodes) ? data.nodes : [];
+    const nodeIds = new Set(nodes.map((n) => n.id));
+    const agentTrees = trees.filter((tr) => !nodeIds.has(tr.parent.s.id) && tr.parent.s.agent !== "node");
+    const agentCount = agentTrees.length > 0 ? agentTrees.length : Math.max(0, liveCount - nodes.length);
+    const workingCount = agentTrees.filter((tr) => tr.groupBucket === "working" || tr.groupBucket === "waiting").length;
+    const totalBusySlots = nodes.reduce((acc, n) => acc + (n.telemetry ? n.telemetry.slots_busy : 0), 0);
+    const totalMaxSlots = nodes.reduce((acc, n) => acc + (n.telemetry ? n.telemetry.slots_max : 0), 0);
+    const nowMs = Date.now();
+    const runningTasks = (data.tasks || [])
+      .filter((t) => {
+        if (t.status !== "claimed") return false;
+        if (!t.lease_expires_at) return true;
+        const exp = Date.parse(t.lease_expires_at);
+        return Number.isNaN(exp) || exp > nowMs;
+      })
+      .sort((a, b) => (Date.parse(a.lease_expires_at || "") || 0) - (Date.parse(b.lease_expires_at || "") || 0));
+
+    // Fleet Pulse strip (glanceable mobile + desktop overview)
+    const pulseAgentsVal = el("pulse-agents-val");
+    const pulseAgentsSub = el("pulse-agents-sub");
+    if (pulseAgentsVal) {
+      pulseAgentsVal.textContent = String(agentCount);
+      pulseAgentsVal.className = workingCount > 0 ? "pulse-val pulse-accent" : "pulse-val";
+    }
+    if (pulseAgentsSub) {
+      pulseAgentsSub.textContent = workingCount > 0 ? workingCount + " working" : (agentCount > 0 ? "all idle" : "none live");
+    }
+    const pulseNodesVal = el("pulse-nodes-val");
+    const pulseNodesSub = el("pulse-nodes-sub");
+    if (pulseNodesVal) {
+      pulseNodesVal.textContent = String(nodes.length);
+      pulseNodesVal.className = totalBusySlots > 0 ? "pulse-val pulse-accent" : "pulse-val";
+    }
+    if (pulseNodesSub) {
+      pulseNodesSub.textContent = nodes.length > 0 ? "slots " + totalBusySlots + "/" + totalMaxSlots : "local only";
+    }
+    const pulseTasksVal = el("pulse-tasks-val");
+    const pulseTasksSub = el("pulse-tasks-sub");
+    if (pulseTasksVal) {
+      pulseTasksVal.textContent = String(runningTasks.length + waitingHuman.length);
+      pulseTasksVal.className =
+        waitingHuman.length > 0
+          ? "pulse-val pulse-warn"
+          : runningTasks.length > 0
+            ? "pulse-val pulse-accent"
+            : "pulse-val";
+    }
+    if (pulseTasksSub) {
+      if (runningTasks.length > 0 && waitingHuman.length > 0) {
+        pulseTasksSub.textContent = runningTasks.length + " run · " + waitingHuman.length + " hold";
+      } else if (runningTasks.length > 0) {
+        pulseTasksSub.textContent = runningTasks.length + " running";
+      } else if (waitingHuman.length > 0) {
+        pulseTasksSub.textContent = waitingHuman.length + " waiting";
+      } else {
+        pulseTasksSub.textContent = "all clear";
+      }
+    }
+
+    // Running tasks quick list inside Overview / Inbox
+    const runSec = el("inbox-running-sec");
+    const runList = el("inbox-running-list");
+    const runMeta = el("inbox-running-meta");
+    if (runSec && runList) {
+      runList.replaceChildren();
+      if (runningTasks.length === 0) {
+        runSec.classList.add("hidden");
+      } else {
+        runSec.classList.remove("hidden");
+        if (runMeta) runMeta.textContent = runningTasks.length + " running";
+        for (const t of runningTasks.slice(0, 6)) {
+          const btn = mk("button", "flat-row flat-row-btn");
+          btn.type = "button";
+          const top = mk("div", "flat-row-top");
+          const left = mk("div", "run-row-left");
+          left.appendChild(mk("span", "dot dot-accent"));
+          left.appendChild(mk("span", "flat-row-title", "#" + t.id + " · " + t.title));
+          top.appendChild(left);
+          if (t.lease_expires_at) {
+            const timer = mk("span", "section-meta lease-timer", formatCountdown(t.lease_expires_at));
+            timer.dataset.expires = t.lease_expires_at;
+            top.appendChild(timer);
+          }
+          btn.appendChild(top);
+          const ownerLabel = t.claimed_by_name ? shortSessionName(t.claimed_by_name) : (t.claimed_by_id || "claimed");
+          const subBits = [ownerLabel];
+          if (t.channel) subBits.push("#" + t.channel);
+          btn.appendChild(mk("div", "flat-row-sub", subBits.join(" · ")));
+          btn.addEventListener("click", () => {
+            if (t.claimed_by_id && (data.sessions || []).some((s) => s.id === t.claimed_by_id)) {
+              setView("detail", t.claimed_by_id);
+            } else {
+              setView("tasks");
+            }
+          });
+          runList.appendChild(btn);
+        }
+      }
+    }
+
     const liveMeta = staleGhosts.length > 0 ? liveCount + " live · " + staleGhosts.length + " stale" : liveCount + " live";
     if (el("inbox-apps-meta")) el("inbox-apps-meta").textContent = liveMeta;
     if (el("mobile-apps-meta")) el("mobile-apps-meta").textContent = liveMeta;
@@ -4653,6 +4837,29 @@ export const APP_JS = String.raw`(() => {
     if (state.view === "detail" && state.detailSubtab === "transcript" && state.selectedSessionId) {
       void loadTranscript(state.selectedSessionId);
     }
+  }
+
+  if (el("pulse-agents-btn")) {
+    el("pulse-agents-btn").addEventListener("click", () => {
+      if (typeof window !== "undefined" && window.innerWidth <= 760) {
+        setView("apps");
+      } else if (el("inbox-apps-list")) {
+        el("inbox-apps-list").scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    });
+  }
+  if (el("pulse-nodes-btn")) {
+    el("pulse-nodes-btn").addEventListener("click", () => {
+      const sec = el("nodes-strip-sec");
+      if (sec && !sec.classList.contains("hidden")) {
+        sec.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    });
+  }
+  if (el("pulse-tasks-btn")) {
+    el("pulse-tasks-btn").addEventListener("click", () => {
+      setView("tasks");
+    });
   }
 
   el("filter-form").addEventListener("submit", (ev) => {
