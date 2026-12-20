@@ -267,6 +267,7 @@ export const INDEX_HTML = `<!doctype html>
               <span id="inbox-attention-meta" class="section-meta">0 items</span>
             </div>
             <div id="approval-strip" class="stack"></div>
+            <div id="inbox-errors" class="stack"></div>
             <div id="inbox-asks" class="stack"></div>
             <div id="inbox-stale" class="stack"></div>
             <div id="inbox-empty" class="empty-note hidden">Nothing waiting on you right now.</div>
@@ -291,7 +292,10 @@ export const INDEX_HTML = `<!doctype html>
           <section class="section">
             <div class="section-head">
               <h2 class="section-title">Live sessions by workspace</h2>
-              <span id="inbox-apps-meta" class="section-meta">0 live</span>
+              <div class="section-head-right">
+                <button type="button" id="inbox-toggle-idle" class="jv-pill hidden"></button>
+                <span id="inbox-apps-meta" class="section-meta">0 live</span>
+              </div>
             </div>
             <div id="inbox-apps-list" class="flat-list"></div>
           </section>
@@ -1586,6 +1590,178 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   border-bottom: 1px solid var(--line-soft);
   font-size: 12.5px;
 }
+
+/* Option A: Human-readable triage cards & chronological chat viewer */
+.section-head-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.error-box { border-color: rgba(232, 92, 92, 0.45); background: rgba(232, 92, 92, 0.06); }
+.error-box .nudge-heading { color: var(--ink); }
+.pill-err {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(232, 92, 92, 0.45);
+  background: rgba(232, 92, 92, 0.14);
+  color: var(--err);
+  font-size: 11px;
+  font-weight: 600;
+  font-family: var(--mono);
+}
+.preview-quote {
+  margin-top: 5px;
+  font-size: 12.5px;
+  line-height: 1.42;
+  color: var(--ink-2);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.preview-quote-err { color: var(--err); }
+.tool-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+}
+.tool-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--rail);
+  color: var(--ink-2);
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+button.tool-pill { cursor: pointer; }
+button.tool-pill:hover { border-color: var(--ink-3); color: var(--ink); }
+.tool-pill-ok { border-color: rgba(75, 196, 111, 0.35); color: var(--ok); }
+.tool-pill-err { border-color: rgba(232, 92, 92, 0.45); color: var(--err); }
+.tool-detail-box {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--line-soft);
+  background: var(--rail);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--ink-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.human-msg-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: 4px 0 2px;
+}
+.human-msg-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  background: var(--rail);
+  color: var(--ink-2);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+.human-msg-title { font-size: 13.5px; font-weight: 600; color: var(--ink); overflow-wrap: anywhere; }
+.human-msg-summary { margin: 2px 0 0; font-size: 12.5px; line-height: 1.45; color: var(--ink-2); overflow-wrap: anywhere; }
+.flat-row-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+/* Chronological Chat Log Viewer */
+.transcript-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 8px;
+  border: 1px solid var(--line-soft);
+  border-radius: 7px;
+  background: var(--rail);
+  margin-bottom: 10px;
+}
+.transcript-toolbar-left { font-size: 11.5px; font-family: var(--mono); color: var(--ink-3); }
+.transcript-toolbar-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.chat-stream {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 2px 0 8px;
+}
+.chat-row {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.chat-row-user { align-items: flex-end; }
+.chat-row-assistant { align-items: flex-start; }
+.chat-bubble {
+  max-width: 90%;
+  min-width: 0;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  overflow-wrap: anywhere;
+}
+.chat-user {
+  max-width: 84%;
+  background: var(--rail);
+  border-color: var(--line);
+}
+.chat-assistant {
+  max-width: 94%;
+  background: var(--surface);
+  border-color: var(--line-soft);
+}
+.chat-error {
+  border-color: rgba(232, 92, 92, 0.48);
+  background: rgba(232, 92, 92, 0.06);
+}
+.chat-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 4px;
+  font-size: 11.5px;
+}
+.chat-body {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.chat-body.clamped {
+  display: -webkit-box;
+  -webkit-line-clamp: 9;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
 .event-row:last-child { border-bottom: none; }
 .ev-seq { font-family: var(--mono); color: var(--ink-3); font-variant-numeric: tabular-nums; }
 .ev-type { font-family: var(--mono); color: var(--ink-2); }
@@ -1685,6 +1861,9 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   .pulse-tile { padding: 9px 10px; }
   .pulse-val { font-size: 18px; }
   .pulse-sub { font-size: 10.5px; }
+  .chat-user { max-width: 92%; }
+  .chat-assistant { max-width: 98%; }
+  .chat-bubble { padding: 8px 10px; }
 }
 `;
 
@@ -1698,7 +1877,13 @@ export const APP_JS = String.raw`(() => {
     detailSubtab: "thread",
     detailUserPickedTab: false,
     transcriptBySession: new Map(),
+    transcriptLimits: new Map(),
     transcriptLoadingId: null,
+    transcriptsEnabled: false,
+    transcriptShowTools: true,
+    expandedToolKeys: new Set(),
+    showIdleApps: false,
+    rawMsgIds: new Set(),
     rosterGroupBy: "status",
     channel: "",
     label: "",
@@ -1820,16 +2005,156 @@ export const APP_JS = String.raw`(() => {
   const BOILERPLATE_ACTIVITY_RE =
     /^(?:complete assignment thoroughly:?|\[wait interrupted[^\]]*\]|\.{1,3}|try again|tatus|status|ok|yes|no|continue|#+\s*(?:target|task|assignment)\s*:?)$/i;
 
+  const ERROR_SESSION_RE =
+    /(?:✘|✗|✖|retry failed|couldn't connect|connection refused|econnrefused|etimedout|enotfound|unhandled|fatal:|rate limit|429\b|502\b|503\b|command failed|crash(?:ed)?\b)/i;
+
   function cleanTextLine(raw) {
     if (!raw) return "";
     const line = String(raw).split("\n").map((s) => s.trim()).find((s) => s.length > 0 && !BOILERPLATE_ACTIVITY_RE.test(s)) || "";
     return line.length > 110 ? line.slice(0, 109) + "…" : line;
   }
 
+  function humanizeSessionLabel(raw) {
+    if (!raw) return "";
+    let s = String(raw).trim();
+    if (!s) return "";
+    // Strip redundant leading [repo@branch] bracket prefix if followed by real text
+    const bracketed = /^\[[^\]\n]{2,64}\]\s+(.+)$/.exec(s);
+    if (bracketed && bracketed[1] && bracketed[1].trim()) {
+      s = bracketed[1].trim();
+    }
+    // Condense raw pasted URL labels cleanly
+    if (isSafeHttpUrl(s) && !/\s/.test(s)) {
+      try {
+        const u = new URL(s);
+        const pathPart = u.pathname && u.pathname !== "/" ? u.pathname : "";
+        const compact = u.host.replace(/^www\./i, "") + pathPart;
+        return compact.length > 56 ? compact.slice(0, 55) + "…" : compact;
+      } catch {
+        // fall through
+      }
+    }
+    return s;
+  }
+
+  function detectSessionError(session, preview) {
+    if (!session) return { isError: false, title: "", detail: "" };
+    const age = Number(session.age_seconds ?? 0);
+    if (age > GHOST_SESSION_SECONDS) return { isError: false, title: "", detail: "" };
+    const rawLabel = session.label ? String(session.label).trim() : "";
+    const rawAct = session.activity ? String(session.activity).trim() : "";
+    let src = "";
+    if (rawLabel && ERROR_SESSION_RE.test(rawLabel)) src = rawLabel;
+    else if (rawAct && ERROR_SESSION_RE.test(rawAct)) src = rawAct;
+    else if (preview && preview.is_error && preview.last_text) src = String(preview.last_text).trim();
+    if (!src) return { isError: false, title: "", detail: "" };
+
+    const stripped = src.replace(/^[✘✗✖⚠\s]+/, "").trim();
+    const firstLine = stripped.split("\n").map((l) => l.trim()).find(Boolean) || stripped;
+    let shortTitle = "session error";
+    const retryMatch = /retry failed(?:\s+after\s+(\d+)\s+attempts?)?[:\s-]*(.*)$/i.exec(firstLine);
+    if (retryMatch) {
+      shortTitle = "retry loop failed";
+    } else if (/couldn't connect|connection refused|econnrefused/i.test(firstLine)) {
+      shortTitle = "connection refused";
+    } else if (/etimedout|timed out/i.test(firstLine)) {
+      shortTitle = "request timed out";
+    } else if (/rate limit|429\b/i.test(firstLine)) {
+      shortTitle = "rate limited (429)";
+    } else if (/502\b|503\b/i.test(firstLine)) {
+      shortTitle = "upstream unavailable";
+    } else if (/command failed/i.test(firstLine)) {
+      shortTitle = "command failed";
+    } else if (/fatal:|crash/i.test(firstLine)) {
+      shortTitle = "crashed";
+    }
+    const detail = firstLine.length > 160 ? firstLine.slice(0, 159) + "…" : firstLine;
+    return { isError: true, title: shortTitle, detail };
+  }
+
+  function parseHumanMessage(m) {
+    if (!m) return null;
+    const rawText = String(m.text || "").trim();
+    const data = m.data && typeof m.data === "object" ? m.data : null;
+
+    // 1. Structured offload-result/v1
+    if (data && data.schema === "offload-result/v1") {
+      const code = typeof data.exit_code === "number" ? data.exit_code : null;
+      const host = typeof data.host === "string" ? data.host : "";
+      const dur = typeof data.duration_ms === "number" ? (data.duration_ms / 1000).toFixed(1) + "s" : "";
+      const badge = code === 0 ? "offload ok" : "offload failed";
+      const bits = [code !== null ? "exit " + code : null, dur || null, host ? "on " + host : null].filter(Boolean);
+      const title = bits.length > 0 ? bits.join(" · ") : "Offload finished";
+      const summary = cleanTextLine(rawText || (typeof data.summary === "string" ? data.summary : ""));
+      return { badge, title, summary };
+    }
+
+    // 2. Structured offload/v1
+    if (data && data.schema === "offload/v1") {
+      const mode = typeof data.mode === "string" ? data.mode : "compute";
+      const cmd = Array.isArray(data.cmd) ? data.cmd.join(" ") : (typeof data.prompt === "string" ? data.prompt : "");
+      const title = cmd ? cleanTextLine(cmd) : "Offload request";
+      const repo = typeof data.repo === "string" ? data.repo : "";
+      return { badge: "offload · " + mode, title, summary: repo ? "repo " + repo : "" };
+    }
+
+    // 3. Structured handoff/v1
+    if (data && data.schema === "handoff/v1") {
+      const st = typeof data.status === "string" ? data.status : "update";
+      const sum = typeof data.summary === "string" ? data.summary : cleanTextLine(rawText);
+      const br = typeof data.branch === "string" ? "branch " + data.branch : "";
+      return { badge: "handoff · " + st, title: cleanTextLine(sum || "Session handoff"), summary: br };
+    }
+
+    if (!rawText) return null;
+
+    // 4. Device / resource CLAIM or RELEASE wire pattern (e.g. "CLAIM Pixel 6a (bluejay, 24031JEGR...) ...")
+    const claimMatch = /^(CLAIM|RELEASE)\s+([^\n(—–-]{2,64})(?:\s*\(([^)]+)\))?([\s\S]*)$/i.exec(rawText);
+    if (claimMatch) {
+      const verb = claimMatch[1].toUpperCase();
+      const target = claimMatch[2].trim();
+      const rest = (claimMatch[4] || "").replace(/^[\s—–:.-]+/, "").trim();
+      const firstSentence = rest.split("\n").map((l) => l.trim()).find(Boolean) || "";
+      const summary = firstSentence.length > 140 ? firstSentence.slice(0, 139) + "…" : firstSentence;
+      return {
+        badge: verb === "CLAIM" ? "claimed" : "released",
+        title: (verb === "CLAIM" ? "Claimed " : "Released ") + target,
+        summary,
+      };
+    }
+
+    // 5. Plain-text "offload: <cmd>" wire line
+    const offMatch = /^offload:\s*(.+)$/is.exec(rawText);
+    if (offMatch && offMatch[1]) {
+      const rest = offMatch[1].trim();
+      const firstLine = rest.split("\n")[0].trim();
+      return {
+        badge: "offload",
+        title: firstLine.length > 90 ? firstLine.slice(0, 89) + "…" : firstLine,
+        summary: rest.includes("\n") ? cleanTextLine(rest.split("\n").slice(1).join(" ")) : "",
+      };
+    }
+
+    return null;
+  }
+
   function resolveSessionHeadline(session, latestMsgBySession) {
-    if (session.label && String(session.label).trim()) return String(session.label).trim();
+    const preview = state.snapshot && state.snapshot.transcript_previews
+      ? state.snapshot.transcript_previews[session.id]
+      : null;
+    const errInfo = detectSessionError(session, preview);
+    if (errInfo.isError) {
+      return deriveAppName(session) + " · " + errInfo.title;
+    }
+    if (session.label && String(session.label).trim()) {
+      return humanizeSessionLabel(session.label);
+    }
     const act = session.activity ? String(session.activity).trim() : "";
-    if (act && !BOILERPLATE_ACTIVITY_RE.test(act)) return act;
+    if (act && !BOILERPLATE_ACTIVITY_RE.test(act)) return humanizeSessionLabel(act);
+    if (preview && preview.last_text) {
+      const snip = cleanTextLine(preview.last_text);
+      if (snip) return snip;
+    }
     const msg = latestMsgBySession && latestMsgBySession.get(session.id);
     if (msg) {
       const snippet = cleanTextLine(msg.text);
@@ -2035,11 +2360,14 @@ export const APP_JS = String.raw`(() => {
     return d.toISOString().slice(11, 19);
   }
 
-  function setView(nextView, sessionId) {
+  function setView(nextView, sessionId, opts) {
     const prevSession = state.selectedSessionId;
     state.view = nextView;
     if (sessionId !== undefined) state.selectedSessionId = sessionId;
-    if (nextView === "detail" && state.selectedSessionId !== prevSession) {
+    if (nextView === "detail" && opts && opts.subtab) {
+      state.detailUserPickedTab = true;
+      state.detailSubtab = opts.subtab;
+    } else if (nextView === "detail" && state.selectedSessionId !== prevSession) {
       state.detailUserPickedTab = false;
       state.detailSubtab = "thread";
     }
@@ -2071,10 +2399,21 @@ export const APP_JS = String.raw`(() => {
       updateCrumb(state.snapshot);
       if (nextView === "detail") {
         renderDetail(state.snapshot);
-        if (state.selectedSessionId) void loadTranscript(state.selectedSessionId);
+        if (state.selectedSessionId && state.transcriptsEnabled) void loadTranscript(state.selectedSessionId);
       }
       syncComposerTarget();
+      if (nextView === "detail" && opts && opts.focusSteer && el("steer-input")) {
+        try { el("steer-input").focus(); } catch {}
+      }
     }
+  }
+
+  function openSessionChat(sessionId) {
+    setView("detail", sessionId, { subtab: "transcript" });
+  }
+
+  function openSessionSteer(sessionId) {
+    setView("detail", sessionId, { focusSteer: true });
   }
 
   for (const btn of document.querySelectorAll(".nav-item")) {
@@ -2244,7 +2583,17 @@ export const APP_JS = String.raw`(() => {
       return !owner || (owner.age_seconds ?? 0) > STALE_SECONDS;
     });
 
-    return { waitingHuman, unansweredAsks, staleClaims };
+    const previews = data.transcript_previews && typeof data.transcript_previews === "object"
+      ? data.transcript_previews
+      : {};
+    const erroredSessions = [];
+    for (const s of sessions) {
+      if ((s.agent || "").toLowerCase() === "node") continue;
+      const err = detectSessionError(s, previews[s.id]);
+      if (err.isError) erroredSessions.push({ session: s, err });
+    }
+
+    return { waitingHuman, unansweredAsks, staleClaims, erroredSessions };
   }
 
   function groupSessionsByApp(sessions) {
@@ -2342,6 +2691,12 @@ export const APP_JS = String.raw`(() => {
     }
 
     if (onInspect && t.claimed_by_id) {
+      if (state.transcriptsEnabled) {
+        const chatBtn = mk("button", "text-action", "Chat log");
+        chatBtn.type = "button";
+        chatBtn.addEventListener("click", () => openSessionChat(t.claimed_by_id));
+        controls.appendChild(chatBtn);
+      }
       const inspBtn = mk("button", "text-action", "Inspect session");
       inspBtn.type = "button";
       inspBtn.addEventListener("click", () => onInspect(t.claimed_by_id));
@@ -2353,6 +2708,10 @@ export const APP_JS = String.raw`(() => {
 
   function renderSessionRow(s, info, latestMsgBySession, includeAppPrefix, childCount, workingChildren) {
     const { bucket, heldTask, effTask, isStale, isGhost } = info;
+    const preview = state.snapshot && state.snapshot.transcript_previews
+      ? state.snapshot.transcript_previews[s.id]
+      : null;
+    const errInfo = !isGhost ? detectSessionError(s, preview) : { isError: false, title: "", detail: "" };
     const effectiveWorking = bucket === "working" || (workingChildren > 0 && bucket !== "waiting" && !isGhost);
     const rowCls = "agent-row"
       + (effectiveWorking ? " is-working" : bucket === "waiting" ? " is-waiting" : "")
@@ -2362,30 +2721,39 @@ export const APP_JS = String.raw`(() => {
     btn.addEventListener("click", () => setView("detail", s.id));
 
     const top = mk("div", "agent-row-top");
-    const dotCls = effTask === "waiting_human" ? "dot dot-warn"
+    const dotCls = errInfo.isError ? "dot dot-err"
+      : effTask === "waiting_human" ? "dot dot-warn"
       : isStale && !isGhost ? "dot dot-err"
       : effectiveWorking ? "dot dot-accent" : "dot dot-idle";
     top.appendChild(mk("span", dotCls));
     const headline = resolveSessionHeadline(s, latestMsgBySession);
     top.appendChild(mk("span", "agent-name", headline));
     const right = mk("span", "agent-right");
-    if (effectiveWorking) right.appendChild(mkWorkingDots());
+    if (effectiveWorking && !errInfo.isError) right.appendChild(mkWorkingDots());
     right.appendChild(mk("span", "agent-age", formatAge(s.age_seconds)));
     top.appendChild(right);
     btn.appendChild(top);
 
     const act = s.activity ? String(s.activity).trim() : "";
-    if (s.label && act && act !== s.label && !BOILERPLATE_ACTIVITY_RE.test(act)) {
+    if (errInfo.isError && errInfo.detail) {
+      btn.appendChild(mk("div", "agent-sub", errInfo.detail));
+    } else if (s.label && act && act !== s.label && !BOILERPLATE_ACTIVITY_RE.test(act)) {
       btn.appendChild(mk("div", "agent-sub", act));
+    } else if (preview && preview.last_text && preview.last_text !== headline) {
+      btn.appendChild(mk("div", "agent-sub", preview.last_text));
     }
 
     const meta = mk("div", "agent-meta");
     const statusText = isGhost ? "stale"
+      : errInfo.isError ? "errored"
       : effTask === "waiting_human" ? "waiting"
       : isStale ? "stale"
       : effectiveWorking ? "working"
       : "idle";
-    const statusCls = effTask === "waiting_human" ? "st-warn" : isStale && !isGhost ? "st-err" : effectiveWorking ? "st-work" : "";
+    const statusCls = errInfo.isError ? "st-err"
+      : effTask === "waiting_human" ? "st-warn"
+      : isStale && !isGhost ? "st-err"
+      : effectiveWorking ? "st-work" : "";
     meta.appendChild(mk("span", statusCls, statusText));
     const bits = [];
     if (includeAppPrefix) bits.push(deriveAppName(s));
@@ -2571,8 +2939,8 @@ export const APP_JS = String.raw`(() => {
   }
 
   function renderInbox(data) {
-    const { waitingHuman, unansweredAsks, staleClaims } = computeAttention(data);
-    const total = waitingHuman.length + unansweredAsks.length + staleClaims.length;
+    const { waitingHuman, unansweredAsks, staleClaims, erroredSessions } = computeAttention(data);
+    const total = waitingHuman.length + erroredSessions.length + unansweredAsks.length + staleClaims.length;
     const countEl = el("nav-inbox-count");
     if (countEl) {
       countEl.textContent = String(total);
@@ -2586,6 +2954,45 @@ export const APP_JS = String.raw`(() => {
     approvalStrip.replaceChildren();
     for (const t of waitingHuman) {
       approvalStrip.appendChild(buildApprovalCard(t, (sid) => setView("detail", sid)));
+    }
+
+    const errorsBox = el("inbox-errors");
+    if (errorsBox) {
+      errorsBox.replaceChildren();
+      for (const { session: s, err } of erroredSessions.slice(0, 6)) {
+        const box = mk("div", "nudge-box error-box");
+        const top = mk("div", "nudge-top");
+        top.appendChild(mk("span", "nudge-heading", deriveAppName(s) + " · " + err.title));
+        const rightWrap = mk("span", "section-head-right");
+        rightWrap.appendChild(mk("span", "pill-err", "Errored"));
+        rightWrap.appendChild(mk("span", "nudge-meta", formatAge(s.age_seconds) + " ago"));
+        top.appendChild(rightWrap);
+        box.appendChild(top);
+
+        const subBits = [s.agent || null, s.host || null, shortModelName(s.model) || null, shortSessionName(s.name)].filter(Boolean);
+        box.appendChild(mk("div", "muted", subBits.join(" · ")));
+        box.appendChild(mk("p", "nudge-copy", err.detail));
+
+        const controls = mk("div", "nudge-controls");
+        if (state.transcriptsEnabled) {
+          const chatBtn = mk("button", "btn-subtle", "Open Chat Log");
+          chatBtn.type = "button";
+          chatBtn.addEventListener("click", () => openSessionChat(s.id));
+          controls.appendChild(chatBtn);
+        }
+        if (state.supervisor) {
+          const steerBtn = mk("button", "btn-subtle", "Steer");
+          steerBtn.type = "button";
+          steerBtn.addEventListener("click", () => openSessionSteer(s.id));
+          controls.appendChild(steerBtn);
+        }
+        const inspectBtn = mk("button", "text-action", "Inspect session");
+        inspectBtn.type = "button";
+        inspectBtn.addEventListener("click", () => setView("detail", s.id));
+        controls.appendChild(inspectBtn);
+        box.appendChild(controls);
+        errorsBox.appendChild(box);
+      }
     }
 
     const asksBox = el("inbox-asks");
@@ -2706,7 +3113,15 @@ export const APP_JS = String.raw`(() => {
       pulseAgentsVal.className = workingCount > 0 ? "pulse-val pulse-accent" : "pulse-val";
     }
     if (pulseAgentsSub) {
-      pulseAgentsSub.textContent = workingCount > 0 ? workingCount + " working" : (agentCount > 0 ? "all idle" : "none live");
+      if (workingCount > 0 && erroredSessions.length > 0) {
+        pulseAgentsSub.textContent = workingCount + " work · " + erroredSessions.length + " err";
+      } else if (workingCount > 0) {
+        pulseAgentsSub.textContent = workingCount + " working";
+      } else if (erroredSessions.length > 0) {
+        pulseAgentsSub.textContent = erroredSessions.length + " errored";
+      } else {
+        pulseAgentsSub.textContent = agentCount > 0 ? "all idle" : "none live";
+      }
     }
     const pulseNodesVal = el("pulse-nodes-val");
     const pulseNodesSub = el("pulse-nodes-sub");
@@ -2789,6 +3204,9 @@ export const APP_JS = String.raw`(() => {
       return;
     }
     const latestMsgBySession = buildLatestMsgMap(data.messages);
+    const previews = data.transcript_previews && typeof data.transcript_previews === "object"
+      ? data.transcript_previews
+      : {};
     const byWorkspace = new Map();
     for (const tr of trees) {
       const ws = deriveAppName(tr.parent.s);
@@ -2799,30 +3217,57 @@ export const APP_JS = String.raw`(() => {
       const waiting = wsTrees.filter((tr) => tr.groupBucket === "waiting").length;
       const working = wsTrees.filter((tr) => tr.groupBucket === "working").length;
       const idle = wsTrees.filter((tr) => tr.groupBucket === "idle").length;
+      const errored = wsTrees.filter((tr) => detectSessionError(tr.parent.s, previews[tr.parent.s.id]).isError).length;
       const subagents = wsTrees.reduce((acc, tr) => acc + tr.children.length, 0);
-      const rank = waiting > 0 ? 0 : working > 0 ? 1 : 2;
-      return { app, wsTrees, waiting, working, idle, subagents, rank };
+      const rank = errored > 0 ? 0 : waiting > 0 ? 1 : working > 0 ? 2 : 3;
+      return { app, wsTrees, waiting, working, idle, errored, subagents, rank };
     });
     appSummaries.sort((a, b) => a.rank - b.rank || a.app.localeCompare(b.app));
 
-    for (const { app, wsTrees, waiting, working, idle, subagents } of appSummaries) {
+    const activeApps = appSummaries.filter((a) => a.waiting > 0 || a.working > 0 || a.errored > 0);
+    const idleApps = appSummaries.filter((a) => a.waiting === 0 && a.working === 0 && a.errored === 0);
+    const toggleIdleBtn = el("inbox-toggle-idle");
+    if (toggleIdleBtn) {
+      if (activeApps.length > 0 && idleApps.length > 0) {
+        toggleIdleBtn.classList.remove("hidden");
+        toggleIdleBtn.textContent = state.showIdleApps
+          ? "Hide " + idleApps.length + " idle"
+          : "Show " + idleApps.length + " idle";
+        toggleIdleBtn.setAttribute("aria-pressed", String(state.showIdleApps));
+      } else {
+        toggleIdleBtn.classList.add("hidden");
+      }
+    }
+    const visibleApps = activeApps.length > 0 && !state.showIdleApps ? activeApps : appSummaries;
+
+    for (const { app, wsTrees, waiting, working, idle, errored, subagents } of visibleApps) {
       const primaryTree =
+        wsTrees.find((tr) => detectSessionError(tr.parent.s, previews[tr.parent.s.id]).isError) ||
         wsTrees.find((tr) => tr.groupBucket === "waiting") ||
         wsTrees.find((tr) => tr.groupBucket === "working") ||
         wsTrees[0];
       const primary = primaryTree.parent.s;
+      const preview = previews[primary.id] || null;
       const hosts = [...new Set(wsTrees.map((tr) => tr.parent.s.host))].join(", ");
-      const row = mk("button", "flat-row flat-row-btn");
-      row.type = "button";
+      const row = mk("div", "flat-row flat-row-btn");
+      row.setAttribute("role", "button");
+      row.tabIndex = 0;
       row.addEventListener("click", () => setView("detail", primary.id));
+      row.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          setView("detail", primary.id);
+        }
+      });
 
       const top = mk("div", "flat-row-top");
       const left = mk("span", "agent-row-top");
-      const dotCls = waiting > 0 ? "dot dot-warn" : working > 0 ? "dot dot-accent" : "dot dot-idle";
+      const dotCls = errored > 0 ? "dot dot-err" : waiting > 0 ? "dot dot-warn" : working > 0 ? "dot dot-accent" : "dot dot-idle";
       left.appendChild(mk("span", dotCls));
       left.appendChild(mk("span", "flat-row-title", app));
       top.appendChild(left);
       const summary = [
+        errored > 0 ? errored + " errored" : null,
         waiting > 0 ? waiting + " waiting" : null,
         working > 0 ? working + " working" : null,
         subagents > 0 ? subagents + (subagents === 1 ? " subagent" : " subagents") : null,
@@ -2830,15 +3275,53 @@ export const APP_JS = String.raw`(() => {
       ].filter(Boolean).join(" · ");
       const right = mk("span", "agent-right");
       if (working > 0) right.appendChild(mkWorkingDots());
-      right.appendChild(mk("span", waiting > 0 ? "agent-age st-warn" : working > 0 ? "agent-age st-work" : "agent-age", summary));
+      const stCls = errored > 0 ? "agent-age st-err" : waiting > 0 ? "agent-age st-warn" : working > 0 ? "agent-age st-work" : "agent-age";
+      right.appendChild(mk("span", stCls, summary));
       top.appendChild(right);
       row.appendChild(top);
 
-      row.appendChild(mk("div", "flat-row-sub", hosts + " · " + wsTrees.map((tr) => shortSessionName(tr.parent.s.name)).join(", ")));
+      const subMeta = [
+        hosts,
+        primary.branch ? primary.branch : null,
+        wsTrees.map((tr) => shortSessionName(tr.parent.s.name)).join(", "),
+      ].filter(Boolean).join(" · ");
+      row.appendChild(mk("div", "flat-row-sub", subMeta));
+
       const primaryHeadline = resolveSessionHeadline(primary, latestMsgBySession);
       if (primaryHeadline && primaryHeadline !== shortSessionName(primary.name)) {
         row.appendChild(mk("div", "flat-row-body", primaryHeadline));
       }
+
+      if (preview && preview.last_text && preview.last_text !== primaryHeadline) {
+        const prefix = preview.last_role === "user" ? "You: " : "";
+        row.appendChild(
+          mk("div", preview.is_error ? "preview-quote preview-quote-err" : "preview-quote", prefix + "“" + preview.last_text + "”"),
+        );
+      }
+
+      if (preview && Array.isArray(preview.tools) && preview.tools.length > 0) {
+        const pills = mk("div", "tool-pills");
+        for (const tc of preview.tools.slice(0, 3)) {
+          const suffix = tc.status === "ok" ? " ✓" : tc.status === "error" ? " ✕" : "";
+          const cls = tc.status === "ok" ? "tool-pill tool-pill-ok" : tc.status === "error" ? "tool-pill tool-pill-err" : "tool-pill";
+          pills.appendChild(mk("span", cls, tc.label + suffix));
+        }
+        row.appendChild(pills);
+      }
+
+      if (state.transcriptsEnabled && preview) {
+        const foot = mk("div", "flat-row-foot");
+        foot.appendChild(mk("span", "section-meta", preview.harness + " · " + preview.turn_count_hint + " turns"));
+        const chatLink = mk("button", "text-action", "Chat log");
+        chatLink.type = "button";
+        chatLink.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          openSessionChat(primary.id);
+        });
+        foot.appendChild(chatLink);
+        row.appendChild(foot);
+      }
+
       appsList.appendChild(row);
     }
   }
@@ -3720,7 +4203,17 @@ export const APP_JS = String.raw`(() => {
 
     const textStr = String(m.text || "");
     const hasText = textStr.trim().length > 0;
-    if (hasText) {
+    const parsedHuman = parseHumanMessage(m);
+    const showingRaw = state.rawMsgIds.has(m.id);
+    if (parsedHuman && !showingRaw) {
+      const hHead = mk("div", "human-msg-head");
+      hHead.appendChild(mk("span", "human-msg-badge", parsedHuman.badge));
+      hHead.appendChild(mk("span", "human-msg-title", parsedHuman.title));
+      row.appendChild(hHead);
+      if (parsedHuman.summary) {
+        row.appendChild(mk("p", "human-msg-summary", parsedHuman.summary));
+      }
+    } else if (hasText) {
       const isLong = textStr.length > 240 || textStr.split("\n").length > 4;
       const isExpanded = state.expandedMsgIds.has(m.id);
       const body = mk("p", isLong && !isExpanded ? "act-text clamped" : "act-text", textStr);
@@ -3743,7 +4236,9 @@ export const APP_JS = String.raw`(() => {
       }
     }
 
-    const dataBlock = renderDataBlock(m);
+    const dataBlock = parsedHuman && !showingRaw && m.data && (m.data.schema === "offload/v1" || m.data.schema === "offload-result/v1" || m.data.schema === "handoff/v1")
+      ? null
+      : renderDataBlock(m);
     if (dataBlock) row.appendChild(dataBlock);
 
     const attachments = m.meta && Array.isArray(m.meta.attachments) ? m.meta.attachments : [];
@@ -3810,6 +4305,19 @@ export const APP_JS = String.raw`(() => {
         }
       });
       foot.appendChild(pinBtn);
+    }
+    if (parsedHuman) {
+      const rawBtn = mk("button", "text-action", showingRaw ? "Clean" : "Raw");
+      rawBtn.type = "button";
+      rawBtn.addEventListener("click", () => {
+        if (state.rawMsgIds.has(m.id)) state.rawMsgIds.delete(m.id);
+        else state.rawMsgIds.add(m.id);
+        if (state.snapshot) {
+          renderMessages(state.snapshot.messages, state.snapshot.reactions || {});
+          if (state.view === "detail") renderDetail(state.snapshot);
+        }
+      });
+      foot.appendChild(rawBtn);
     }
     if (showThreadBtn) {
       const rootId = m.thread_id || m.id;
@@ -3922,20 +4430,35 @@ export const APP_JS = String.raw`(() => {
     renderDetailSubtab();
   }
 
-  async function loadTranscript(sessionId) {
+  async function loadTranscript(sessionId, opts) {
     if (!sessionId) return;
+    if (!state.transcriptsEnabled) {
+      state.transcriptBySession.set(sessionId, { available: false, harness: null, reason: "disabled", turns: [] });
+      if (state.view === "detail" && state.selectedSessionId === sessionId) {
+        const sess = findSelectedSession();
+        if (sess) renderTranscriptPane(sess, countSessionMessages(sess));
+      }
+      return;
+    }
+    const limit = (opts && opts.limit) || state.transcriptLimits.get(sessionId) || 24;
+    state.transcriptLimits.set(sessionId, limit);
     state.transcriptLoadingId = sessionId;
     if (state.view === "detail" && state.selectedSessionId === sessionId) {
       const sess = findSelectedSession();
       if (sess) renderTranscriptPane(sess, countSessionMessages(sess));
     }
     try {
-      const res = await fetch("/api/sessions/" + encodeURIComponent(sessionId) + "/transcript?limit=16");
+      const res = await fetch(
+        "/api/sessions/" + encodeURIComponent(sessionId) + "/transcript?limit=" + encodeURIComponent(String(limit)) + "&order=asc",
+      );
       if (res.status === 401) {
         showAuthGate();
         return;
       }
-      if (!res.ok) {
+      if (res.status === 403) {
+        state.transcriptsEnabled = false;
+        state.transcriptBySession.set(sessionId, { available: false, harness: null, reason: "disabled", turns: [] });
+      } else if (!res.ok) {
         state.transcriptBySession.set(sessionId, { available: false, harness: null, reason: "not_found", turns: [] });
       } else {
         const data = await res.json();
@@ -3973,6 +4496,13 @@ export const APP_JS = String.raw`(() => {
     const box = el("detail-transcript");
     if (!box || !tabBtn) return;
     box.replaceChildren();
+    if (!state.transcriptsEnabled) {
+      tabBtn.textContent = "Transcript";
+      box.appendChild(
+        mk("div", "empty-note", "Local chat logs are off in read-only mode. Start with --supervisor or --transcripts to read local harness logs."),
+      );
+      return;
+    }
     const cached = state.transcriptBySession.get(sess.id);
     if (!cached) {
       tabBtn.textContent = "Transcript";
@@ -3982,61 +4512,137 @@ export const APP_JS = String.raw`(() => {
     const turns = Array.isArray(cached.turns) ? cached.turns : [];
     tabBtn.textContent = cached.available ? "Transcript (" + turns.length + ")" : "Transcript";
     if (!cached.available) {
-      const msg = cached.reason === "remote_host"
-        ? "Transcript lives on " + (cached.host || sess.host || "remote host") + " (local host reads only)."
-        : "No local harness transcript found for this session.";
+      const msg = cached.reason === "disabled"
+        ? "Local chat logs are off in read-only mode. Start with --supervisor or --transcripts to read local harness logs."
+        : cached.reason === "remote_host"
+          ? "Transcript lives on " + (cached.host || sess.host || "remote host") + " (local host reads only)."
+          : "No local harness transcript found for this session.";
       box.appendChild(mk("div", "empty-note", msg));
       return;
     }
     if (!state.detailUserPickedTab && msgCount === 0 && turns.length > 0) {
       state.detailSubtab = "transcript";
     }
-    box.appendChild(mk("div", "transcript-banner", "Local " + (cached.harness || "harness") + " transcript · newest first · read-only"));
+
+    const toolbar = mk("div", "transcript-toolbar");
+    toolbar.appendChild(
+      mk("span", "transcript-toolbar-left", "Local " + (cached.harness || "harness") + " transcript · " + turns.length + (turns.length === 1 ? " turn" : " turns") + " · oldest → newest"),
+    );
+    const actions = mk("div", "transcript-toolbar-actions");
+
+    const toolsToggle = mk("button", "jv-pill" + (state.transcriptShowTools ? " active" : ""), state.transcriptShowTools ? "Tools: on" : "Tools: off");
+    toolsToggle.type = "button";
+    toolsToggle.setAttribute("aria-pressed", String(state.transcriptShowTools));
+    toolsToggle.addEventListener("click", () => {
+      state.transcriptShowTools = !state.transcriptShowTools;
+      renderTranscriptPane(sess, msgCount);
+    });
+    actions.appendChild(toolsToggle);
+
+    const curLimit = state.transcriptLimits.get(sess.id) || 24;
+    if (cached.has_more && curLimit < 120) {
+      const olderBtn = mk("button", "jv-pill", "Load older");
+      olderBtn.type = "button";
+      olderBtn.addEventListener("click", () => {
+        const nextLimit = curLimit < 60 ? 60 : 120;
+        void loadTranscript(sess.id, { limit: nextLimit });
+      });
+      actions.appendChild(olderBtn);
+    }
+
+    const refreshBtn = mk("button", "jv-pill", "Refresh");
+    refreshBtn.type = "button";
+    refreshBtn.addEventListener("click", () => void loadTranscript(sess.id, { limit: curLimit }));
+    actions.appendChild(refreshBtn);
+
+    toolbar.appendChild(actions);
+    box.appendChild(toolbar);
+
     if (turns.length === 0) {
       box.appendChild(mk("div", "empty-note", "Transcript file is empty."));
       return;
     }
-    for (let idx = 0; idx < turns.length; idx++) {
-      const t = turns[idx];
-      const row = mk("article", "act-row");
-      const head = mk("div", "act-head");
-      const left = mk("span", "act-head-left");
-      left.appendChild(mk("span", t.role === "user" ? "act-role-user" : "act-role-assistant", t.role === "user" ? "You" : "Assistant"));
-      if (Array.isArray(t.tools) && t.tools.length > 0) {
-        left.appendChild(mk("span", "act-kind", "tools: " + t.tools.slice(0, 4).join(", ")));
-      }
-      head.appendChild(left);
+
+    // Ensure chronological oldest -> newest even if server returned desc
+    const ordered = cached.order === "desc" ? [...turns].reverse() : turns;
+    const stream = mk("div", "chat-stream");
+    for (let idx = 0; idx < ordered.length; idx++) {
+      const t = ordered[idx];
+      const isUser = t.role === "user";
+      const row = mk("article", "chat-row " + (isUser ? "chat-row-user" : "chat-row-assistant"));
+      const bubbleCls = "chat-bubble " + (isUser ? "chat-user" : "chat-assistant") + (t.is_error ? " chat-error" : "");
+      const bubble = mk("div", bubbleCls);
+
+      const head = mk("div", "chat-head");
+      head.appendChild(mk("span", isUser ? "act-role-user" : "act-role-assistant", isUser ? "You" : "Assistant"));
       if (t.ts) {
         const timeEl = mk("span", "act-time", formatRelativeTime(t.ts));
         timeEl.title = formatTs(t.ts);
         head.appendChild(timeEl);
       }
-      row.appendChild(head);
+      bubble.appendChild(head);
+
+      const toolCalls = Array.isArray(t.tool_calls) && t.tool_calls.length > 0
+        ? t.tool_calls
+        : (Array.isArray(t.tools) ? t.tools.map((name) => ({ name, label: name })) : []);
+
+      if (state.transcriptShowTools && toolCalls.length > 0) {
+        const pills = mk("div", "tool-pills");
+        const expandedDetails = [];
+        for (let ti = 0; ti < toolCalls.length; ti++) {
+          const tc = toolCalls[ti];
+          const suffix = tc.status === "ok" ? " ✓" : tc.status === "error" ? " ✕" : "";
+          const pillCls = tc.status === "ok" ? "tool-pill tool-pill-ok" : tc.status === "error" ? "tool-pill tool-pill-err" : "tool-pill";
+          const tKey = sess.id + ":" + idx + ":" + ti;
+          if (tc.detail) {
+            const pillBtn = mk("button", pillCls, tc.label + suffix);
+            pillBtn.type = "button";
+            pillBtn.title = tc.detail;
+            pillBtn.addEventListener("click", () => {
+              if (state.expandedToolKeys.has(tKey)) state.expandedToolKeys.delete(tKey);
+              else state.expandedToolKeys.add(tKey);
+              renderTranscriptPane(sess, msgCount);
+            });
+            pills.appendChild(pillBtn);
+            if (state.expandedToolKeys.has(tKey)) {
+              expandedDetails.push(mk("div", "tool-detail-box", tc.name + ": " + tc.detail));
+            }
+          } else {
+            pills.appendChild(mk("span", pillCls, tc.label + suffix));
+          }
+        }
+        bubble.appendChild(pills);
+        for (const det of expandedDetails) bubble.appendChild(det);
+      }
 
       const textStr = String(t.text || "");
-      const key = "tr:" + sess.id + ":" + idx;
-      const isLong = textStr.length > 280 || textStr.split("\n").length > 5;
-      const isExpanded = state.expandedMsgIds.has(key);
-      const body = mk("p", isLong && !isExpanded ? "act-text clamped" : "act-text", textStr);
-      row.appendChild(body);
-      if (isLong) {
-        const toggle = mk("button", "expand-btn", isExpanded ? "Show less" : "Show more");
-        toggle.type = "button";
-        toggle.addEventListener("click", () => {
-          if (state.expandedMsgIds.has(key)) {
-            state.expandedMsgIds.delete(key);
-            body.classList.add("clamped");
-            toggle.textContent = "Show more";
-          } else {
-            state.expandedMsgIds.add(key);
-            body.classList.remove("clamped");
-            toggle.textContent = "Show less";
-          }
-        });
-        row.appendChild(toggle);
+      if (textStr) {
+        const key = "tr:" + sess.id + ":" + idx;
+        const isLong = textStr.length > 500 || textStr.split("\n").length > 9;
+        const isExpanded = state.expandedMsgIds.has(key);
+        const body = mk("p", isLong && !isExpanded ? "chat-body clamped" : "chat-body", textStr);
+        bubble.appendChild(body);
+        if (isLong) {
+          const toggle = mk("button", "expand-btn", isExpanded ? "Show less" : "Show more");
+          toggle.type = "button";
+          toggle.addEventListener("click", () => {
+            if (state.expandedMsgIds.has(key)) {
+              state.expandedMsgIds.delete(key);
+              body.classList.add("clamped");
+              toggle.textContent = "Show more";
+            } else {
+              state.expandedMsgIds.add(key);
+              body.classList.remove("clamped");
+              toggle.textContent = "Show less";
+            }
+          });
+          bubble.appendChild(toggle);
+        }
       }
-      box.appendChild(row);
+      row.appendChild(bubble);
+      stream.appendChild(row);
     }
+    box.appendChild(stream);
   }
 
   function renderDetailSubtab() {
@@ -4784,6 +5390,7 @@ export const APP_JS = String.raw`(() => {
   function renderSnapshot(data) {
     state.snapshot = data;
     state.supervisor = Boolean(data.supervisor);
+    state.transcriptsEnabled = Boolean(data.transcripts_enabled);
     state.actor = data.actor || null;
     state.nameById = buildNameMap(data);
 
@@ -4834,9 +5441,16 @@ export const APP_JS = String.raw`(() => {
     if (state.openThreadId !== null) {
       void openThread(state.openThreadId);
     }
-    if (state.view === "detail" && state.detailSubtab === "transcript" && state.selectedSessionId) {
+    if (state.view === "detail" && state.detailSubtab === "transcript" && state.selectedSessionId && state.transcriptsEnabled) {
       void loadTranscript(state.selectedSessionId);
     }
+  }
+
+  if (el("inbox-toggle-idle")) {
+    el("inbox-toggle-idle").addEventListener("click", () => {
+      state.showIdleApps = !state.showIdleApps;
+      if (state.snapshot) renderInbox(state.snapshot);
+    });
   }
 
   if (el("pulse-agents-btn")) {
@@ -4968,6 +5582,9 @@ export const APP_JS = String.raw`(() => {
       THREAD_PROJECTORS,
       openThread,
       renderThreadDrawer,
+      detectSessionError,
+      humanizeSessionLabel,
+      parseHumanMessage,
       getState: () => state,
     });
   }

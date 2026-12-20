@@ -639,7 +639,7 @@ const USAGE = [
 	"                           run a pull-only multi-machine compute/agent worker node (`peer-bus node --help`)",
 	"  offload [options] -- <command...> | offload --agent <harness> [options] <prompt>",
 	"                           offload a build/test or headless agent task to an idle node (`peer-bus offload --help`)",
-	"  ui [--port 4173] [--host 127.0.0.1] [--supervisor] [--trust-tailscale] [--allow-user <login>] [--token <secret>] [--allow-remote] [--open]",
+	"  ui [--port 4173] [--host 127.0.0.1] [--supervisor] [--transcripts|--no-transcripts] [--trust-tailscale] [--allow-user <login>] [--token <secret>] [--no-auth-local] [--allow-remote] [--open]",
 	"  serve --board-compat [--port 4100] [--host 127.0.0.1] [--token <secret>] [--connect-secret <secret>] [--allow-remote]",
 	"                           run vercel/board wire-compatible loopback HTTP + SSE + HMAC /connect adapter",
 	"  migrate | stats",
@@ -1604,6 +1604,12 @@ async function main(argv: string[]): Promise<number> {
 			const host = flagString(args, "host") ?? "127.0.0.1";
 			const allowRemote = Boolean(args.flags["allow-remote"]);
 			const supervisor = Boolean(args.flags.supervisor);
+			const transcripts = args.flags["no-transcripts"]
+				? false
+				: args.flags.transcripts
+					? true
+					: undefined;
+			const allowUnauthenticatedLocal = Boolean(args.flags["no-auth-local"]);
 			const trustTailscale = Boolean(args.flags["trust-tailscale"]);
 			const rawUsers = [
 				...flagList(args, "allow-user"),
@@ -1619,6 +1625,8 @@ async function main(argv: string[]): Promise<number> {
 				port,
 				allowRemote,
 				supervisor,
+				transcripts,
+				allowUnauthenticatedLocal,
 				trustTailscale,
 				allowUsers,
 				token,
@@ -1631,12 +1639,25 @@ async function main(argv: string[]): Promise<number> {
 				process.once("SIGTERM", shutdown);
 			});
 			const modeLabel = supervisor ? "supervisor" : "read-only";
+			const transcriptsEnabled = transcripts ?? supervisor;
 			const authModes = [
 				...(trustTailscale ? ["tailscale"] : []),
-				...(token ? ["token"] : []),
+				...(token ? ["token"] : handle.generatedToken ? ["auto-token"] : []),
+				...(allowUnauthenticatedLocal && (supervisor || transcriptsEnabled) && !token && !trustTailscale
+					? ["none-local"]
+					: []),
 			];
 			const authLabel = authModes.length > 0 ? `; auth: ${authModes.join("+")}` : "";
-			console.log(`peer-bus ui listening at ${handle.url} (mode: ${modeLabel}; backend: ${bus.kind}${authLabel}; ctrl-c to stop)`);
+			console.log(
+				`peer-bus ui listening at ${handle.url} (mode: ${modeLabel}; transcripts: ${transcriptsEnabled ? "on" : "off"}; backend: ${bus.kind}${authLabel}; ctrl-c to stop)`,
+			);
+			if (handle.generatedToken) {
+				console.log(`peer-bus ui auth token (one-time): ${handle.generatedToken}`);
+			} else if (allowUnauthenticatedLocal && (supervisor || transcriptsEnabled) && !token && !trustTailscale) {
+				process.stderr.write(
+					"peer-bus: warning: --no-auth-local disables loopback authentication; local processes on this machine can call supervisor/transcript endpoints\n",
+				);
+			}
 			if (args.flags.open) {
 				const openCmd = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
 				const openArgs = process.platform === "win32" ? ["/c", "start", "", handle.url] : [handle.url];
